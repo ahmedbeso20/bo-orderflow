@@ -103,7 +103,7 @@
     --hero-bd: rgba(255, 255, 255, 0.08);
     --hero-grid: rgba(255, 255, 255, 0.03);
     --hero-kicker: #7EE4F5;
-    --hero-hl: linear-gradient(120deg, #6EE7F7 0%, #34D399 100%);
+    --hero-hl: linear-gradient(135deg, #22D3EE 0%, #38BDF8 100%);
     --hero-lead: #C7DAEC;
     --hero-sec-bg: rgba(255, 255, 255, 0.08);
     --hero-sec-tx: #FFFFFF;
@@ -152,7 +152,7 @@
   --hero-bd: rgba(255, 255, 255, 0.08);
   --hero-grid: rgba(255, 255, 255, 0.03);
   --hero-kicker: #7EE4F5;
-  --hero-hl: linear-gradient(120deg, #6EE7F7 0%, #34D399 100%);
+  --hero-hl: linear-gradient(135deg, #22D3EE 0%, #38BDF8 100%);
   --hero-lead: #C7DAEC;
   --hero-sec-bg: rgba(255, 255, 255, 0.08);
   --hero-sec-tx: #FFFFFF;
@@ -372,12 +372,20 @@ p, li, .mu {
 .logo {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   font-weight: 800;
-  font-size: 20px;
-  letter-spacing: -0.02em;
+  font-size: 21px;
+  letter-spacing: -0.025em;
+  line-height: 1;
+  color: var(--tx);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.logo-word {
+  display: inline-flex;
+  align-items: baseline;
+  unicode-bidi: isolate;
 }
 
 .logo i,
@@ -386,13 +394,18 @@ p, li, .mu {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 38px;
-  height: 38px;
+  width: 40px;
+  height: 40px;
   background: transparent;
   border: 0;
   flex-shrink: 0;
-  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-  filter: drop-shadow(0 4px 10px rgba(14, 165, 198, 0.22));
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), filter 0.2s ease;
+  filter: drop-shadow(0 6px 14px rgba(11, 87, 164, 0.22));
+}
+
+:root[data-theme="dark"] .logo i,
+:root[data-theme="dark"] .hero-brand-logo {
+  filter: drop-shadow(0 6px 16px rgba(14, 165, 198, 0.28));
 }
 
 .logo-svg {
@@ -403,11 +416,22 @@ p, li, .mu {
 }
 
 .logo:hover i {
-  transform: translateY(-1px) scale(1.05);
+  transform: translateY(-1px) scale(1.04);
+  filter: drop-shadow(0 8px 18px rgba(11, 87, 164, 0.3));
 }
 
 .logo-sub {
-  color: var(--ac);
+  background: linear-gradient(120deg, #0EA5C6 0%, #0B74B8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+:root[data-theme="dark"] .logo-sub {
+  background: linear-gradient(120deg, #22D3EE 0%, #38BDF8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 /* Single-Elevation Structural Surfaces */
@@ -3861,35 +3885,45 @@ dialog.dlg-wide .dlg-head {
 .auth-brand-link {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  direction: ltr;
+  gap: 11px;
+  direction: rtl;
   text-decoration: none;
 }
 
 .auth-brand-mark {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  filter: drop-shadow(0 6px 14px rgba(11, 87, 164, 0.22));
 }
 
 .auth-brand-mark .logo-svg {
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
 }
 
 .auth-brand-name {
   font-family: var(--font-display);
-  font-size: 24px;
+  font-size: 25px;
   font-weight: 900;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
   color: var(--tx);
   line-height: 1;
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .auth-brand-accent {
-  background: linear-gradient(120deg, var(--pr) 0%, var(--ac) 100%);
+  background: linear-gradient(120deg, #0EA5C6 0%, #0B74B8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+:root[data-theme="dark"] .auth-brand-accent {
+  background: linear-gradient(120deg, #22D3EE 0%, #38BDF8 100%);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;

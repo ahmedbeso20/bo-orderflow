@@ -11,6 +11,7 @@ import {
   subscribeImpersonation
 } from '@/lib/api';
 import { useTheme } from '@/components/ThemeProvider';
+import { OrderFlowLogo } from '@/components/OrderFlowLogo';
 import { fmtDate } from '@/lib/format';
 import type { NotificationItem, UserProfile } from '@/lib/types';
 
@@ -146,9 +147,8 @@ export function AppShell({ title, subtitle, user, nav = MERCHANT_NAV, children }
         }`}
       >
         <div className="p-5 border-b border-[var(--border)] flex items-center justify-between">
-          <Link href="/" className="flex items-center gap-2.5 font-extrabold text-lg text-[var(--primary)]">
-            <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#0C5CA4] text-white text-sm">OF</span>
-            <span>OrderFlow</span>
+          <Link href="/" className="inline-flex items-center">
+            <OrderFlowLogo size={36} wordmarkClassName="text-lg" />
           </Link>
           <button
             type="button"

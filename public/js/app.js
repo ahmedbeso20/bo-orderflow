@@ -11,63 +11,44 @@ const ico = (name, size = 18, cls = '') => UI.svgIcon(name, size, cls);
 
 const ORDERFLOW_LOGO_SVG = `<svg class="logo-svg" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
-    <linearGradient id="of-box-top" x1="18" y1="58" x2="88" y2="16" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6CD8EC"/>
-      <stop offset="50%" stop-color="#1CB4D0"/>
-      <stop offset="100%" stop-color="#0C5CA4"/>
+    <linearGradient id="of-sq-bg" x1="12" y1="8" x2="108" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19C3DC"/>
+      <stop offset="44%" stop-color="#0EA5C6"/>
+      <stop offset="76%" stop-color="#0B74B8"/>
+      <stop offset="100%" stop-color="#0B57A4"/>
     </linearGradient>
-    <linearGradient id="of-arrow-main" x1="8" y1="108" x2="114" y2="20" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0C5CA4"/>
-      <stop offset="50%" stop-color="#1CB4D0"/>
-      <stop offset="100%" stop-color="#6CD8EC"/>
+    <linearGradient id="of-sq-rim" x1="14" y1="10" x2="106" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#062B54" stop-opacity="0.22"/>
     </linearGradient>
-    <linearGradient id="of-arrow-depth" x1="12" y1="112" x2="112" y2="30" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#073B6B"/>
-      <stop offset="55%" stop-color="#094A86"/>
-      <stop offset="100%" stop-color="#0C5CA4"/>
+    <linearGradient id="of-cube-top" x1="24" y1="20" x2="80" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EAF7FD"/>
     </linearGradient>
-    <linearGradient id="of-chart-sub" x1="36" y1="112" x2="104" y2="54" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#094A86"/>
-      <stop offset="55%" stop-color="#0C5CA4"/>
-      <stop offset="100%" stop-color="#1CB4D0"/>
+    <linearGradient id="of-cube-low" x1="44" y1="95" x2="92" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C6E8F8"/>
+      <stop offset="100%" stop-color="#E7F6FD"/>
     </linearGradient>
-    <linearGradient id="of-circuit" x1="20" y1="98" x2="106" y2="28" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#D4F6FA"/>
-      <stop offset="55%" stop-color="#ECFAFD"/>
-      <stop offset="100%" stop-color="#FFFFFF"/>
+    <linearGradient id="of-arrow-bevel" x1="16" y1="96" x2="104" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B9E2F6"/>
+      <stop offset="100%" stop-color="#DDF3FC"/>
     </linearGradient>
   </defs>
 
-  <!-- 1. Isometric Shipping Box (Top Flaps & Left/Center Walls) -->
-  <path d="M56 14L90 34L84 38L56 21.5L46 27.5L74 44L68 48L40 31.5L30 37.5L58 54L74 44.5L79 48.5L58 61.5L18 38L56 14Z" fill="url(#of-box-top)"/>
-  <path d="M18 38L25 42V73L18 80V38Z" fill="url(#of-box-top)"/>
-  <path d="M54.5 59.5L61.5 59.5V72L58 75.5L54.5 72V59.5Z" fill="url(#of-arrow-depth)"/>
+  <rect x="4" y="4" width="112" height="112" rx="28" fill="url(#of-sq-bg)"/>
+  <rect x="4.75" y="4.75" width="110.5" height="110.5" rx="27.25" stroke="url(#of-sq-rim)" stroke-width="1.5"/>
 
-  <!-- 2. Bottom-Right Cube Base & Mini Analytics Bars -->
-  <path d="M35 95L41 89L56 99V95L60 95V99L89 80V59L96 52V84L58 109L35 95Z" fill="url(#of-chart-sub)"/>
-  <path d="M62 88V93L66 90.5V84L62 88ZM69 81V88.5L73 86V76.5L69 81ZM76 76V84L80 81.5V72L76 76ZM83 68V79.5L87 77V64L83 68Z" fill="url(#of-box-top)"/>
+  <path d="M25.5 76V37.2L58 18.4L81 31.6" stroke="url(#of-cube-top)" stroke-width="6.2" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="6"/>
+  <path d="M25.5 37.2L58 56L73.5 47" stroke="url(#of-cube-top)" stroke-width="6.2" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="6"/>
+  <path d="M41.5 27.9L73 46.1" stroke="url(#of-cube-top)" stroke-width="6" stroke-linecap="butt"/>
+  <path d="M58 56V66.2" stroke="url(#of-cube-top)" stroke-width="6.2" stroke-linecap="butt"/>
+  <path d="M41.2 85.2L58 95L90.5 76.2V57.5" stroke="url(#of-cube-low)" stroke-width="6.2" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="6"/>
 
-  <!-- 3. Secondary Rising Trend Line & Nodes (Bottom-Right) -->
-  <path d="M58 93L75 73L79 77L89 64L94 66L103 52" stroke="#1CB4D0" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M97 51L105 49L104 57Z" fill="#6CD8EC"/>
-  <circle cx="89" cy="64" r="3.4" fill="#6CD8EC"/>
-  <circle cx="94" cy="66" r="3.2" fill="#1CB4D0"/>
-
-  <!-- 4. Main Rising 3D Trend Arrow (3D Depth Underside + Main Face) -->
-  <path d="M8 106L42 64L58 79L92 38L84 33L115 21L109 53L101 47L58 95L42 80L21 106H8Z" fill="url(#of-arrow-depth)" transform="translate(2, 3.5)"/>
-  <path d="M8 106L42 64L58 79L92 38L84 33L115 21L109 53L101 47L58 95L42 80L21 106H8Z" fill="url(#of-arrow-main)"/>
-
-  <!-- 5. Tech Circuit Line, Nodes & Data Bars Inside Main Arrow -->
-  <path d="M68 74V64M75 66V54M82 58V46M89 50V39" stroke="#ECFAFD" stroke-width="2.4" stroke-linecap="round" opacity="0.45"/>
-  <path d="M18 101L42 72L58 87L103 33" stroke="url(#of-circuit)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="29" cy="88" r="3.3" fill="#D4F6FA"/>
-  <circle cx="42" cy="72" r="4.2" fill="#FFFFFF"/>
-  <circle cx="58" cy="87" r="4" fill="#D4F6FA"/>
-  <circle cx="78" cy="63" r="3.2" fill="#FFFFFF"/>
-  <circle cx="106" cy="37" r="2.8" fill="#FFFFFF"/>
-  <path d="M106 37V45" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+  <path d="M12.5 96L42.8 56.8L58.4 70.6L86.2 40.4L77.5 34.4L107.5 24.5L101.6 55.2L93.8 48.6L58.6 86.6L43.6 73.2L27.8 96H12.5Z" fill="url(#of-arrow-bevel)"/>
+  <path d="M12.5 96L42.8 56.8L58.4 70.6L86.2 40.4L77.5 34.4L107.5 24.5L99 50.8L92.2 45.2L58.4 81.8L43.4 68.6L22.8 96H12.5Z" fill="#FFFFFF"/>
 </svg>`;
-const LOGO_HTML = `<a class="logo" href="#/"><i>${ORDERFLOW_LOGO_SVG}</i><span>Order<span class="logo-sub">Flow</span></span></a>`;
+const LOGO_HTML = `<a class="logo" href="#/"><i>${ORDERFLOW_LOGO_SVG}</i><span class="logo-word" dir="ltr">Order<span class="logo-sub">Flow</span></span></a>`;
 
 const MARKETPLACES = {
   a: { name: 'أمازون مصر', domain: 'Amazon.eg', short: 'أ', bg: '#232f3e', color: '#ffffff', fee: 12, syncNote: 'مخزون وأسعار FBA / FBM متزامنة ١٠٠٪' },

@@ -3,6 +3,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { useTheme } from '@/components/ThemeProvider';
+import { OrderFlowLogo } from '@/components/OrderFlowLogo';
 
 interface AuthSplitLayoutProps {
   mode: 'login' | 'register';
@@ -48,13 +49,8 @@ export function AuthSplitLayout({ mode, children }: AuthSplitLayoutProps) {
         >
           <div className={`p-7 sm:p-10 flex flex-col justify-center bg-[var(--surface)] ${isRegister ? 'lg:order-2' : 'lg:order-1'}`}>
             <div className="flex justify-center mb-4">
-              <Link href="/" className="inline-flex items-center gap-2.5" dir="ltr">
-                <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#0B57A4] to-[#0EA5C6] text-white font-extrabold text-sm shadow-sm">
-                  OF
-                </span>
-                <span className="text-2xl font-extrabold tracking-tight text-[var(--ink)]">
-                  Order<span className="bg-gradient-to-r from-[#0B57A4] to-[#0EA5C6] bg-clip-text text-transparent">Flow</span>
-                </span>
+              <Link href="/" className="inline-flex items-center">
+                <OrderFlowLogo size={42} wordmarkClassName="text-2xl" />
               </Link>
             </div>
             {children}
