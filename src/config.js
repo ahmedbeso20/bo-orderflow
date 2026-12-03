@@ -93,7 +93,7 @@ function resolveServerRuntimeOverrides(env = process.env) {
     const nodeEnv = env.NODE_ENV || 'development';
     const rawAppUrl = String(env.APP_URL || '').trim();
     const rawKService = String(env.K_SERVICE || '').trim();
-    const isAiStudioPreview = nodeEnv !== 'production' && /^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl);
+    const isAiStudioPreview = nodeEnv !== 'production' && (/^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl) || /^ais-(dev|pre)-/i.test(rawKService));
     const deployed = Boolean(
       nodeEnv === 'production' ||
       (rawAppUrl && !isLocalUrl(rawAppUrl) && !isAiStudioPreview) ||
@@ -118,9 +118,9 @@ function load(o = {}) {
 
   const rawAppUrl = String(o.appUrl !== undefined ? o.appUrl : (e.APP_URL || '')).trim().replace(/\/+$/, '');
   const rawKService = String(o.kService !== undefined ? o.kService : (e.K_SERVICE || '')).trim();
-  const isAiStudioPreview = !production && o.appUrl === undefined && o.kService === undefined && /^https:\/\/ais-(dev|pre)-/i.test(String(e.APP_URL || ''));
+  const isAiStudioPreview = !production && o.appUrl === undefined && o.kService === undefined && (/^https:\/\/ais-(dev|pre)-/i.test(String(e.APP_URL || '')) || /^ais-(dev|pre)-/i.test(String(e.K_SERVICE || '')));
   const allowInsecureDev = flag(o.allowInsecureDev ?? e.ALLOW_INSECURE_DEV, false);
-  const allowDevDefaultOwner = flag(o.allowDevDefaultOwner ?? e.ALLOW_DEV_DEFAULT_OWNER, false);
+  const allowDevDefaultOwner = flag(o.allowDevDefaultOwner ?? e.ALLOW_DEV_DEFAULT_OWNER, isAiStudioPreview);
 
   const nonLocalAppUrl = Boolean(rawAppUrl) && !isLocalUrl(rawAppUrl) && !isAiStudioPreview;
   const hasDeployedKService = Boolean(rawKService) && !isAiStudioPreview;

@@ -128,4 +128,52 @@ describe('Cloud Run & container startup readiness', () => {
     const cfgZeroPort = load({ production: false, port: 0, dataDir: tmpDir });
     assert.equal(cfgZeroPort.port, 0);
   });
+
+  it('auto-provisions dev owner in AI Studio preview and accepts paired ais-dev/ais-pre Origin headers', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-ais-preview-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'development',
+        APP_URL: 'https://ais-dev-demo123.europe-west2.run.app',
+        K_SERVICE: 'ais-dev-demo123',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DATA_DIR: tmpDir
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    t.after(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    });
+
+    const health = await waitForHealth(port);
+    assert.equal(health.status, 200);
+
+    const loginRes = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'omniarab',
+        Origin: 'https://ais-pre-demo123.europe-west2.run.app',
+        'X-Forwarded-Host': 'ais-pre-demo123.europe-west2.run.app, internal-proxy'
+      },
+      body: JSON.stringify({ id: 'owner@orderflow.eg', password: 'Owner@2026!' })
+    });
+    assert.equal(loginRes.status, 200);
+    const body = await loginRes.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.setup2faRequired, true);
+    assert.equal(body.me?.role, 'owner');
+
+    await new Promise((resolve) => {
+      child.once('exit', () => resolve());
+      child.kill('SIGTERM');
+    });
+  });
 });
+

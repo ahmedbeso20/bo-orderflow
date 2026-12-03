@@ -613,11 +613,16 @@ function createApp(overrides = {}) {
       .map((u) => { try { return new URL(u).origin; } catch { return ''; } })
       .filter(Boolean)
   );
-  const allowedHosts = new Set([cfg.appUrl, ...cfg.allowedOrigins].filter(Boolean).map((u) => { try { return new URL(u).host; } catch { return ''; } }).filter(Boolean));
+  const hostEntries = [cfg.appUrl, ...cfg.allowedOrigins].filter(Boolean).map((u) => { try { return new URL(u).host; } catch { return ''; } }).filter(Boolean);
+  for (const h of [...hostEntries]) {
+    if (/^ais-dev-/i.test(h)) hostEntries.push(h.replace(/^ais-dev-/i, 'ais-pre-'));
+    else if (/^ais-pre-/i.test(h)) hostEntries.push(h.replace(/^ais-pre-/i, 'ais-dev-'));
+  }
+  const allowedHosts = new Set(hostEntries);
   const sameOrigin = (req) => {
     const origin = req.headers.origin;
     if (!origin) return true;
-    const fHost = req.headers['x-forwarded-host'];
+    const fHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
     const host = (cfg.trustProxy && fHost) || req.headers.host;
     try {
       const u = new URL(origin);
