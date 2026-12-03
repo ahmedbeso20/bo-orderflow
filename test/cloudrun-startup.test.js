@@ -170,6 +170,46 @@ describe('Cloud Run & container startup readiness', () => {
     assert.equal(body.setup2faRequired, true);
     assert.equal(body.me?.role, 'owner');
 
+    const { generateTotpCode } = require('../src/auth');
+    const modLogin = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'omniarab',
+        Origin: 'https://ais-dev-demo123.europe-west2.run.app'
+      },
+      body: JSON.stringify({ id: 'moderator@orderflow.eg', password: 'Moderator@2026!' })
+    });
+    assert.equal(modLogin.status, 200);
+    const modBody = await modLogin.json();
+    assert.equal(modBody.ok, true);
+    assert.equal(modBody.setup2faRequired, true);
+    assert.equal(modBody.me?.role, 'moderator');
+    const setupCookie = (modLogin.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(setupCookie.startsWith('omni_sid='));
+
+    const setup2fa = await fetch(`http://127.0.0.1:${port}/api/account/2fa/setup`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'omniarab', Cookie: setupCookie }
+    });
+    assert.equal(setup2fa.status, 200);
+    const { secret } = await setup2fa.json();
+
+    const enable2fa = await fetch(`http://127.0.0.1:${port}/api/account/2fa/enable`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'omniarab', Cookie: setupCookie },
+      body: JSON.stringify({ code: generateTotpCode(secret) })
+    });
+    assert.equal(enable2fa.status, 200);
+    const fullCookie = (enable2fa.headers.get('set-cookie') || '').split(';')[0];
+
+    const [clientsRes, approvalsRes] = await Promise.all([
+      fetch(`http://127.0.0.1:${port}/api/moderator/clients`, { headers: { Cookie: fullCookie } }),
+      fetch(`http://127.0.0.1:${port}/api/moderator/approvals`, { headers: { Cookie: fullCookie } })
+    ]);
+    assert.equal(clientsRes.status, 200);
+    assert.equal(approvalsRes.status, 200);
+
     await new Promise((resolve) => {
       child.once('exit', () => resolve());
       child.kill('SIGTERM');

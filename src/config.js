@@ -183,6 +183,25 @@ function load(o = {}) {
     o.ownerPhone ?? o.adminPhone ?? e.OWNER_PHONE ?? e.ADMIN_PHONE ?? (useDefaultDevOwner ? '01099990000' : '')
   ).trim();
 
+  // حساب مشرف افتراضي لبيئة المعاينة فقط (أو عبر MODERATOR_* صراحةً) — لا يُنشأ في الإنتاج أو اختبارات :memory:
+  const useDefaultDevModerator = useDefaultDevOwner && dbFile !== ':memory:' && explicitOwnerPass === undefined;
+  const explicitModPass = o.moderatorPassword ?? e.MODERATOR_PASSWORD;
+  const moderatorPassword = explicitModPass !== undefined && String(explicitModPass) !== ''
+    ? String(explicitModPass)
+    : (useDefaultDevModerator ? 'Moderator@2026!' : '');
+  if (explicitModPass !== undefined && String(explicitModPass) !== '') {
+    if (moderatorPassword.length < 12 || !validatePassword(moderatorPassword)) {
+      throw new Error('[security] يجب أن تكون كلمة مرور المشرف (MODERATOR_PASSWORD) 12 حرفًا على الأقل وغير ضعيفة أو شائعة.');
+    }
+  }
+  const moderatorEmail = String(
+    o.moderatorEmail ?? e.MODERATOR_EMAIL ?? (useDefaultDevModerator ? 'moderator@orderflow.eg' : '')
+  ).trim().toLowerCase();
+  const moderatorPhone = String(
+    o.moderatorPhone ?? e.MODERATOR_PHONE ?? (useDefaultDevModerator ? '01088880000' : '')
+  ).trim();
+  const moderatorName = String(o.moderatorName ?? e.MODERATOR_NAME ?? 'مشرف منصة OrderFlow').trim();
+
   const backupDir = path.resolve(o.backupDir || path.join(dataDir, 'backups'));
   const uploadsDir = path.resolve(o.uploadsDir || path.join(dataDir, 'uploads', 'products'));
   const autoSyncRaw = o.autoSyncIntervalMin !== undefined ? o.autoSyncIntervalMin : e.AUTO_SYNC_INTERVAL_MIN;
@@ -236,6 +255,10 @@ function load(o = {}) {
     ownerPhone,
     ownerPassword,
     ownerForceReset: flag(o.ownerForceReset ?? e.OWNER_FORCE_RESET, false),
+    moderatorName,
+    moderatorEmail,
+    moderatorPhone,
+    moderatorPassword,
     adminPhone: String(o.adminPhone ?? ownerPhone ?? '').trim(),
     adminPassword: String(o.adminPassword ?? ownerPassword ?? ''),
     mailTransport: o.mailTransport || null,

@@ -60,6 +60,33 @@ function ensureSingleOwner(cfg, q) {
     .run(ph, mail, hash, ownerName, ownerName, nowIso());
 }
 
+/** ينشئ حساب مشرف افتراضي عند تهيئة MODERATOR_PASSWORD أو في بيئة المعاينة فقط (دون تجاوز حسابات المشرفين الحالية) */
+function ensureDefaultModerator(cfg, q) {
+  if (!cfg.moderatorPassword || (!cfg.moderatorPhone && !cfg.moderatorEmail)) return;
+  const existingMod = q("SELECT id FROM users WHERE role = 'moderator' LIMIT 1").get();
+  if (existingMod) return;
+
+  let ph = '';
+  try { ph = cfg.moderatorPhone ? phone(cfg.moderatorPhone) : '01088880000'; } catch { ph = clean(cfg.moderatorPhone) || '01088880000'; }
+  let mail = null;
+  try { mail = cfg.moderatorEmail ? email(cfg.moderatorEmail) : 'moderator@orderflow.eg'; } catch { mail = 'moderator@orderflow.eg'; }
+  const modName = clean(cfg.moderatorName) || 'مشرف منصة OrderFlow';
+
+  const conflict = q('SELECT id FROM users WHERE phone = ? OR (email IS NOT NULL AND email = ?)').get(ph, mail);
+  if (conflict) return;
+
+  const fullModPerms = JSON.stringify({
+    view_pending_clients: true,
+    approve_clients: true,
+    reject_clients: true,
+    review_products_orders: true
+  });
+  const hash = hashPasswordSync(cfg.moderatorPassword);
+  q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, permissions, plan, created_at)
+     VALUES (?, ?, ?, ?, ?, 'moderator', 'active', ?, 'business', ?)`)
+    .run(ph, mail, hash, modName, modName, fullModPerms, nowIso());
+}
+
 /** صفحة 404 Not Found حقيقية تُعاد من الخادم مباشرةً عند محاولة الدخول المباشر إلى مسار لوحة المالك أو المشرف دون صلاحية */
 function renderServer404Html(badPath) {
   return `<!DOCTYPE html>
@@ -219,6 +246,7 @@ function createApp(overrides = {}) {
   };
 
   ensureSingleOwner(cfg, store.q);
+  ensureDefaultModerator(cfg, store.q);
 
   // تعبئة الفهرس الأعمى tax_id_hash تلقائيًا لأي عملاء سابقين لديهم رقم ضريبي مشفّر قبل الترحيل 9
   try {
