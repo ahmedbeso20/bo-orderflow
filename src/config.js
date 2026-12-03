@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { deriveSubkey } = require('./security');
@@ -21,9 +22,13 @@ function isLocalUrl(rawUrl) {
   }
 }
 
-function loadOrCreateDevSecrets(dataDir) {
-  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const filePath = path.join(dataDir, '.dev-secrets.json');
+function loadOrCreateSecretsFile(dataDir, filename = '.dev-secrets.json') {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  } catch {
+    // في حالة نظام ملفات للقراءة فقط نتابع بالقيم المولّدة في الذاكرة
+  }
+  const filePath = path.join(dataDir, filename);
   try {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -49,6 +54,60 @@ function loadOrCreateDevSecrets(dataDir) {
     // في حالة عدم إمكانية الكتابة (مثل نظام ملفات للقراءة فقط) نتابع بالقيم المولّدة
   }
   return generated;
+}
+
+function loadOrCreateDevSecrets(dataDir) {
+  return loadOrCreateSecretsFile(dataDir, '.dev-secrets.json');
+}
+
+/**
+ * يجهّز إعدادات التشغيل الآمنة عند إقلاع server.js داخل الحاويات (مثل Cloud Run):
+ * - يضمن وجود مجلد بيانات قابل للكتابة (مع بديل تلقائي في os.tmpdir() إذا كان المسار الافتراضي للقراءة فقط).
+ * - يولّد مفاتيح تشفير/جلسات عشوائية قوية (48 بايت) عند عدم ضبط SESSION_SECRET أو DATA_ENCRYPTION_KEY
+ *   ما لم يُفعّل REQUIRE_EXPLICIT_SECRETS=1 صراحةً.
+ */
+function resolveServerRuntimeOverrides(env = process.env) {
+  const overrides = {};
+  const requestedDir = path.resolve(env.DATA_DIR || path.join(ROOT, 'data'));
+  let effectiveDir = requestedDir;
+
+  try {
+    fs.mkdirSync(requestedDir, { recursive: true, mode: 0o700 });
+    fs.accessSync(requestedDir, fs.constants.W_OK);
+  } catch {
+    const fallbackDir = path.join(os.tmpdir(), 'orderflow-data');
+    fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+    effectiveDir = fallbackDir;
+    overrides.dataDir = fallbackDir;
+    if (!env.DB_FILE && !env.DB_PATH) {
+      overrides.dbFile = path.join(fallbackDir, 'omniarab.db');
+    }
+    console.warn(`[config] تحذير: مجلد البيانات (${requestedDir}) غير قابل للكتابة — تم التحويل تلقائيًا إلى ${fallbackDir}`);
+  }
+
+  const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
+  const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
+  const hasValidEnc = Boolean(env.DATA_ENCRYPTION_KEY && String(env.DATA_ENCRYPTION_KEY).length >= 32);
+
+  if (!requireExplicit && (!hasValidSession || !hasValidEnc)) {
+    const nodeEnv = env.NODE_ENV || 'development';
+    const rawAppUrl = String(env.APP_URL || '').trim();
+    const rawKService = String(env.K_SERVICE || '').trim();
+    const isAiStudioPreview = nodeEnv !== 'production' && /^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl);
+    const deployed = Boolean(
+      nodeEnv === 'production' ||
+      (rawAppUrl && !isLocalUrl(rawAppUrl) && !isAiStudioPreview) ||
+      (rawKService && !isAiStudioPreview)
+    );
+    if (deployed && !flag(env.ALLOW_INSECURE_DEV, false)) {
+      const secrets = loadOrCreateSecretsFile(effectiveDir, '.runtime-secrets.json');
+      if (!hasValidSession) overrides.secret = secrets.sessionSecret;
+      if (!hasValidEnc) overrides.dataEncryptionKey = secrets.dataEncryptionKey;
+      console.warn('[security] تحذير: لم يتم ضبط SESSION_SECRET أو DATA_ENCRYPTION_KEY في متغيرات البيئة — تم توليد مفاتيح تشغيل عشوائية مؤقتة لضمان إقلاع الخادم. يُوصى بضبطهما في إعدادات Cloud Run للحفاظ على الجلسات والبيانات المشفّرة عبر إعادة التشغيل.');
+    }
+  }
+
+  return overrides;
 }
 
 /** يبني الإعدادات من متغيرات البيئة، ويمكن تجاوزها (للاختبارات) عبر o */
@@ -139,8 +198,12 @@ function load(o = {}) {
     o.smsProvider !== undefined ? o.smsProvider : (e.SMS_PROVIDER ?? (!enforcedProd ? 'console' : ''))
   ).trim().toLowerCase();
 
+  const rawPort = o.port !== undefined ? o.port : e.PORT;
+  const parsedPort = rawPort === undefined || rawPort === '' ? 3000 : Number(rawPort);
+  const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
+
   return Object.freeze({
-    port: +(o.port ?? e.PORT ?? 3000),
+    port,
     host: o.host || e.HOST || '0.0.0.0',
     dataDir,
     dbFile,
@@ -245,4 +308,4 @@ function load(o = {}) {
   });
 }
 
-module.exports = { load };
+module.exports = { load, resolveServerRuntimeOverrides };

@@ -1,0 +1,131 @@
+'use strict';
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { load, resolveServerRuntimeOverrides } = require('../src/config');
+
+const ROOT = path.join(__dirname, '..');
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function waitForHealth(port, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      if (res.ok) return { status: res.status, json: await res.json() };
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw lastErr || new Error(`Timed out waiting for port ${port}`);
+}
+
+describe('Cloud Run & container startup readiness', () => {
+  it('starts server.js cleanly in Cloud Run production env without pre-set secrets and answers /api/health', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        K_SERVICE: 'bo-orderflow',
+        HOST: '0.0.0.0',
+        PORT: String(port),
+        DATA_DIR: tmpDir
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    t.after(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    });
+
+    const health = await waitForHealth(port);
+    assert.equal(health.status, 200, stderr);
+    assert.equal(health.json.ok, true);
+    assert.equal(health.json.db, true);
+
+    const home = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(home.status, 200);
+    const html = await home.text();
+    assert.match(html, /OrderFlow/);
+
+    const secretsPath = path.join(tmpDir, '.runtime-secrets.json');
+    assert.ok(fs.existsSync(secretsPath), 'runtime secrets should be persisted in DATA_DIR');
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  });
+
+  it('enforces fail-closed startup when REQUIRE_EXPLICIT_SECRETS=1', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-strict-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        K_SERVICE: 'bo-orderflow',
+        PORT: String(port),
+        DATA_DIR: tmpDir,
+        REQUIRE_EXPLICIT_SECRETS: '1'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+    });
+    assert.notEqual(exitCode, 0);
+    assert.match(stderr, /SESSION_SECRET/);
+  });
+
+  it('reuses persisted runtime secrets across calls and handles empty PORT cleanly', (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-overrides-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
+    const first = resolveServerRuntimeOverrides(env);
+    const second = resolveServerRuntimeOverrides(env);
+    assert.equal(first.secret.length, 96);
+    assert.equal(first.dataEncryptionKey.length, 96);
+    assert.equal(first.secret, second.secret);
+    assert.equal(first.dataEncryptionKey, second.dataEncryptionKey);
+
+    const cfgEmptyPort = load({ production: false, port: '', dataDir: tmpDir });
+    assert.equal(cfgEmptyPort.port, 3000);
+
+    const cfgZeroPort = load({ production: false, port: 0, dataDir: tmpDir });
+    assert.equal(cfgZeroPort.port, 0);
+  });
+});

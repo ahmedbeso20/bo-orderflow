@@ -9,5 +9,6 @@ coverage/
 data/*.db*
 data/.session-secret
 data/.dev-secrets.json
+data/.runtime-secrets.json
 .playwright-cli/
 

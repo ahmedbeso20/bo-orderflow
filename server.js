@@ -1,7 +1,8 @@
 'use strict';
+const { resolveServerRuntimeOverrides } = require('./src/config');
 const { createApp } = require('./src/app');
 
-const app = createApp();
+const app = createApp(resolveServerRuntimeOverrides());
 const { port, host, geminiKey } = app.cfg;
 
 process.on('unhandledRejection', (reason) => {
@@ -16,8 +17,13 @@ process.on('uncaughtException', (err) => {
     });
 });
 
+app.server.on('error', (err) => {
+  console.error('[server] تعذر ربط الخادم بالمنفذ:', err);
+  process.exit(1);
+});
+
 app.server.listen(port, host, () => {
-  console.log(`OrderFlow يعمل على http://localhost:${port}`);
+  console.log(`OrderFlow يعمل على http://${host}:${port}`);
   if (!geminiKey) console.log('تنبيه: GEMINI_API_KEY غير مضبوط — ستعمل ميزات الذكاء الاصطناعي بقوالب جاهزة.');
 });
 
