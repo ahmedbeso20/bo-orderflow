@@ -85,22 +85,18 @@ module.exports = (r, app) => {
       throw bad('لا تُرسل بيانات البطاقة إلى الخادم؛ ستُدخلها في صفحة البوابة الآمنة.');
     }
     const code = codeOf(body.coupon);
-    // إعادة إرسال نفس الطلب (نفس مفتاح منع التكرار) تعيد النتيجة الأصلية ولا تُعامَل كاستخدام ثانٍ للكوبون
-    const retry = body.idempotencyKey != null && q("SELECT 1 FROM plan_payments WHERE user_id = ? AND idem_key = ? AND status IN ('pending','paid')").get(user.id, String(body.idempotencyKey));
-    let coupon = null;
-    if (code) {
-      if (!retry) coupon = loadCoupon(user, code);
-      else {
-        const cRow = q('SELECT * FROM coupons WHERE code = ?').get(code);
-        if (cRow) coupon = model.couponOf(cRow);
-      }
-    }
-    const quote = calcSubscriptionQuote(target.id, cycle, coupon); // المبلغ يُحسب على الخادم دائمًا
+    const quote = calcSubscriptionQuote(target.id, cycle, null); // يُعاد حسابه ذرّيًا مع الكوبون داخل معاملة checkout
+    const reserveCoupon = code ? () => {
+      const coupon = loadCoupon(user, code);
+      const upd = q('UPDATE coupons SET used_count = used_count + 1 WHERE code = ? AND active = 1 AND (max_uses IS NULL OR used_count < max_uses)').run(coupon.code);
+      if (upd.changes === 0) throw new HttpError(409, 'استُنفد الحد الأقصى لاستخدام هذا الكوبون');
+      return {
+        reservedCode: coupon.code,
+        quote: calcSubscriptionQuote(target.id, cycle, coupon)
+      };
+    } : null;
 
-    const out = await payments.checkout({ user, target, cycle, quote, method, body, baseUrl: baseUrl(req) });
-    if (coupon && !retry && !out.reused) {
-      q('UPDATE coupons SET used_count = used_count + 1 WHERE code = ?').run(coupon.code);
-    }
+    const out = await payments.checkout({ user, target, cycle, quote, method, body, baseUrl: baseUrl(req), reserveCoupon });
     const fresh = reload(user.id);
     return {
       ok: true,

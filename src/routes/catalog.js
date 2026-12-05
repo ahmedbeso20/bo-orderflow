@@ -536,6 +536,9 @@ module.exports = (r, app) => {
 
   // استيراد وتحديث المنتجات بالجملة عبر CSV مع احترام حد الباقة والتحقق من كل صف
   r.post('/api/products/import', ({ user, body }) => {
+    if (limiter && !limiter.hit(`prod-import:${user.id}`, 10, 600_000)) {
+      throw new HttpError(429, 'طلبات استيراد كثيرة، انتظر قليلًا قبل المحاولة مجددًا', { code: 'RATE_LIMITED' });
+    }
     let rawItems = [];
     if (typeof body.csv === 'string' && body.csv.trim()) {
       const parsed = parseCsvRows(body.csv);
@@ -573,6 +576,10 @@ module.exports = (r, app) => {
     for (const item of rawItems) {
       const rowNo = item.__row;
       try {
+        const rawImage = item.image || '';
+        if (/^data:image\//i.test(String(rawImage).trim()) && limiter && !limiter.hit(`upload:${user.id}`, 40, 600_000)) {
+          throw new HttpError(429, 'طلبات رفع صور كثيرة، انتظر قليلًا');
+        }
         const normalized = {
           name: item.name,
           sku: item.sku,
@@ -581,9 +588,9 @@ module.exports = (r, app) => {
           price: item.price,
           cost: item.cost === '' || item.cost === undefined ? 0 : item.cost,
           stock: item.stock === '' || item.stock === undefined ? 0 : item.stock,
-          image: item.image || ''
+          image: rawImage
         };
-        const p = read(normalized, false);
+        const p = read(normalized, false, user.id);
         const existing = q('SELECT id FROM products WHERE user_id = ? AND sku = ?').get(user.id, p.sku);
         if (existing) {
           q('UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? > 0 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, \'\'), image), updated_at = ? WHERE id = ? AND user_id = ?')

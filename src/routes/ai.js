@@ -71,13 +71,27 @@ module.exports = (r, app) => {
     return { advisor };
   });
 
-  r.post('/api/ai/order-message', async ({ user, body }) => {
+  r.post('/api/ai/order-message', async ({ user, body, ip }) => {
     const rawOrder = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(integer(body.orderId, 'الطلب', { min: 1, max: 2 ** 31 }), user.id);
     if (!rawOrder) throw new HttpError(404, 'الطلب غير موجود');
     const dec = (v) => (app.cipher ? app.cipher.decrypt(v) : String(v || ''));
     const o = { ...rawOrder, customer: dec(rawOrder.customer), phone: dec(rawOrder.phone), address: dec(rawOrder.address) };
+    if (app.logPiiAccess) {
+      app.logPiiAccess({
+        actorId: user._impersonatedBy || user.id,
+        ownerUserId: user.id,
+        action: 'ai_order_message',
+        targetType: 'order',
+        targetId: o.id,
+        count: 1,
+        ip
+      });
+    }
     const res = await tryGemini(user, ai.orderMessagePrompt(o, user.store_name, MARKETS[o.market].name, STATUS_LABEL[o.status]));
-    if (res && res.text) return { source: 'gemini', text: ai.str(res.text, 1200) };
+    if (res && res.text) {
+      const personalized = ai.str(res.text, 1200).replace(/\{\{\s*CUSTOMER_NAME\s*\}\}/g, o.customer || 'عميلنا العزيز');
+      return { source: 'gemini', text: personalized };
+    }
     return { source: 'template', text: ai.templateOrderMessage(o, user.store_name) };
   });
 
@@ -188,6 +202,15 @@ module.exports = (r, app) => {
     }
 
     const uploadsDir = path.resolve(cfg.uploadsDir);
+    const MAX_UPLOADS_PER_USER = 200;
+    const MAX_UPLOAD_TOTAL_BYTES = 50 * 1024 * 1024;
+    const usage = q('SELECT COUNT(*) n, COALESCE(SUM(size_bytes), 0) total FROM user_uploads WHERE user_id = ?').get(user.id);
+    if (Number(usage?.n || 0) >= MAX_UPLOADS_PER_USER) {
+      throw new HttpError(402, `تجاوزت الحد الأقصى لعدد الصور المرفوعة (${MAX_UPLOADS_PER_USER} صورة). احذف بعض الصور القديمة أولًا.`, { code: 'UPLOAD_QUOTA_EXCEEDED' });
+    }
+    if (Number(usage?.total || 0) + gen.buffer.length > MAX_UPLOAD_TOTAL_BYTES) {
+      throw new HttpError(402, 'تجاوزت المساحة التخزينية المتاحة للصور (٥٠ ميجابايت). احذف بعض الصور القديمة أولًا.', { code: 'UPLOAD_QUOTA_EXCEEDED' });
+    }
     fs.mkdirSync(uploadsDir, { recursive: true });
     const filename = `prod-studio-${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${gen.ext}`;
     fs.writeFileSync(path.join(uploadsDir, filename), gen.buffer);
@@ -204,8 +227,23 @@ module.exports = (r, app) => {
       const setAsMain = Boolean(body.setAsMain);
       const countRow = q('SELECT COUNT(*) n FROM product_images WHERE user_id = ? AND product_id = ?').get(user.id, product.id);
       if (Number(countRow?.n || 0) >= 7) {
-        const oldest = q("SELECT id FROM product_images WHERE user_id = ? AND product_id = ? AND role != 'main' ORDER BY id ASC LIMIT 1").get(user.id, product.id);
-        if (oldest) q('DELETE FROM product_images WHERE id = ?').run(oldest.id);
+        const oldest = q("SELECT id, url FROM product_images WHERE user_id = ? AND product_id = ? AND role != 'main' ORDER BY id ASC LIMIT 1").get(user.id, product.id);
+        if (oldest) {
+          q('DELETE FROM product_images WHERE id = ?').run(oldest.id);
+          const prefix = '/api/uploads/products/';
+          if (oldest.url && String(oldest.url).startsWith(prefix)) {
+            const oldName = String(oldest.url).slice(prefix.length);
+            const stillUsed = Number(q('SELECT COUNT(*) n FROM products WHERE image = ?').get(oldest.url)?.n || 0)
+              + Number(q('SELECT COUNT(*) n FROM product_images WHERE url = ?').get(oldest.url)?.n || 0);
+            if (stillUsed === 0 && /^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(oldName)) {
+              const oldFull = path.resolve(uploadsDir, oldName);
+              if (oldFull.startsWith(uploadsDir + path.sep)) {
+                try { if (fs.existsSync(oldFull)) fs.unlinkSync(oldFull); } catch (_) {}
+                try { q('DELETE FROM user_uploads WHERE filename = ?').run(oldName); } catch (_) {}
+              }
+            }
+          }
+        }
       }
       if (setAsMain) {
         q("UPDATE product_images SET role = 'gallery' WHERE user_id = ? AND product_id = ? AND role = 'main'").run(user.id, product.id);

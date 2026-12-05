@@ -63,8 +63,8 @@ function loadOrCreateDevSecrets(dataDir) {
 /**
  * يجهّز إعدادات التشغيل الآمنة عند إقلاع server.js داخل الحاويات (مثل Cloud Run):
  * - يضمن وجود مجلد بيانات قابل للكتابة (مع بديل تلقائي في os.tmpdir() إذا كان المسار الافتراضي للقراءة فقط).
- * - يولّد مفاتيح تشفير/جلسات عشوائية قوية (48 بايت) عند عدم ضبط SESSION_SECRET أو DATA_ENCRYPTION_KEY
- *   ما لم يُفعّل REQUIRE_EXPLICIT_SECRETS=1 صراحةً.
+ * - يفرض الإغلاق الآمن (Fail-Closed) في الإنتاج/النشر عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY،
+ *   ولا يولّد مفاتيح تشغيل مؤقتة إلا عند تفعيل ALLOW_EPHEMERAL_SECRETS=1 صراحةً (مع عدم تفعيل REQUIRE_EXPLICIT_SECRETS=1).
  */
 function resolveServerRuntimeOverrides(env = process.env) {
   const overrides = {};
@@ -86,10 +86,11 @@ function resolveServerRuntimeOverrides(env = process.env) {
   }
 
   const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
+  const allowEphemeral = flag(env.ALLOW_EPHEMERAL_SECRETS, false) && !requireExplicit;
   const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
   const hasValidEnc = Boolean(env.DATA_ENCRYPTION_KEY && String(env.DATA_ENCRYPTION_KEY).length >= 32);
 
-  if (!requireExplicit && (!hasValidSession || !hasValidEnc)) {
+  if (allowEphemeral && (!hasValidSession || !hasValidEnc)) {
     const nodeEnv = env.NODE_ENV || 'development';
     const rawAppUrl = String(env.APP_URL || '').trim();
     const rawKService = String(env.K_SERVICE || '').trim();
@@ -103,7 +104,7 @@ function resolveServerRuntimeOverrides(env = process.env) {
       const secrets = loadOrCreateSecretsFile(effectiveDir, '.runtime-secrets.json');
       if (!hasValidSession) overrides.secret = secrets.sessionSecret;
       if (!hasValidEnc) overrides.dataEncryptionKey = secrets.dataEncryptionKey;
-      console.warn('[security] تحذير: لم يتم ضبط SESSION_SECRET أو DATA_ENCRYPTION_KEY في متغيرات البيئة — تم توليد مفاتيح تشغيل عشوائية مؤقتة لضمان إقلاع الخادم. يُوصى بضبطهما في إعدادات Cloud Run للحفاظ على الجلسات والبيانات المشفّرة عبر إعادة التشغيل.');
+      console.warn('[security] تحذير: تم تفعيل ALLOW_EPHEMERAL_SECRETS=1 وتوليد مفاتيح تشغيل عشوائية مؤقتة. اضبط SESSION_SECRET و DATA_ENCRYPTION_KEY صراحةً في الإنتاج الدائم.');
     }
   }
 
@@ -293,6 +294,11 @@ function load(o = {}) {
     amazonClientId: String(o.amazonClientId ?? e.AMAZON_LWA_CLIENT_ID ?? '').trim(),
     amazonClientSecret: String(o.amazonClientSecret ?? e.AMAZON_LWA_CLIENT_SECRET ?? '').trim(),
     courierWebhookSecret: String(o.courierWebhookSecret ?? e.COURIER_WEBHOOK_SECRET ?? '').trim(),
+    courierWebhookSecrets: Object.freeze({
+      bosta: String(o.courierWebhookSecrets?.bosta ?? e.COURIER_WEBHOOK_SECRET_BOSTA ?? '').trim(),
+      aramex: String(o.courierWebhookSecrets?.aramex ?? e.COURIER_WEBHOOK_SECRET_ARAMEX ?? '').trim(),
+      mylerz: String(o.courierWebhookSecrets?.mylerz ?? e.COURIER_WEBHOOK_SECRET_MYLERZ ?? '').trim()
+    }),
     courierPollIntervalMin: Math.max(0, Number(o.courierPollIntervalMin ?? e.COURIER_POLL_INTERVAL_MIN ?? (dbFile === ':memory:' ? 0 : 60)) || 0),
     frontendRouting: String(o.frontendRouting ?? e.FRONTEND_ROUTING ?? (rawAppUrl && !isAiStudioPreview ? 'path' : 'hash')).trim().toLowerCase() === 'path' ? 'path' : 'hash',
     serveLegacySpa: flag(o.serveLegacySpa ?? e.SERVE_LEGACY_SPA, true),

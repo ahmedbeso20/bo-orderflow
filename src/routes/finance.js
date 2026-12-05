@@ -194,24 +194,42 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
 
   // ── Webhook استقبال تحديثات شركات الشحن (Bosta / Aramex / Mylerz) ──
   r.post('/api/webhooks/couriers/:courier', ({ req, params, body, rawBody, ip }) => {
+    if (limiter && !limiter.hit(`wh-courier:${ip}`, 240, 60_000)) {
+      throw new HttpError(429, 'طلبات Webhook كثيرة، حاول لاحقًا', { code: 'RATE_LIMITED' });
+    }
     const courierKey = String(params.courier || '').toLowerCase();
-    if (!COURIER_BY_KEY[courierKey]) throw new HttpError(404, 'شركة الشحن غير معروفة');
-    const secret = String(cfg?.courierWebhookSecret || '').trim();
-    if (!secret) throw new HttpError(503, 'لم يتم ضبط COURIER_WEBHOOK_SECRET على الخادم');
+    const courierLabel = COURIER_BY_KEY[courierKey];
+    if (!courierLabel) throw new HttpError(404, 'شركة الشحن غير معروفة');
 
+    const secret = String(cfg?.courierWebhookSecrets?.[courierKey] || cfg?.courierWebhookSecret || '').trim();
+    if (!secret) throw new HttpError(503, 'لم يتم ضبط مفتاح توقيع Webhook لشركة الشحن على الخادم');
+
+    // المصادقة بتوقيع HMAC-SHA256 على الجسم الخام فقط (يُرفض أي تمرير للمفتاح السري كنص صريح في الترويسة)
     const sigHeader = String(req.headers['x-courier-signature'] || req.headers['x-webhook-signature'] || '').trim();
-    const tokenHeader = String(req.headers['x-webhook-secret'] || '').trim();
+    if (!sigHeader) {
+      throw new HttpError(401, 'توقيع HMAC الخاص بـ Webhook شركة الشحن مفقود', { code: 'INVALID_WEBHOOK_SIGNATURE' });
+    }
     const expectedHmac = crypto.createHmac('sha256', secret).update(rawBody || Buffer.from('')).digest('hex');
-
     const eqSafe = (a, b) => {
       const ba = Buffer.from(String(a || ''), 'utf8');
       const bb = Buffer.from(String(b || ''), 'utf8');
       return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
     };
-    const sigOk = sigHeader ? eqSafe(sigHeader.replace(/^sha256=/i, '').toLowerCase(), expectedHmac) : false;
-    const tokOk = tokenHeader ? eqSafe(tokenHeader, secret) : false;
-    if (!sigOk && !tokOk) {
+    const sigOk = eqSafe(sigHeader.replace(/^sha256=/i, '').toLowerCase(), expectedHmac);
+    if (!sigOk) {
       throw new HttpError(401, 'توقيع Webhook شركة الشحن غير صالح', { code: 'INVALID_WEBHOOK_SIGNATURE' });
+    }
+
+    // فحص نافذة الطابع الزمني (±5 دقائق) لمنع إعادة التشغيل في حال أرسل المزوّد ترويسة التوقيت
+    const tsHeader = String(req.headers['x-webhook-timestamp'] || req.headers['x-courier-timestamp'] || '').trim();
+    if (tsHeader) {
+      const parsedNum = Number(tsHeader);
+      const tsMs = Number.isFinite(parsedNum)
+        ? (parsedNum > 1e12 ? parsedNum : parsedNum * 1000)
+        : Date.parse(tsHeader);
+      if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 5 * 60_000) {
+        throw new HttpError(401, 'طابع وقت Webhook غير صالح أو منتهي الصلاحية (حماية ضد Replay)', { code: 'STALE_WEBHOOK' });
+      }
     }
 
     const awb = String(body?.trackingNumber || body?.awbNumber || body?.barcode || body?.shipmentNumber || '').trim();
@@ -219,11 +237,24 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     const statusText = String(body?.state?.value || body?.state || body?.status || body?.UpdateDescription || '').trim().slice(0, 120);
     const mapped = /deliver/i.test(statusText) ? 2 : /return|rto|reject|terminat|cancel/i.test(statusText) ? 3 : /picked|transit|out for|dispatch|ship/i.test(statusText) ? 1 : null;
 
-    const order = q('SELECT * FROM orders WHERE awb_number = ? ORDER BY id DESC LIMIT 1').get(awb);
+    // معرّف فريد للحدث لمنع إعادة التشغيل (Replay Protection)
+    const explicitEventId = String(req.headers['x-webhook-id'] || req.headers['x-event-id'] || body?.eventId || body?.event_id || '').trim().slice(0, 128);
+    const eventId = explicitEventId || crypto.createHash('sha256')
+      .update(`${courierKey}:${awb}:${statusText}:${tsHeader || (rawBody ? rawBody.toString('utf8') : '')}`)
+      .digest('hex');
+
+    // مطابقة الطلب مع التحقق الصارم من تبعية الطلب لنفس شركة الشحن المرسلة
+    const order = q('SELECT * FROM orders WHERE awb_number = ? AND (LOWER(courier) = ? OR courier = ?) ORDER BY id DESC LIMIT 1')
+      .get(awb, courierKey, courierLabel);
     if (!order) return { ok: true, matched: false, awbNumber: awb };
 
     const restoredIds = [];
-    tx(() => {
+    const outcome = tx(() => {
+      const ins = q('INSERT OR IGNORE INTO courier_webhook_events (courier, event_id, awb_number, created_at) VALUES (?, ?, ?, ?)')
+        .run(courierKey, eventId, awb, nowIso());
+      if (ins.changes === 0) {
+        return { duplicate: true };
+      }
       if (mapped === 2 && order.status !== 2 && order.status !== 3 && order.status !== 4) {
         q('UPDATE orders SET courier_status = ?, status = 2, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?')
           .run(statusText || 'delivered', nowIso(), order.id);
@@ -242,7 +273,12 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       } else if (statusText) {
         q('UPDATE orders SET courier_status = ? WHERE id = ?').run(statusText, order.id);
       }
+      return { duplicate: false };
     });
+
+    if (outcome.duplicate) {
+      return { ok: true, matched: true, duplicate: true, orderId: order.id, awbNumber: awb, status: order.status };
+    }
 
     if (connectors && restoredIds.length) {
       for (const pid of restoredIds) {
@@ -258,8 +294,8 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       }
     }
 
-    logAudit(order.user_id, 'courier.webhook_update', 'order', order.id, { courier: courierKey, awbNumber: awb, statusText, mapped }, ip);
-    return { ok: true, matched: true, orderId: order.id, awbNumber: awb, status: mapped ?? order.status };
+    logAudit(order.user_id, 'courier.webhook_update', 'order', order.id, { courier: courierKey, awbNumber: awb, statusText, mapped, eventId }, ip);
+    return { ok: true, matched: true, duplicate: false, orderId: order.id, awbNumber: awb, status: mapped ?? order.status };
   }, { auth: false, webhook: true });
 
   // ── محرك الربحية الحقيقية (Sellerboard-Grade P&L)، دُفعات FIFO، المصاريف التشغيلية، وتسويات CSV ──

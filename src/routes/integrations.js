@@ -160,7 +160,12 @@ module.exports = (r, app) => {
 
   r.post('/api/integrations/outbox/process', async ({ user }) => {
     noDemo(user);
-    const out = connectors.processSyncOutbox ? await connectors.processSyncOutbox(20) : { processed: 0, succeeded: 0, failed: 0 };
+    if (!limiter.hit(`outbox-proc:${user.id}`, 15, 600_000)) {
+      throw new HttpError(429, 'طلبات معالجة طابور المزامنة كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
+    }
+    const out = connectors.processSyncOutbox
+      ? await connectors.processSyncOutbox(20, { userId: user.id })
+      : { processed: 0, succeeded: 0, failed: 0 };
     return { ok: true, ...out, items: connectors.listOutbox ? connectors.listOutbox(user.id, 20) : [] };
   });
 
@@ -228,21 +233,27 @@ module.exports = (r, app) => {
     };
   });
 
-  /** ربط Amazon SP-API بضغطة واحدة عبر LWA OAuth (يستخدم Cookie موقّعة HttpOnly للتحقق من state) */
+  /** ربط Amazon SP-API بضغطة واحدة عبر LWA OAuth (يستخدم Cookie موقّعة HttpOnly بمفتاح HKDF فرعي مستقل للتحقق من state) */
   const crypto = require('node:crypto');
   const { parseCookies } = require('../http');
+  const { deriveSubkey } = require('../security');
+  const oauthStateKey = deriveSubkey(app.cfg.secret, 'amazon-oauth-state-v1', 32);
+
+  const safeEqualStr = (a, b) => {
+    const ba = Buffer.from(String(a || ''), 'utf8');
+    const bb = Buffer.from(String(b || ''), 'utf8');
+    return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
+  };
   const signState = (payload) => {
     const raw = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    const sig = crypto.createHmac('sha256', app.cfg.secret).update(raw).digest('base64url');
+    const sig = crypto.createHmac('sha256', oauthStateKey).update(raw).digest('base64url');
     return `${raw}.${sig}`;
   };
   const verifyState = (cookieVal) => {
     if (!cookieVal || !cookieVal.includes('.')) return null;
     const [raw, sig] = cookieVal.split('.');
-    const expected = crypto.createHmac('sha256', app.cfg.secret).update(raw).digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const expected = crypto.createHmac('sha256', oauthStateKey).update(raw).digest('base64url');
+    if (!safeEqualStr(sig, expected)) return null;
     try {
       const obj = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
       if (!obj || Date.now() > Number(obj.exp || 0)) return null;
@@ -252,13 +263,16 @@ module.exports = (r, app) => {
 
   r.get('/api/integrations/amazon/oauth/start', ({ user, res }) => {
     noDemo(user);
+    if (!limiter.hit(`amz-oauth-start:${user.id}`, 15, 600_000)) {
+      throw new HttpError(429, 'طلبات ربط أمازون كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
+    }
     const appId = app.cfg.amazonAppId;
     if (!appId || !app.cfg.amazonClientId || !app.cfg.amazonClientSecret) {
       throw new HttpError(503, 'لم يتم تفعيل ربط Amazon OAuth الموحّد على الخادم بعد (أضف AMAZON_SP_APP_ID و AMAZON_LWA_CLIENT_ID/SECRET). يمكنك إدخال المفاتيح يدويًا.');
     }
     const nonce = crypto.randomBytes(24).toString('base64url');
     const signed = signState({ nonce, userId: user.id, exp: Date.now() + 600_000 });
-    const secure = app.cfg.enforcedProd ? '; Secure' : '';
+    const secure = app.cfg.secureCookie ? '; Secure' : '';
     res.setHeader('Set-Cookie', `of_amz_state=${signed}; Path=/api/integrations/amazon/oauth; HttpOnly; SameSite=Lax; Max-Age=600${secure}`);
     const base = (app.cfg.appUrl || 'http://localhost:3000').replace(/\/+$/, '');
     const redirectUri = `${base}/api/integrations/amazon/oauth/callback`;
@@ -267,16 +281,28 @@ module.exports = (r, app) => {
   });
 
   r.get('/api/integrations/amazon/oauth/callback', async ({ req, res, query, ip }) => {
+    if (!limiter.hit(`amz-oauth-cb:${ip}`, 20, 600_000)) {
+      throw new HttpError(429, 'محاولات تفويض أمازون كثيرة، انتظر قليلًا', { code: 'RATE_LIMITED' });
+    }
     const cookies = parseCookies(req.headers.cookie);
     const stateObj = verifyState(cookies.of_amz_state);
-    const secure = app.cfg.enforcedProd ? '; Secure' : '';
+    const secure = app.cfg.secureCookie ? '; Secure' : '';
     res.setHeader('Set-Cookie', `of_amz_state=; Path=/api/integrations/amazon/oauth; HttpOnly; SameSite=Lax; Max-Age=0${secure}`);
 
     const code = String(query.spapi_oauth_code || '').trim();
     const state = String(query.state || '').trim();
     const sellerId = String(query.selling_partner_id || '').trim();
-    if (!stateObj || !state || stateObj.nonce !== state) {
+    if (!stateObj || !state || !safeEqualStr(stateObj.nonce, state)) {
       throw new HttpError(400, 'رمز التحقق (OAuth State) غير صالح أو منتهي الصلاحية');
+    }
+    // إذا كانت جلسة المستخدم موجودة في نفس المتصفح، يجب أن تطابق نفس الحساب الذي بدأ عملية الربط
+    const activeUser = app.session.read(req);
+    if (activeUser && Number(activeUser.id) !== Number(stateObj.userId)) {
+      throw new HttpError(403, 'تعارض بين جلسة الحساب الحالي وطلب تفويض أمازون؛ أعد المحاولة من نفس الحساب.');
+    }
+    const targetUser = q("SELECT id, status, is_demo FROM users WHERE id = ? AND status = 'active' AND is_demo = 0").get(stateObj.userId);
+    if (!targetUser) {
+      throw new HttpError(403, 'الحساب غير متاح أو غير نشط لإتمام ربط أمازون');
     }
     if (!code || !sellerId) {
       throw new HttpError(400, 'بيانات التفويض من أمازون غير مكتملة');
@@ -293,7 +319,9 @@ module.exports = (r, app) => {
     const tokRes = await app.cfg.fetch('https://api.amazon.com/auth/o2/token', {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: form.toString()
+      body: form.toString(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(12_000)
     });
     const tokJson = await tokRes.json().catch(() => ({}));
     if (!tokRes.ok || !tokJson.refresh_token) {

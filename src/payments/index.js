@@ -106,39 +106,66 @@ function createPayments(app) {
     });
   }
 
-  /** يبدأ عملية دفع: تحقق → سجل معلّق → استدعاء المزوّد → تسوية فورية أو تحويل لصفحة الدفع */
-  async function checkout({ user, target, cycle, quote, method, body, baseUrl }) {
+  /** يبدأ عملية دفع: تحقق → حجز ذرّي للكوبون + سجل معلّق → استدعاء المزوّد → تسوية فورية أو تحويل لصفحة الدفع */
+  async function checkout({ user, target, cycle, quote, method, body, baseUrl, reserveCoupon = null }) {
     if (!provider) throw new HttpError(503, 'الدفع الإلكتروني غير مُفعّل حاليًا. تواصل مع الدعم.');
     if (!provider.methods.includes(method)) throw bad('طريقة الدفع غير متاحة');
 
     const idem = body.idempotencyKey == null ? null : String(body.idempotencyKey);
     if (idem !== null && !/^[\w-]{8,64}$/.test(idem)) throw bad('مفتاح منع التكرار غير صالح');
-    if (idem) {
-      const existing = q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem);
-      if (existing && (existing.status === 'pending' || existing.status === 'paid')) return { row: existing, reused: true };
-      // محاولة فاشلة/ملغاة: تُفرَج عن المفتاح ليعاد استخدامه بمحاولة جديدة
-      if (existing) q('UPDATE plan_payments SET idem_key = NULL WHERE id = ?').run(existing.id);
-    }
 
     const checked = provider.validate({ method, input: body });
     const now = Date.now();
     const iso = new Date(now).toISOString();
-    q("UPDATE plan_payments SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status = 'pending' AND created_at < ?")
-      .run(iso, user.id, new Date(now - PENDING_TTL_MS).toISOString());
-
-    const txRef = `OF-PAY-${new Date(now).getUTCFullYear()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     const days = cycle === 'yearly' ? 365 : 30;
-    let rowId;
-    try {
-      rowId = q(`INSERT INTO plan_payments (user_id, tx_ref, plan, cycle, method, amount, vat, discount, coupon, payer_info, status, period_start, period_end, created_at, provider, currency, idem_key, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`).run(
-        user.id, txRef, target.id, cycle, method, quote.total, quote.vat, quote.discount, quote.coupon, checked.payerInfo || '',
-        iso, new Date(now + days * DAY_MS).toISOString(), iso, provider.id, cfg.payments.currency, idem, iso
-      ).lastInsertRowid;
-    } catch (e) {
-      if (idem && /UNIQUE/i.test(String(e.message))) return { row: q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem), reused: true };
-      throw e;
-    }
+
+    // معاملة ذرّية واحدة: فحص idempotency + حجز الكوبون (used_count / once_per_user) + إدراج العملية المعلّقة قبل أي اتصال شبكي
+    const init = tx(() => {
+      if (idem) {
+        const existing = q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem);
+        if (existing && (existing.status === 'pending' || existing.status === 'paid')) return { row: existing, reused: true, reservedCouponCode: '' };
+        // محاولة فاشلة/ملغاة: تُفرَج عن المفتاح ليعاد استخدامه بمحاولة جديدة
+        if (existing) q('UPDATE plan_payments SET idem_key = NULL WHERE id = ?').run(existing.id);
+      }
+
+      let activeQuote = quote;
+      let reservedCouponCode = '';
+      if (typeof reserveCoupon === 'function') {
+        const resv = reserveCoupon();
+        if (resv && resv.quote) activeQuote = resv.quote;
+        if (resv && resv.reservedCode) reservedCouponCode = resv.reservedCode;
+      }
+
+      q("UPDATE plan_payments SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status = 'pending' AND created_at < ?")
+        .run(iso, user.id, new Date(now - PENDING_TTL_MS).toISOString());
+
+      const txRef = `OF-PAY-${new Date(now).getUTCFullYear()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      let rowId;
+      try {
+        rowId = q(`INSERT INTO plan_payments (user_id, tx_ref, plan, cycle, method, amount, vat, discount, coupon, payer_info, status, period_start, period_end, created_at, provider, currency, idem_key, updated_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`).run(
+          user.id, txRef, target.id, cycle, method, activeQuote.total, activeQuote.vat, activeQuote.discount, activeQuote.coupon, checked.payerInfo || '',
+          iso, new Date(now + days * DAY_MS).toISOString(), iso, provider.id, cfg.payments.currency, idem, iso
+        ).lastInsertRowid;
+      } catch (e) {
+        if (idem && /UNIQUE/i.test(String(e.message))) {
+          if (reservedCouponCode) {
+            q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(reservedCouponCode);
+          }
+          return { row: q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem), reused: true, reservedCouponCode: '' };
+        }
+        throw e;
+      }
+      return { rowId, txRef, reused: false, reservedCouponCode };
+    });
+
+    if (init.reused) return { row: init.row, reused: true };
+
+    const { rowId, txRef, reservedCouponCode } = init;
+    const releaseCoupon = () => {
+      if (!reservedCouponCode) return;
+      try { q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(reservedCouponCode); } catch (_) {}
+    };
 
     const payment = q('SELECT * FROM plan_payments WHERE id = ?').get(rowId);
     let result;
@@ -153,6 +180,7 @@ function createPayments(app) {
       });
     } catch (e) {
       q("UPDATE plan_payments SET status = 'failed', updated_at = ? WHERE id = ?").run(new Date().toISOString(), rowId);
+      releaseCoupon();
       throw e;
     }
     if (result.providerRef) q('UPDATE plan_payments SET provider_ref = ? WHERE id = ?').run(String(result.providerRef).slice(0, 120), rowId);
@@ -161,6 +189,7 @@ function createPayments(app) {
       settle(txRef, { status: 'paid', amount: payment.amount, currency: payment.currency, providerRef: result.providerRef });
     } else if (result.status === 'failed') {
       settle(txRef, { status: 'failed' });
+      releaseCoupon();
       throw new HttpError(402, result.message || 'فشلت عملية الدفع، جرّب وسيلة أخرى.');
     }
     return { row: q('SELECT * FROM plan_payments WHERE id = ?').get(rowId), redirectUrl: result.redirectUrl };

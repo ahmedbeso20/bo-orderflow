@@ -17,7 +17,7 @@ const { createLogger } = require('./logger');
 const { sendSecurityAlert, trackOwnerLoginIp } = require('./alerts');
 const pkg = require('../package.json');
 
-const SECURITY_LIMIT_PREFIXES = ['login-', '2fa-', 'reg:', 'forgot-', 'reset-', 'contact:', 'otp-', 'export-', 'verify-resend:', 'demo:', 'bulk-exp:'];
+const SECURITY_LIMIT_PREFIXES = ['login-', '2fa-', 'reg:', 'forgot-', 'reset-', 'contact:', 'otp-', 'export-', 'verify-resend:', 'demo:', 'bulk-exp:', 'wh-courier:', 'amz-oauth', 'outbox-proc:', 'prod-import:'];
 const isSecurityLimitKey = (key) => SECURITY_LIMIT_PREFIXES.some((p) => String(key || '').startsWith(p));
 
 /** يضمن وجود حساب المالك الوحيد فقط (1 Owner Max — محمي بفهرس فريد في قاعدة البيانات) */
@@ -457,6 +457,9 @@ function createApp(overrides = {}) {
     store.q('DELETE FROM users WHERE is_demo = 1 AND created_at < ?').run(new Date(Date.now() - cfg.demoTtlSec * 1000).toISOString());
     try {
       store.q('DELETE FROM auth_tokens WHERE expires_at < ? OR (used_at IS NOT NULL AND used_at < ?)').run(now, new Date(Date.now() - 86400_000).toISOString());
+    } catch (_) {}
+    try {
+      store.q('DELETE FROM courier_webhook_events WHERE created_at < ?').run(new Date(Date.now() - 30 * 86400_000).toISOString());
     } catch (_) {}
 
     // TASK 6: تنظيف صفوف rate_limits المنتهية

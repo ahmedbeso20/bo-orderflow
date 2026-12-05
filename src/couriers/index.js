@@ -4,7 +4,7 @@
 
 const { HttpError, bad, nowIso, parseJson } = require('../util');
 const { COD } = require('../domain');
-const { assertSafeExternalUrl, assertSafeExternalUrlWithDns, callJson, callWithRetry, maskSecret } = require('../connectors');
+const { assertSafeExternalUrl, assertSafeExternalUrlWithDns, safeTrackingUrl, callJson, callWithRetry, maskSecret } = require('../connectors');
 
 const COURIER_KEYS = ['bosta', 'aramex', 'mylerz'];
 
@@ -233,7 +233,7 @@ const ADAPTERS = {
       if (!awbNumber) throw new HttpError(502, 'لم تُرجع بوابة أرامكس رقم بوليصة (AWB ID)');
       return {
         awbNumber,
-        trackingUrl: ship.ShipmentLabel?.LabelURL || `https://www.aramex.com/track/results?ShipmentNumber=${encodeURIComponent(awbNumber)}`,
+        trackingUrl: safeTrackingUrl(ship.ShipmentLabel?.LabelURL) || `https://www.aramex.com/track/results?ShipmentNumber=${encodeURIComponent(awbNumber)}`,
         courierStatus: 'created',
         raw: res.data
       };

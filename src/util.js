@@ -43,16 +43,26 @@ function email(v) {
   return s;
 }
 const COMMON_WEAK_PASSWORDS = new Set([
-  '12345678', '123456789', '1234567890', '01234567', '012345678',
-  'password', 'password1', 'password123', 'pass1234', 'qwerty12',
-  'qwerty123', 'admin123', 'admin1234', 'welcome1', 'welcome123',
-  'iloveyou', 'abc12345', 'abcdef12', 'letmein1', 'orderflow'
+  '12345678', '123456789', '1234567890', '01234567', '012345678', '12341234',
+  '11111111', '00000000', '87654321', '987654321', '123456789a', '12345678a',
+  'password', 'password1', 'password123', 'password1234', 'pass1234', 'pass@123',
+  'qwerty12', 'qwerty123', 'qwertyui', 'qwertyuiop', 'admin123', 'admin1234',
+  'admin12345', 'admin@123', 'welcome1', 'welcome123', 'iloveyou', 'abc12345',
+  'abcdef12', 'abcdefgh', 'letmein1', 'orderflow', 'orderflow123', 'orderflow2026',
+  'egypt123', 'egypt1234', 'cairo123', 'mohamed1', 'ahmed123', 'p@ssw0rd', 'p@ssword'
 ]);
-function password(v, phoneNo) {
+const SEQUENTIAL_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz';
+function isSequentialPassword(s) {
+  const lower = s.toLowerCase();
+  return lower.length >= 8 && (SEQUENTIAL_CHARS.includes(lower) || SEQUENTIAL_CHARS.split('').reverse().join('').includes(lower));
+}
+function password(v, phoneNo, { minLength = 8 } = {}) {
   const s = String(v ?? '');
-  if (s.length < 8 || s.length > 128) throw bad('كلمة المرور يجب أن تكون ٨ أحرف على الأقل');
-  if (s === phoneNo) throw bad('اختر كلمة مرور مختلفة عن رقم الموبايل');
-  if (COMMON_WEAK_PASSWORDS.has(s.trim().toLowerCase()) || /^(.)\1+$/.test(s)) {
+  if (s.length < minLength || s.length > 128) {
+    throw bad(`كلمة المرور يجب أن تكون ${minLength} أحرف على الأقل`);
+  }
+  if (phoneNo && s === phoneNo) throw bad('اختر كلمة مرور مختلفة عن رقم الموبايل');
+  if (COMMON_WEAK_PASSWORDS.has(s.trim().toLowerCase()) || /^(.)\1+$/.test(s) || isSequentialPassword(s.trim())) {
     throw bad('كلمة المرور ضعيفة جدًا أو شائعة، اختر كلمة مرور أقوى تحتوي على أحرف وأرقام');
   }
   return s;

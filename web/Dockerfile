@@ -11,6 +11,11 @@ COPY --from=deps /web/node_modules ./node_modules
 COPY . .
 RUN npm run build
 
+FROM node:22-alpine AS prod-deps
+WORKDIR /web
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi
+
 FROM node:22-alpine AS runner
 WORKDIR /web
 ENV NODE_ENV=production
@@ -22,7 +27,7 @@ COPY --from=builder /web/package.json ./package.json
 COPY --from=builder /web/next.config.ts ./next.config.ts
 COPY --from=builder /web/public ./public
 COPY --from=builder /web/.next ./.next
-COPY --from=deps /web/node_modules ./node_modules
+COPY --from=prod-deps /web/node_modules ./node_modules
 
 RUN chown -R node:node /web
 USER node

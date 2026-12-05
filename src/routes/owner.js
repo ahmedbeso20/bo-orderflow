@@ -220,7 +220,7 @@ module.exports = (r, app) => {
     const mail = email(body.email);
     if (!mail) throw bad('البريد الإلكتروني للمشرف مطلوب');
     const ph = body.phone ? phone(body.phone) : `0109900${String(Date.now()).slice(-4)}`;
-    const pw = password(body.password, ph);
+    const pw = password(body.password, ph, { minLength: 12 });
     const perms = normalizePermissions(body.permissions);
 
     if (q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
@@ -274,7 +274,7 @@ module.exports = (r, app) => {
   // تغيير كلمة مرور المشرف + إبطال جلساته الحالية فورًا
   r.post('/api/owner/moderators/:id/password', async ({ user, params, body, ip }) => {
     const mod = findModeratorStrict(params.id);
-    const nextPw = password(body.password || body.next, mod.phone);
+    const nextPw = password(body.password || body.next, mod.phone, { minLength: 12 });
     const hash = await hashPassword(nextPw);
     q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, mod.id);
     logAudit(user.id, 'moderator.change_password', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);

@@ -13,9 +13,20 @@ const MIME = {
 
 const CSP_BASE = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; frame-src 'self' https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'";
 
+function parseCookies(header = '') {
+  const out = {};
+  for (const part of String(header || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 1) continue;
+    try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* تجاهل */ }
+  }
+  return out;
+}
+
 function securityHeaders(res, cfg) {
+  const strictProd = Boolean(cfg.enforcedProd || cfg.production);
   let frameDirective;
-  if (cfg.production && !cfg.allowIframe) {
+  if (strictProd && !cfg.allowIframe) {
     frameDirective = "frame-ancestors 'none'";
     res.setHeader('X-Frame-Options', 'DENY');
   } else if (cfg.allowIframe) {
@@ -24,7 +35,7 @@ function securityHeaders(res, cfg) {
     frameDirective = "frame-ancestors 'self'";
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   }
-  const csp = cfg.production
+  const csp = strictProd
     ? `${CSP_BASE}; ${frameDirective}; upgrade-insecure-requests`
     : `${CSP_BASE}; ${frameDirective}`;
   res.setHeader('Content-Security-Policy', csp);
@@ -35,7 +46,7 @@ function securityHeaders(res, cfg) {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
-  if (cfg.hsts && cfg.production) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  if (cfg.hsts && strictProd) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
 }
 
 /** راوتر بسيط: مسارات مثل /api/orders/:id/status */
@@ -214,4 +225,4 @@ function createStatic(dir) {
   };
 }
 
-module.exports = { createRouter, createLimiter, createSqliteLimiter, createStatic, readBody, clientIp, sendJson, sendText, securityHeaders };
+module.exports = { createRouter, createLimiter, createSqliteLimiter, createStatic, readBody, clientIp, sendJson, sendText, securityHeaders, parseCookies };

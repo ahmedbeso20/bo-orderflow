@@ -233,7 +233,7 @@ module.exports = (r, app) => {
   });
 
   // صفحة المرتجعات وتحليلات RTO
-  r.get('/api/returns', ({ user, query }) => {
+  r.get('/api/returns', ({ user, query, ip }) => {
     const search = String(query.q ?? '').trim().slice(0, 60).toLowerCase();
     let returns = q('SELECT * FROM orders WHERE user_id = ? AND status = 3 ORDER BY created_at DESC, id DESC LIMIT 500')
       .all(user.id).map(model.orderOf);
@@ -242,6 +242,16 @@ module.exports = (r, app) => {
       returns = returns.filter((o) => `${o.customer} ${o.phone} ${o.gov} ${o.courier} ${o.items}`.toLowerCase().includes(search));
     }
     returns = returns.slice(0, 100);
+    if (logPiiAccess && returns.length > 0) {
+      logPiiAccess({
+        actorId: user._impersonatedBy || user.id,
+        ownerUserId: user.id,
+        action: user._impersonatedBy ? 'impersonate_view_returns' : 'returns_list',
+        targetType: 'order',
+        count: returns.length,
+        ip
+      });
+    }
     const stats = q(`SELECT
         COALESCE(SUM(status = 3), 0) totalReturns,
         COALESCE(SUM(status = 2), 0) totalDelivered,

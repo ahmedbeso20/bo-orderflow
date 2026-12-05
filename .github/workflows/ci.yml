@@ -41,5 +41,9 @@ jobs:
         working-directory: web
         run: npm run build
 
-      - name: Audit production dependencies (non-blocking)
-        run: npm audit --omit=dev --audit-level=high || true
+      - name: Audit root production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit web production dependencies
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=high

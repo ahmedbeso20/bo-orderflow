@@ -38,8 +38,8 @@ async function waitForHealth(port, timeoutMs = 8000) {
 }
 
 describe('Cloud Run & container startup readiness', () => {
-  it('starts server.js cleanly in Cloud Run production env without pre-set secrets and answers /api/health', async (t) => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-'));
+  it('enforces fail-closed startup by default in Cloud Run production env without explicit secrets', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-strict-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
     const port = await getFreePort();
 
@@ -52,6 +52,35 @@ describe('Cloud Run & container startup readiness', () => {
         HOST: '0.0.0.0',
         PORT: String(port),
         DATA_DIR: tmpDir
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+    });
+    assert.notEqual(exitCode, 0);
+    assert.match(stderr, /SESSION_SECRET/);
+  });
+
+  it('starts server.js cleanly in Cloud Run production env when ALLOW_EPHEMERAL_SECRETS=1 is opted in and answers /api/health', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        K_SERVICE: 'bo-orderflow',
+        HOST: '0.0.0.0',
+        PORT: String(port),
+        DATA_DIR: tmpDir,
+        ALLOW_EPHEMERAL_SECRETS: '1'
       },
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -82,7 +111,7 @@ describe('Cloud Run & container startup readiness', () => {
     assert.equal(exitCode, 0);
   });
 
-  it('enforces fail-closed startup when REQUIRE_EXPLICIT_SECRETS=1', async (t) => {
+  it('enforces fail-closed startup when REQUIRE_EXPLICIT_SECRETS=1 even if ALLOW_EPHEMERAL_SECRETS=1', async (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-strict-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
     const port = await getFreePort();
@@ -95,6 +124,7 @@ describe('Cloud Run & container startup readiness', () => {
         K_SERVICE: 'bo-orderflow',
         PORT: String(port),
         DATA_DIR: tmpDir,
+        ALLOW_EPHEMERAL_SECRETS: '1',
         REQUIRE_EXPLICIT_SECRETS: '1'
       },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -110,11 +140,16 @@ describe('Cloud Run & container startup readiness', () => {
     assert.match(stderr, /SESSION_SECRET/);
   });
 
-  it('reuses persisted runtime secrets across calls and handles empty PORT cleanly', (t) => {
+  it('reuses persisted runtime secrets when ALLOW_EPHEMERAL_SECRETS=1 and handles empty PORT cleanly', (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-overrides-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
+    const strictEnv = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
+    const strictOverrides = resolveServerRuntimeOverrides(strictEnv);
+    assert.equal(strictOverrides.secret, undefined);
+    assert.equal(strictOverrides.dataEncryptionKey, undefined);
+
+    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir, ALLOW_EPHEMERAL_SECRETS: '1' };
     const first = resolveServerRuntimeOverrides(env);
     const second = resolveServerRuntimeOverrides(env);
     assert.equal(first.secret.length, 96);

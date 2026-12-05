@@ -9,11 +9,16 @@ const KDF_SALT = Buffer.from('orderflow-security-kdf-salt-v1', 'utf8');
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const WEAK_PASSWORDS = new Set([
-  '12345678', '123456789', '1234567890', '01234567', '012345678',
-  'password', 'password1', 'password123', 'pass1234', 'qwerty12',
-  'qwerty123', 'admin123', 'admin1234', 'welcome1', 'welcome123',
-  'iloveyou', 'abc12345', 'abcdef12', 'letmein1', 'orderflow'
+  '12345678', '123456789', '1234567890', '01234567', '012345678', '12341234',
+  '11111111', '00000000', '87654321', '987654321', '123456789a', '12345678a',
+  'password', 'password1', 'password123', 'password1234', 'pass1234', 'pass@123',
+  'qwerty12', 'qwerty123', 'qwertyui', 'qwertyuiop', 'admin123', 'admin1234',
+  'admin12345', 'admin@123', 'welcome1', 'welcome123', 'iloveyou', 'abc12345',
+  'abcdef12', 'abcdefgh', 'letmein1', 'orderflow', 'orderflow123', 'orderflow2026',
+  'egypt123', 'egypt1234', 'cairo123', 'mohamed1', 'ahmed123', 'p@ssw0rd', 'p@ssword'
 ]);
+
+const SEQUENTIAL_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz';
 
 /** يشتق مفتاحًا فرعيًا مستقلًا لكل غرض أمني باستخدام HKDF-SHA256 */
 function deriveSubkey(masterSecret, purpose, length = 32) {
@@ -131,12 +136,13 @@ function sanitizePayload(input, { maxDepth = 12, maxKeys = 500 } = {}) {
   return walk(input, 0);
 }
 
-/** فحص قوة كلمة المرور ضد الكلمات الشائعة والأنماط المتكررة */
+/** فحص قوة كلمة المرور ضد الكلمات الشائعة والأنماط المتكررة والمتسلسلة */
 function isWeakPassword(pw) {
   const s = String(pw || '');
   const lower = s.trim().toLowerCase();
   if (WEAK_PASSWORDS.has(lower)) return true;
   if (/^(.)\1+$/.test(s)) return true;
+  if (lower.length >= 8 && (SEQUENTIAL_CHARS.includes(lower) || SEQUENTIAL_CHARS.split('').reverse().join('').includes(lower))) return true;
   return false;
 }
 

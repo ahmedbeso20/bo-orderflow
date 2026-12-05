@@ -69,6 +69,7 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
         details: safeDetails,
         createdAt: ts
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(5000)
     })).catch(() => {});
   }

@@ -246,19 +246,19 @@ test('إدارة المشرفين: الحد الأقصى 3، تخصيص الصل
   await loginStaff(owner, 'owner@orderflow.eg', 'OwnerPassword@2026');
 
   // إنشاء 3 مشرفين
-  const m1 = (await owner.post('/api/owner/moderators', { fullName: 'مشرف ١', email: 'm1@of.eg', phone: '01010000001', password: 'Password@1' })).data.moderator;
-  const m2 = (await owner.post('/api/owner/moderators', { fullName: 'مشرف ٢', email: 'm2@of.eg', phone: '01010000002', password: 'Password@2' })).data.moderator;
-  const m3 = (await owner.post('/api/owner/moderators', { fullName: 'مشرف ٣', email: 'm3@of.eg', phone: '01010000003', password: 'Password@3' })).data.moderator;
+  const m1 = (await owner.post('/api/owner/moderators', { fullName: 'مشرف ١', email: 'm1@of.eg', phone: '01010000001', password: 'ModPassword@20261' })).data.moderator;
+  const m2 = (await owner.post('/api/owner/moderators', { fullName: 'مشرف ٢', email: 'm2@of.eg', phone: '01010000002', password: 'ModPassword@20262' })).data.moderator;
+  const m3 = (await owner.post('/api/owner/moderators', { fullName: 'مشرف ٣', email: 'm3@of.eg', phone: '01010000003', password: 'ModPassword@20263' })).data.moderator;
   assert.ok(m1.id && m2.id && m3.id);
 
   // محاولة إنشاء مشرف رابع تُرفض بـ 409 MODERATOR_LIMIT_REACHED
-  const m4 = await owner.post('/api/owner/moderators', { fullName: 'مشرف ٤', email: 'm4@of.eg', phone: '01010000004', password: 'Password@4' });
+  const m4 = await owner.post('/api/owner/moderators', { fullName: 'مشرف ٤', email: 'm4@of.eg', phone: '01010000004', password: 'ModPassword@20264' });
   assert.equal(m4.status, 409);
   assert.equal(m4.data.code, 'MODERATOR_LIMIT_REACHED');
 
   // تسجيل دخول مشرف ١ وإعداد 2FA الإلزامي
   const mod1 = s.client();
-  const mod1Info = await loginStaff(mod1, 'm1@of.eg', 'Password@1');
+  const mod1Info = await loginStaff(mod1, 'm1@of.eg', 'ModPassword@20261');
   assert.equal(mod1Info.status, 200);
 
   // عميل جديد بانتظار التفعيل
@@ -307,7 +307,7 @@ test('إدارة المشرفين: الحد الأقصى 3، تخصيص الصل
   assert.equal(rejectLog.actorRole, 'moderator');
 
   // يمكن الآن إنشاء مشرف بديل في الخانة الثالثة
-  const mNew = await owner.post('/api/owner/moderators', { fullName: 'مشرف بديل', email: 'mnew@of.eg', phone: '01010000009', password: 'Password@9' });
+  const mNew = await owner.post('/api/owner/moderators', { fullName: 'مشرف بديل', email: 'mnew@of.eg', phone: '01010000009', password: 'ModPassword@20269' });
   assert.equal(mNew.status, 200);
 });
 

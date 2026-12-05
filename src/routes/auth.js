@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const {
-  hashPassword, verifyPassword, verifyTotpCode,
+  hashPassword, verifyPassword, needsPasswordRehash, verifyTotpCode,
   normalizeRecoveryCode
 } = require('../auth');
 const { checkLoginStatus, getLoginRedirect } = require('../rbac');
@@ -327,6 +327,15 @@ module.exports = (r, app) => {
       });
     }
 
+    // ترقية شفافة لهشاشات scrypt القديمة (s1 -> s2) دون التأثير على الجلسات أو تغيير كلمة المرور
+    if (needsPasswordRehash(u.pass_hash)) {
+      try {
+        const upgraded = await hashPassword(pw);
+        q('UPDATE users SET pass_hash = ? WHERE id = ?').run(upgraded, u.id);
+        u.pass_hash = upgraded;
+      } catch (_) {}
+    }
+
     // المصادقة الثنائية إلزامية للمالك والمشرفين: إذا لم تكن مفعّلة نُصدر جلسة إعداد مقيدة
     if ((u.role === 'owner' || u.role === 'moderator') && u.totp_enabled !== 1) {
       limiter.reset(`login-ip-id:${ip}:${ident}`);
@@ -591,12 +600,18 @@ module.exports = (r, app) => {
     return { ok: true, me: model.meOf(user), redirectTo: '#/dash' };
   }, { auth: false });
 
-  r.post('/api/auth/logout', ({ res, user }) => {
+  r.post('/api/auth/logout', ({ req, res, user }) => {
     // إبطال الجلسة على مستوى الخادم فورًا لمنع إعادة استخدام الكوكي المسروق بعد تسجيل الخروج
     if (user && !user._readOnly && !user.is_demo) {
       q('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?').run(user.id);
     }
     session.clear(res);
+    if (String(req.headers.cookie || '').includes('of_amz_state=')) {
+      const existing = res.getHeader('Set-Cookie');
+      const secure = cfg.secureCookie ? '; Secure' : '';
+      const clearOauth = `of_amz_state=; Path=/api/integrations/amazon/oauth; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+      res.setHeader('Set-Cookie', Array.isArray(existing) ? [...existing, clearOauth] : [existing, clearOauth].filter(Boolean));
+    }
     return { ok: true };
   }, { auth: false });
 

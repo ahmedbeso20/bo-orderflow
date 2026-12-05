@@ -79,6 +79,7 @@ function createLogger(cfg = {}) {
         text: `[OrderFlow ${source}] ${payload.message} (reqId: ${payload.requestId || 'n/a'})`,
         ...payload
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(5000)
     })).then(() => ({ sent: true })).catch(() => ({ sent: false }));
   }

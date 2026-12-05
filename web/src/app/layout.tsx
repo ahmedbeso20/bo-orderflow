@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import { ThemeProvider } from '@/components/ThemeProvider';
 
+export const dynamic = 'force-dynamic';
+
 export const metadata: Metadata = {
   title: 'OrderFlow — إدارة متاجر أمازون ونون وجوميا',
   description: 'لوحة تحكم موحّدة لإدارة متاجرك على أمازون مصر ونون وجوميا وترينديول وكنز بالجنيه المصري — مخزون موحّد، أرباح حقيقية، تحصيلات COD وفواتير وذكاء اصطناعي.',

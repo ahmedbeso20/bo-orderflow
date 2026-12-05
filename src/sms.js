@@ -53,6 +53,7 @@ function createSms(cfg = {}) {
         method: 'POST',
         headers,
         body: rendered,
+        redirect: 'error',
         signal: AbortSignal.timeout(10_000)
       });
       if (!res.ok) {
@@ -76,6 +77,7 @@ function createSms(cfg = {}) {
           'Content-Type': 'application/x-www-form-urlencoded'
         },
         body: form.toString(),
+        redirect: 'error',
         signal: AbortSignal.timeout(10_000)
       });
       if (!res.ok) {

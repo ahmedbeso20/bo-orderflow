@@ -3,26 +3,37 @@ const crypto = require('node:crypto');
 const { HttpError } = require('./util');
 const { ROLES, hasPermission } = require('./rbac');
 
-const scrypt = (pw, salt) => new Promise((resolve, reject) =>
-  crypto.scrypt(pw.normalize('NFKC'), salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (e, k) => (e ? reject(e) : resolve(k))));
+const SCRYPT_PARAMS = Object.freeze({
+  s1: { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 },
+  s2: { N: 32768, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }
+});
+const CURRENT_SCRYPT_VER = 's2';
+
+const scrypt = (pw, salt, params = SCRYPT_PARAMS[CURRENT_SCRYPT_VER]) => new Promise((resolve, reject) =>
+  crypto.scrypt(pw.normalize('NFKC'), salt, 64, params, (e, k) => (e ? reject(e) : resolve(k))));
 
 async function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
-  return `s1$${salt.toString('base64')}$${(await scrypt(pw, salt)).toString('base64')}`;
+  return `${CURRENT_SCRYPT_VER}$${salt.toString('base64')}$${(await scrypt(pw, salt)).toString('base64')}`;
 }
 
 function hashPasswordSync(pw) {
   const salt = crypto.randomBytes(16);
-  const key = crypto.scryptSync(pw.normalize('NFKC'), salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
-  return `s1$${salt.toString('base64')}$${key.toString('base64')}`;
+  const key = crypto.scryptSync(pw.normalize('NFKC'), salt, 64, SCRYPT_PARAMS[CURRENT_SCRYPT_VER]);
+  return `${CURRENT_SCRYPT_VER}$${salt.toString('base64')}$${key.toString('base64')}`;
 }
 
 async function verifyPassword(pw, stored) {
   const [ver, salt, hash] = String(stored).split('$');
-  if (ver !== 's1' || !salt || !hash) return false;
+  const params = SCRYPT_PARAMS[ver];
+  if (!params || !salt || !hash) return false;
   const expected = Buffer.from(hash, 'base64');
-  const actual = await scrypt(pw, Buffer.from(salt, 'base64'));
+  const actual = await scrypt(pw, Buffer.from(salt, 'base64'), params);
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+function needsPasswordRehash(stored) {
+  return typeof stored === 'string' && stored.startsWith('s1$');
 }
 
 const b64 = (b) => Buffer.from(b).toString('base64url');
@@ -48,7 +59,7 @@ function verifyToken(secret, token) {
 
 function parseCookies(header = '') {
   const out = {};
-  for (const part of header.split(';')) {
+  for (const part of String(header || '').split(';')) {
     const i = part.indexOf('=');
     if (i < 1) continue;
     try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* تجاهل */ }
@@ -56,8 +67,9 @@ function parseCookies(header = '') {
   return out;
 }
 
-const cookie = (name, value, { maxAge, secure, production = true, allowIframe = false }) => {
-  if (!production && allowIframe && secure) {
+const cookie = (name, value, { maxAge, secure, production = true, enforcedProd = false, allowIframe = false }) => {
+  const strictProd = Boolean(production || enforcedProd);
+  if (!strictProd && allowIframe && secure) {
     return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=${maxAge}`;
   }
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
@@ -264,7 +276,7 @@ function createSession(cfg, q) {
       };
       if (setup2fa) claims.setup2fa = 1;
       const token = signToken(signingKey, claims);
-      res.setHeader('Set-Cookie', cookie(cfg.cookieName, token, { maxAge, secure: cfg.secureCookie, production: cfg.production, allowIframe: cfg.allowIframe }));
+      res.setHeader('Set-Cookie', cookie(cfg.cookieName, token, { maxAge, secure: cfg.secureCookie, production: cfg.production, enforcedProd: cfg.enforcedProd, allowIframe: cfg.allowIframe }));
       return token;
     },
     issue2faChallenge(user) {
@@ -300,7 +312,7 @@ function createSession(cfg, q) {
       });
     },
     clear(res) {
-      res.setHeader('Set-Cookie', cookie(cfg.cookieName, '', { maxAge: 0, secure: cfg.secureCookie, production: cfg.production, allowIframe: cfg.allowIframe }));
+      res.setHeader('Set-Cookie', cookie(cfg.cookieName, '', { maxAge: 0, secure: cfg.secureCookie, production: cfg.production, enforcedProd: cfg.enforcedProd, allowIframe: cfg.allowIframe }));
     },
     inspect,
     read(req) {
@@ -313,8 +325,10 @@ module.exports = {
   hashPassword,
   hashPasswordSync,
   verifyPassword,
+  needsPasswordRehash,
   signToken,
   verifyToken,
+  parseCookies,
   cookie,
   base32Encode,
   base32Decode,

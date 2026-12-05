@@ -784,6 +784,16 @@ CREATE TABLE product_images (
   created_at TEXT NOT NULL
 );
 CREATE INDEX product_images_product ON product_images(user_id, product_id, role);
+`, `
+-- الترحيل 15: جدول منع إعادة تشغيل Webhooks شركات الشحن (Replay Protection)
+CREATE TABLE courier_webhook_events (
+  courier TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  awb_number TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (courier, event_id)
+);
+CREATE INDEX courier_webhook_events_created ON courier_webhook_events(created_at);
 `];
 
 const crypto = require('node:crypto');

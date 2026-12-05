@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const dns = require('node:dns');
+const https = require('node:https');
 const net = require('node:net');
 const zlib = require('node:zlib');
 const { HttpError, bad, round2, nowIso, parseJson } = require('../util');
@@ -226,14 +227,28 @@ function assertSafeExternalUrl(raw, label = 'رابط الـ API') {
 }
 
 /**
- * فحص SSRF مع حل DNS فعلي لمنع هجمات DNS Rebinding قبل تنفيذ أي طلب خارجي
+ * تنظيف روابط التتبع/البوالص الواردة من شركات الشحن والأسواق: يسمح بـ https:// عام فقط ويمنع javascript:/data:/الشبكات الداخلية
  */
-async function assertSafeExternalUrlWithDns(raw, label = 'رابط الـ API', { lookupFn } = {}) {
+function safeTrackingUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 400) return '';
+  try {
+    return assertSafeExternalUrl(s, 'رابط التتبع');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * فحص SSRF مع حل DNS فعلي وإرجاع أول عنوان IP عام موثّق لتثبيته في الاتصال (منع DNS Rebinding TOCTOU)
+ */
+async function resolveAndVerifyPublicAddress(raw, label = 'رابط الـ API', { lookupFn } = {}) {
   const normalized = assertSafeExternalUrl(raw, label);
-  if (!normalized) return '';
+  if (!normalized) return { url: '', address: '', family: 0 };
   const u = new URL(normalized);
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (net.isIP(host)) return normalized;
+  const ipVer = net.isIP(host);
+  if (ipVer) return { url: normalized, address: host, family: ipVer };
 
   const resolver = typeof lookupFn === 'function' ? lookupFn : dns.promises.lookup;
   let records;
@@ -246,13 +261,115 @@ async function assertSafeExternalUrlWithDns(raw, label = 'رابط الـ API', 
   if (!list.length) {
     throw bad(`${label}: لم يُرجع النطاق أي عنوان IP صالح`);
   }
+  let chosen = null;
   for (const rec of list) {
     const addr = typeof rec === 'string' ? rec : rec?.address;
     if (!addr || isPrivateOrReservedIp(addr)) {
       throw bad(`${label}: غير مسموح بالاتصال بنطاق يؤول إلى عنوان IP خاص أو محلي`);
     }
+    if (!chosen) {
+      chosen = { address: addr, family: (typeof rec === 'object' && rec?.family) || net.isIP(addr) || 4 };
+    }
   }
-  return normalized;
+  return { url: normalized, address: chosen.address, family: chosen.family };
+}
+
+/**
+ * فحص SSRF مع حل DNS فعلي لمنع هجمات DNS Rebinding قبل تنفيذ أي طلب خارجي
+ */
+async function assertSafeExternalUrlWithDns(raw, label = 'رابط الـ API', { lookupFn } = {}) {
+  const resolved = await resolveAndVerifyPublicAddress(raw, label, { lookupFn });
+  return resolved.url;
+}
+
+const MAX_JSON_RESPONSE_BYTES = 10 * 1024 * 1024; // 10MB
+const MAX_RAW_DOWNLOAD_BYTES = 15 * 1024 * 1024;  // 15MB compressed/raw
+const MAX_GUNZIP_OUTPUT_BYTES = 25 * 1024 * 1024; // 25MB max gunzip output (anti-gzip-bomb)
+const NATIVE_FETCH = globalThis.fetch;
+
+/**
+ * تنفيذ طلب HTTPS مثبّت على عنوان IP الموثَّق مسبقًا (يغلق فجوة DNS Rebinding TOCTOU نهائيًا + يمنع 3xx + يقيّد حجم الرد)
+ */
+function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
+  const u = new URL(urlStr);
+  const timeoutMs = opts.timeoutMs || REQUEST_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes || MAX_JSON_RESPONSE_BYTES;
+  const headers = { ...(opts.headers || {}) };
+  let bodyBuf = null;
+  if (opts.body !== undefined && opts.body !== null) {
+    bodyBuf = Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(String(opts.body), 'utf8');
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+      headers['content-length'] = String(bodyBuf.length);
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const cleanHost = u.hostname.replace(/^\[|\]$/g, '');
+    const reqOpts = {
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: u.port ? Number(u.port) : 443,
+      path: `${u.pathname}${u.search}`,
+      method: opts.method || 'GET',
+      headers,
+      ...(net.isIP(cleanHost) ? {} : { servername: cleanHost }),
+      rejectUnauthorized: true
+    };
+    if (resolved && resolved.address) {
+      reqOpts.lookup = (_host, lookupOpts, cb) => {
+        const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
+        const all = typeof lookupOpts === 'object' && lookupOpts && lookupOpts.all;
+        if (all) return callback(null, [{ address: resolved.address, family: resolved.family || 4 }]);
+        return callback(null, resolved.address, resolved.family || 4);
+      };
+    }
+
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+
+    const req = https.request(reqOpts, (res) => {
+      const status = Number(res.statusCode || 0);
+      if (status >= 300 && status < 400) {
+        res.resume();
+        return done(reject, new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)'));
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy();
+          return done(reject, new HttpError(502, 'تجاوز حجم استجابة سيرفر المنصة الحد الآمن المسموح به'));
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        done(resolve, {
+          ok: status >= 200 && status < 300,
+          status,
+          buffer: Buffer.concat(chunks),
+          headers: res.headers || {}
+        });
+      });
+      res.on('error', (err) => done(reject, err));
+    });
+
+    const timer = setTimeout(() => {
+      const err = new Error('Timeout');
+      err.name = 'AbortError';
+      req.destroy(err);
+      done(reject, err);
+    }, timeoutMs);
+
+    req.on('error', (err) => done(reject, err));
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
 }
 
 function maskSecret(val) {
@@ -361,33 +478,50 @@ function getSetCookies(headers) {
 }
 
 /**
- * استدعاء JSON آمن مع حماية SSRF + DNS Rebinding ومنع إعادة التوجيه ومهلة زمنية صارمة
+ * استدعاء JSON آمن مع حماية SSRF + DNS Pinning (منع DNS Rebinding TOCTOU) ومنع إعادة التوجيه وحد أقصى لحجم الرد
  */
 async function callJson(fetchFn, url, opts = {}) {
   assertSafeExternalUrl(url, opts.label || 'رابط الـ API');
-  if (opts.dnsLookup || opts.verifyDns === true || fetchFn === globalThis.fetch) {
-    await assertSafeExternalUrlWithDns(url, opts.label || 'رابط الـ API', { lookupFn: opts.dnsLookup });
+  let resolved = null;
+  if (opts.dnsLookup || opts.verifyDns === true || fetchFn === NATIVE_FETCH) {
+    resolved = await resolveAndVerifyPublicAddress(url, opts.label || 'رابط الـ API', { lookupFn: opts.dnsLookup });
   }
 
+  const maxBytes = opts.maxBytes || MAX_JSON_RESPONSE_BYTES;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs || REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetchFn(url, {
-      method: opts.method || 'GET',
-      headers: opts.headers || {},
-      body: opts.body,
-      redirect: 'error',
-      signal: controller.signal
-    });
-    if (res && Number(res.status) >= 300 && Number(res.status) < 400) {
-      throw new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)');
+    let ok, status, textBody, headers;
+    if (fetchFn === NATIVE_FETCH && resolved && resolved.address) {
+      const res = await pinnedHttpsRequest(url, { ...opts, maxBytes }, resolved);
+      ok = res.ok;
+      status = res.status;
+      textBody = res.buffer.toString('utf8');
+      headers = res.headers;
+    } else {
+      const res = await fetchFn(url, {
+        method: opts.method || 'GET',
+        headers: opts.headers || {},
+        body: opts.body,
+        redirect: 'error',
+        signal: controller.signal
+      });
+      if (res && Number(res.status) >= 300 && Number(res.status) < 400) {
+        throw new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)');
+      }
+      textBody = typeof res.text === 'function'
+        ? await res.text()
+        : JSON.stringify(await res.json());
+      if (Buffer.byteLength(textBody, 'utf8') > maxBytes) {
+        throw new HttpError(502, 'تجاوز حجم استجابة سيرفر المنصة الحد الآمن المسموح به');
+      }
+      ok = Boolean(res.ok);
+      status = Number(res.status || 0);
+      headers = res.headers || {};
     }
-    const textBody = typeof res.text === 'function'
-      ? await res.text()
-      : JSON.stringify(await res.json());
     let data = null;
     try { data = textBody ? JSON.parse(textBody) : {}; } catch { data = { raw: textBody.slice(0, 300) }; }
-    return { ok: Boolean(res.ok), status: Number(res.status || 0), data, headers: res.headers || {} };
+    return { ok, status, data, headers };
   } catch (err) {
     if (err instanceof HttpError) throw err;
     if (err && err.name === 'AbortError') {
@@ -403,37 +537,64 @@ async function callJson(fetchFn, url, opts = {}) {
 }
 
 /**
- * تنزيل مستند نصي/مضغوط (مثل تقارير Amazon SP-API TSV/GZIP) مع نفس حماية SSRF والمهلة الزمنية
+ * تنزيل مستند نصي/مضغوط (مثل تقارير Amazon SP-API TSV/GZIP) مع حماية SSRF/DNS Pinning وحد حجم ضد قنابل الضغط (Gzip Bomb)
  */
 async function callRaw(fetchFn, url, opts = {}) {
   assertSafeExternalUrl(url, opts.label || 'رابط المستند');
-  if (opts.dnsLookup || opts.verifyDns === true || fetchFn === globalThis.fetch) {
-    await assertSafeExternalUrlWithDns(url, opts.label || 'رابط المستند', { lookupFn: opts.dnsLookup });
+  let resolved = null;
+  if (opts.dnsLookup || opts.verifyDns === true || fetchFn === NATIVE_FETCH) {
+    resolved = await resolveAndVerifyPublicAddress(url, opts.label || 'رابط المستند', { lookupFn: opts.dnsLookup });
   }
+  const maxRawBytes = opts.maxBytes || MAX_RAW_DOWNLOAD_BYTES;
+  const maxGunzipBytes = opts.maxOutputLength || MAX_GUNZIP_OUTPUT_BYTES;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs || REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetchFn(url, {
-      method: opts.method || 'GET',
-      headers: opts.headers || {},
-      redirect: 'error',
-      signal: controller.signal
-    });
-    if (res && Number(res.status) >= 300 && Number(res.status) < 400) {
-      throw new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)');
-    }
-    let buf;
-    if (typeof res.arrayBuffer === 'function') {
-      buf = Buffer.from(await res.arrayBuffer());
-    } else if (typeof res.text === 'function') {
-      buf = Buffer.from(await res.text(), 'utf8');
+    let ok, status, buf, headers;
+    if (fetchFn === NATIVE_FETCH && resolved && resolved.address) {
+      const res = await pinnedHttpsRequest(url, { ...opts, maxBytes: maxRawBytes }, resolved);
+      ok = res.ok;
+      status = res.status;
+      buf = res.buffer;
+      headers = res.headers;
     } else {
-      buf = Buffer.alloc(0);
+      const res = await fetchFn(url, {
+        method: opts.method || 'GET',
+        headers: opts.headers || {},
+        redirect: 'error',
+        signal: controller.signal
+      });
+      if (res && Number(res.status) >= 300 && Number(res.status) < 400) {
+        throw new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)');
+      }
+      if (typeof res.arrayBuffer === 'function') {
+        buf = Buffer.from(await res.arrayBuffer());
+      } else if (typeof res.text === 'function') {
+        buf = Buffer.from(await res.text(), 'utf8');
+      } else {
+        buf = Buffer.alloc(0);
+      }
+      if (buf.length > maxRawBytes) {
+        throw new HttpError(502, 'تجاوز حجم ملف التقرير الحد الآمن المسموح به');
+      }
+      ok = Boolean(res.ok);
+      status = Number(res.status || 0);
+      headers = res.headers || {};
     }
     const isGzip = String(opts.compressionAlgorithm || '').toUpperCase() === 'GZIP'
       || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
-    const plainBuf = isGzip && buf.length >= 2 ? zlib.gunzipSync(buf) : buf;
-    return { ok: Boolean(res.ok), status: Number(res.status || 0), text: plainBuf.toString('utf8'), headers: res.headers || {} };
+    let plainBuf = buf;
+    if (isGzip && buf.length >= 2) {
+      try {
+        plainBuf = zlib.gunzipSync(buf, { maxOutputLength: maxGunzipBytes });
+      } catch (zErr) {
+        if (zErr && zErr.code === 'ERR_BUFFER_TOO_LARGE') {
+          throw new HttpError(502, 'تم رفض ملف مضغوط يتجاوز الحد الآمن بعد فك الضغط (حماية ضد Gzip Bomb)');
+        }
+        throw zErr;
+      }
+    }
+    return { ok, status, text: plainBuf.toString('utf8'), headers };
   } catch (err) {
     if (err instanceof HttpError) throw err;
     if (err && err.name === 'AbortError') throw new HttpError(504, 'انتهت مهلة تحميل التقرير من سيرفر المنصة');
@@ -1489,7 +1650,7 @@ const ADAPTERS = {
           courier: String(o.cargoProviderName || 'ترينديول شحن'),
           shipFee: round2(Number(o.cargoShippingCost || 0) || 0),
           awbNumber: String(o.cargoTrackingNumber || '').trim(),
-          trackingUrl: String(o.cargoTrackingLink || '').trim(),
+          trackingUrl: safeTrackingUrl(o.cargoTrackingLink),
           status,
           returnReason: claimReason || (status === 3 ? 'مرتجع ترينديول' : ''),
           items: itemsText,
@@ -1980,7 +2141,7 @@ function createConnectors(app) {
           const nextStatus = Number(o.status || 0);
           const incomingTotal = round2(Math.max(0, Number(o.total) || 0));
           const incomingAwb = String(o.awbNumber || '').trim().slice(0, 80);
-          const incomingTrack = String(o.trackingUrl || '').trim().slice(0, 400);
+          const incomingTrack = safeTrackingUrl(o.trackingUrl);
           const incomingReturnReason = String(o.returnReason || '').trim().slice(0, 200);
 
           const exists = q('SELECT id, status, total, delivered_at, cancelled_at, return_reason, awb_number, tracking_url FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
@@ -2224,16 +2385,24 @@ function createConnectors(app) {
     return queued;
   }
 
-  let outboxRunning = false;
-  async function processSyncOutbox(limit = 20) {
-    if (outboxRunning) return { skipped: true, processed: 0, succeeded: 0, failed: 0 };
-    outboxRunning = true;
+  const outboxLocks = new Set();
+  async function processSyncOutbox(limit = 20, { userId = null } = {}) {
+    const scopeKey = userId != null ? `u:${Number(userId)}` : 'global';
+    if (outboxLocks.has(scopeKey) || (userId != null && outboxLocks.has('global'))) {
+      return { skipped: true, processed: 0, succeeded: 0, failed: 0 };
+    }
+    outboxLocks.add(scopeKey);
     let processed = 0, succeeded = 0, failed = 0;
     try {
       const now = nowIso();
-      const jobs = q(`SELECT * FROM sync_outbox
-        WHERE status = 'pending' AND next_retry_at <= ?
-        ORDER BY id ASC LIMIT ?`).all(now, Math.min(100, Math.max(1, Number(limit) || 20)));
+      const maxJobs = Math.min(100, Math.max(1, Number(limit) || 20));
+      const jobs = userId != null
+        ? q(`SELECT * FROM sync_outbox
+             WHERE user_id = ? AND status = 'pending' AND next_retry_at <= ?
+             ORDER BY id ASC LIMIT ?`).all(Number(userId), now, maxJobs)
+        : q(`SELECT * FROM sync_outbox
+             WHERE status = 'pending' AND next_retry_at <= ?
+             ORDER BY id ASC LIMIT ?`).all(now, maxJobs);
       for (const job of jobs) {
         processed++;
         const row = q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ?').get(job.user_id, job.platform);
@@ -2271,7 +2440,7 @@ function createConnectors(app) {
       }
       return { skipped: false, processed, succeeded, failed };
     } finally {
-      outboxRunning = false;
+      outboxLocks.delete(scopeKey);
     }
   }
 
@@ -2707,6 +2876,9 @@ module.exports = {
   assertSafeExternalUrl,
   assertSafeExternalUrlWithDns,
   assertSafeResolvedUrl: assertSafeExternalUrlWithDns,
+  resolveAndVerifyPublicAddress,
+  safeTrackingUrl,
+  pinnedHttpsRequest,
   callJson,
   callRaw,
   callWithRetry,
