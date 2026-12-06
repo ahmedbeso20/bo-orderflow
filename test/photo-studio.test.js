@@ -1,6 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { createApp } = require('../src/app');
 const { evaluateImageCompliance } = require('../src/image-compliance');
 
@@ -119,15 +122,20 @@ test('POST /api/ai/photo-studio rejects invalid Magic Bytes & SVG, enforces quot
     return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true }) };
   };
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-photo-studio-'));
   const app = createApp({
     dbFile: ':memory:',
+    uploadsDir: path.join(tmpDir, 'uploads', 'products'),
     secret: 'i'.repeat(48),
     trustProxy: true,
     geminiKey: 'test_gemini_key_123',
     fetch: fetchStub
   });
   await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
-  t.after(() => app.close());
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 
   const base = `http://127.0.0.1:${app.server.address().port}`;
   const c = new Client(base);

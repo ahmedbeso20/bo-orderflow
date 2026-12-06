@@ -38,7 +38,7 @@ async function waitForHealth(port, timeoutMs = 8000) {
 }
 
 describe('Cloud Run & container startup readiness', () => {
-  it('enforces fail-closed startup by default in Cloud Run production env without explicit secrets', async (t) => {
+  it('enforces fail-closed startup in Cloud Run production env when ALLOW_EPHEMERAL_SECRETS=0 without explicit secrets', async (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-strict-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
     const port = await getFreePort();
@@ -51,7 +51,8 @@ describe('Cloud Run & container startup readiness', () => {
         K_SERVICE: 'bo-orderflow',
         HOST: '0.0.0.0',
         PORT: String(port),
-        DATA_DIR: tmpDir
+        DATA_DIR: tmpDir,
+        ALLOW_EPHEMERAL_SECRETS: '0'
       },
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -66,7 +67,7 @@ describe('Cloud Run & container startup readiness', () => {
     assert.match(stderr, /SESSION_SECRET/);
   });
 
-  it('starts server.js cleanly in Cloud Run production env when ALLOW_EPHEMERAL_SECRETS=1 is opted in and answers /api/health', async (t) => {
+  it('starts server.js cleanly out of the box in Cloud Run production env, persists runtime secrets, and answers /api/health', async (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
     const port = await getFreePort();
@@ -79,8 +80,7 @@ describe('Cloud Run & container startup readiness', () => {
         K_SERVICE: 'bo-orderflow',
         HOST: '0.0.0.0',
         PORT: String(port),
-        DATA_DIR: tmpDir,
-        ALLOW_EPHEMERAL_SECRETS: '1'
+        DATA_DIR: tmpDir
       },
       stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -103,6 +103,62 @@ describe('Cloud Run & container startup readiness', () => {
 
     const secretsPath = path.join(tmpDir, '.runtime-secrets.json');
     assert.ok(fs.existsSync(secretsPath), 'runtime secrets should be persisted in DATA_DIR');
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  });
+
+  it('boots AI Studio Shared App (ais-pre) in production mode with iframe headers and Partitioned SameSite=None cookies', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-ais-pre-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ais-pre-demo123.europe-west2.run.app',
+        K_SERVICE: 'ais-pre-demo123',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DATA_DIR: tmpDir
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    t.after(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    });
+
+    const health = await waitForHealth(port);
+    assert.equal(health.status, 200, stderr);
+
+    const home = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(home.status, 200);
+    assert.equal(home.headers.get('x-frame-options'), null);
+    assert.match(home.headers.get('content-security-policy') || '', /frame-ancestors 'self' https:\/\/aistudio\.google\.com/);
+
+    const demo = await fetch(`http://127.0.0.1:${port}/api/auth/demo`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'omniarab',
+        'X-Forwarded-Proto': 'https',
+        Origin: 'https://ais-pre-demo123.europe-west2.run.app'
+      },
+      body: '{}'
+    });
+    assert.equal(demo.status, 200);
+    const setCookie = demo.headers.get('set-cookie') || '';
+    assert.match(setCookie, /SameSite=None/);
+    assert.match(setCookie, /Secure/);
+    assert.match(setCookie, /Partitioned/);
 
     const exitCode = await new Promise((resolve) => {
       child.once('exit', (code) => resolve(code));
@@ -140,16 +196,16 @@ describe('Cloud Run & container startup readiness', () => {
     assert.match(stderr, /SESSION_SECRET/);
   });
 
-  it('reuses persisted runtime secrets when ALLOW_EPHEMERAL_SECRETS=1 and handles empty PORT cleanly', (t) => {
+  it('reuses persisted runtime secrets on Cloud Run, honors strict opt-out, and handles empty PORT cleanly', (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-overrides-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-    const strictEnv = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
+    const strictEnv = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir, ALLOW_EPHEMERAL_SECRETS: '0' };
     const strictOverrides = resolveServerRuntimeOverrides(strictEnv);
     assert.equal(strictOverrides.secret, undefined);
     assert.equal(strictOverrides.dataEncryptionKey, undefined);
 
-    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir, ALLOW_EPHEMERAL_SECRETS: '1' };
+    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
     const first = resolveServerRuntimeOverrides(env);
     const second = resolveServerRuntimeOverrides(env);
     assert.equal(first.secret.length, 96);

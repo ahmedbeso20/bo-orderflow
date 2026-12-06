@@ -5181,11 +5181,8 @@ act('pg-external-checkout', async () => {
 });
 
 act('open-receipt', async (el) => {
-  const w = window.open('', '_blank');
-  try {
-    const r = await api('POST', `/api/billing/payments/${el.dataset.id}/receipt-link`);
-    if (w) { w.opener = null; w.location.href = r.url; } else location.href = r.url;
-  } catch (e) { if (w) w.close(); throw e; }
+  const r = await api('POST', `/api/billing/payments/${el.dataset.id}/receipt-link`);
+  if (r && r.url) location.assign(r.url);
 });
 
 act('toggle-autorenew', async () => {

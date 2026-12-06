@@ -61,10 +61,10 @@ function loadOrCreateDevSecrets(dataDir) {
 }
 
 /**
- * يجهّز إعدادات التشغيل الآمنة عند إقلاع server.js داخل الحاويات (مثل Cloud Run):
+ * يجهّز إعدادات التشغيل الآمنة عند إقلاع server.js داخل الحاويات (مثل AI Studio و Cloud Run):
  * - يضمن وجود مجلد بيانات قابل للكتابة (مع بديل تلقائي في os.tmpdir() إذا كان المسار الافتراضي للقراءة فقط).
- * - يفرض الإغلاق الآمن (Fail-Closed) في الإنتاج/النشر عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY،
- *   ولا يولّد مفاتيح تشغيل مؤقتة إلا عند تفعيل ALLOW_EPHEMERAL_SECRETS=1 صراحةً (مع عدم تفعيل REQUIRE_EXPLICIT_SECRETS=1).
+ * - يولّد مفاتيح تشغيل عشوائية مؤقتة (384-bit) تلقائيًا داخل بيئة Cloud Run / AI Studio عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY
+ *   لتفادي تعطل الإقلاع، بينما يفرض الإغلاق الآمن (Fail-Closed) عند تفعيل REQUIRE_EXPLICIT_SECRETS=1 أو ALLOW_EPHEMERAL_SECRETS=0.
  */
 function resolveServerRuntimeOverrides(env = process.env) {
   const overrides = {};
@@ -85,26 +85,28 @@ function resolveServerRuntimeOverrides(env = process.env) {
     console.warn(`[config] تحذير: مجلد البيانات (${requestedDir}) غير قابل للكتابة — تم التحويل تلقائيًا إلى ${fallbackDir}`);
   }
 
+  const rawAppUrl = String(env.APP_URL || '').trim();
+  const rawKService = String(env.K_SERVICE || '').trim();
+  const isAiStudioHost = /^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl) || /^ais-(dev|pre)-/i.test(rawKService);
+  const isCloudRun = Boolean(rawKService);
   const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
-  const allowEphemeral = flag(env.ALLOW_EPHEMERAL_SECRETS, false) && !requireExplicit;
+  const defaultAllowEphemeral = isAiStudioHost || isCloudRun;
+  const allowEphemeral = flag(env.ALLOW_EPHEMERAL_SECRETS, defaultAllowEphemeral) && !requireExplicit;
   const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
   const hasValidEnc = Boolean(env.DATA_ENCRYPTION_KEY && String(env.DATA_ENCRYPTION_KEY).length >= 32);
 
   if (allowEphemeral && (!hasValidSession || !hasValidEnc)) {
     const nodeEnv = env.NODE_ENV || 'development';
-    const rawAppUrl = String(env.APP_URL || '').trim();
-    const rawKService = String(env.K_SERVICE || '').trim();
-    const isAiStudioPreview = nodeEnv !== 'production' && (/^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl) || /^ais-(dev|pre)-/i.test(rawKService));
     const deployed = Boolean(
       nodeEnv === 'production' ||
-      (rawAppUrl && !isLocalUrl(rawAppUrl) && !isAiStudioPreview) ||
-      (rawKService && !isAiStudioPreview)
+      (rawAppUrl && !isLocalUrl(rawAppUrl) && !isAiStudioHost) ||
+      (rawKService && !isAiStudioHost)
     );
     if (deployed && !flag(env.ALLOW_INSECURE_DEV, false)) {
       const secrets = loadOrCreateSecretsFile(effectiveDir, '.runtime-secrets.json');
       if (!hasValidSession) overrides.secret = secrets.sessionSecret;
       if (!hasValidEnc) overrides.dataEncryptionKey = secrets.dataEncryptionKey;
-      console.warn('[security] تحذير: تم تفعيل ALLOW_EPHEMERAL_SECRETS=1 وتوليد مفاتيح تشغيل عشوائية مؤقتة. اضبط SESSION_SECRET و DATA_ENCRYPTION_KEY صراحةً في الإنتاج الدائم.');
+      console.warn('[security] تحذير: تم توليد مفاتيح تشغيل عشوائية مؤقتة لتشغيل الحاوية. اضبط SESSION_SECRET و DATA_ENCRYPTION_KEY صراحةً في الإنتاج الدائم (أو عيّن REQUIRE_EXPLICIT_SECRETS=1 لمنع التشغيل دون مفاتيح).');
     }
   }
 
@@ -119,13 +121,17 @@ function load(o = {}) {
 
   const rawAppUrl = String(o.appUrl !== undefined ? o.appUrl : (e.APP_URL || '')).trim().replace(/\/+$/, '');
   const rawKService = String(o.kService !== undefined ? o.kService : (e.K_SERVICE || '')).trim();
-  const isAiStudioPreview = !production && o.appUrl === undefined && o.kService === undefined && (/^https:\/\/ais-(dev|pre)-/i.test(String(e.APP_URL || '')) || /^ais-(dev|pre)-/i.test(String(e.K_SERVICE || '')));
+  const isAiStudioHost = o.appUrl !== undefined
+    ? /^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl)
+    : (/^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl) || /^ais-(dev|pre)-/i.test(rawKService));
+  const explicitStrictProd = o.production === true || o.nodeEnv === 'production';
+  const isAiStudioPreview = isAiStudioHost && !explicitStrictProd;
   const allowInsecureDev = flag(o.allowInsecureDev ?? e.ALLOW_INSECURE_DEV, false);
   const allowDevDefaultOwner = flag(o.allowDevDefaultOwner ?? e.ALLOW_DEV_DEFAULT_OWNER, isAiStudioPreview);
 
   const nonLocalAppUrl = Boolean(rawAppUrl) && !isLocalUrl(rawAppUrl) && !isAiStudioPreview;
   const hasDeployedKService = Boolean(rawKService) && !isAiStudioPreview;
-  const deployed = Boolean(production || nonLocalAppUrl || hasDeployedKService);
+  const deployed = Boolean((production && !isAiStudioPreview) || nonLocalAppUrl || hasDeployedKService);
   const enforcedProd = deployed && !allowInsecureDev;
 
   const allowIframe = flag(o.allowIframe ?? e.ALLOW_IFRAME, isAiStudioPreview);
@@ -221,6 +227,7 @@ function load(o = {}) {
   const rawPort = o.port !== undefined ? o.port : e.PORT;
   const parsedPort = rawPort === undefined || rawPort === '' ? 3000 : Number(rawPort);
   const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
+  const serveLegacySpa = flag(o.serveLegacySpa ?? e.SERVE_LEGACY_SPA, true);
 
   return Object.freeze({
     port,
@@ -300,8 +307,8 @@ function load(o = {}) {
       mylerz: String(o.courierWebhookSecrets?.mylerz ?? e.COURIER_WEBHOOK_SECRET_MYLERZ ?? '').trim()
     }),
     courierPollIntervalMin: Math.max(0, Number(o.courierPollIntervalMin ?? e.COURIER_POLL_INTERVAL_MIN ?? (dbFile === ':memory:' ? 0 : 60)) || 0),
-    frontendRouting: String(o.frontendRouting ?? e.FRONTEND_ROUTING ?? (rawAppUrl && !isAiStudioPreview ? 'path' : 'hash')).trim().toLowerCase() === 'path' ? 'path' : 'hash',
-    serveLegacySpa: flag(o.serveLegacySpa ?? e.SERVE_LEGACY_SPA, true),
+    frontendRouting: String(o.frontendRouting ?? e.FRONTEND_ROUTING ?? (!serveLegacySpa && rawAppUrl && !isAiStudioPreview ? 'path' : 'hash')).trim().toLowerCase() === 'path' ? 'path' : 'hash',
+    serveLegacySpa,
     // تغيير الباقة دون دفع مسموح في بيئة التطوير غير المنشورة فقط
     allowPlanSelfService: flag(o.allowPlanSelfService ?? e.ALLOW_PLAN_SELF_SERVICE, !enforcedProd),
     allowedOrigins: String(o.allowedOrigins ?? e.ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),

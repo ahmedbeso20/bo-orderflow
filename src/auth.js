@@ -67,9 +67,8 @@ function parseCookies(header = '') {
   return out;
 }
 
-const cookie = (name, value, { maxAge, secure, production = true, enforcedProd = false, allowIframe = false }) => {
-  const strictProd = Boolean(production || enforcedProd);
-  if (!strictProd && allowIframe && secure) {
+const cookie = (name, value, { maxAge, secure, allowIframe = false }) => {
+  if (allowIframe && secure) {
     return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=None; Secure; Partitioned; Max-Age=${maxAge}`;
   }
   return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
