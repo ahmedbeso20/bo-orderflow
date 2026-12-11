@@ -75,8 +75,9 @@ function loadOrCreateDevSecrets(dataDir) {
 /**
  * يجهّز إعدادات التشغيل الآمنة عند إقلاع server.js داخل الحاويات (مثل AI Studio و Cloud Run):
  * - يضمن وجود مجلد بيانات قابل للكتابة (مع بديل تلقائي خاص بالمستخدم في os.tmpdir() بصلاحيات 0700 إذا كان المسار الافتراضي للقراءة فقط).
- * - يولّد مفاتيح تشغيل عشوائية مؤقتة (384-bit) تلقائيًا داخل بيئة AI Studio فقط عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY،
- *   بينما يفرض الإغلاق الآمن (Fail-Closed) على Cloud Run العام ما لم يُضبط ALLOW_EPHEMERAL_SECRETS=1 صراحةً (ويُغلَب دائمًا بـ REQUIRE_EXPLICIT_SECRETS=1).
+ * - يولّد مفاتيح تشغيل عشوائية مؤقتة (384-bit) تلقائيًا داخل بيئة AI Studio و Cloud Run عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY
+ *   حتى لا يفشل فحص جاهزية الحاوية (HEALTH_CHECK_CONTAINER_ERROR)، مع إمكانية فرض الإغلاق الآمن (Fail-Closed) عبر
+ *   ALLOW_EPHEMERAL_SECRETS=0 أو REQUIRE_EXPLICIT_SECRETS=1، والإغلاق الآمن افتراضيًا في خوادم الإنتاج المستقلة خارج Cloud Run.
  */
 function resolveServerRuntimeOverrides(env = process.env) {
   const overrides = {};
@@ -102,8 +103,9 @@ function resolveServerRuntimeOverrides(env = process.env) {
   const rawAppUrl = String(env.APP_URL || '').trim().replace(/\/+$/, '');
   const rawKService = String(env.K_SERVICE || '').trim();
   const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService);
+  const isCloudRun = Boolean(rawKService || String(env.K_REVISION || '').trim() || String(env.K_CONFIGURATION || '').trim());
   const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
-  const defaultAllowEphemeral = isAiStudioHost;
+  const defaultAllowEphemeral = Boolean(isAiStudioHost || isCloudRun);
   const allowEphemeral = flag(env.ALLOW_EPHEMERAL_SECRETS, defaultAllowEphemeral) && !requireExplicit;
   const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
   const hasValidEnc = Boolean(env.DATA_ENCRYPTION_KEY && String(env.DATA_ENCRYPTION_KEY).length >= 32);
@@ -113,12 +115,22 @@ function resolveServerRuntimeOverrides(env = process.env) {
     const deployed = Boolean(
       nodeEnv === 'production' ||
       (rawAppUrl && !isLocalUrl(rawAppUrl) && !isAiStudioHost) ||
-      (rawKService && !isAiStudioHost)
+      (isCloudRun && !isAiStudioHost)
     );
     if (deployed && !flag(env.ALLOW_INSECURE_DEV, false)) {
       const secrets = loadOrCreateSecretsFile(effectiveDir, '.runtime-secrets.json');
-      if (!hasValidSession) overrides.secret = secrets.sessionSecret;
-      if (!hasValidEnc) overrides.dataEncryptionKey = secrets.dataEncryptionKey;
+      if (!hasValidSession) {
+        const explicitEnc = hasValidEnc ? String(env.DATA_ENCRYPTION_KEY) : '';
+        overrides.secret = secrets.sessionSecret !== explicitEnc
+          ? secrets.sessionSecret
+          : crypto.randomBytes(48).toString('hex');
+      }
+      if (!hasValidEnc) {
+        const effectiveSession = String(overrides.secret || env.SESSION_SECRET || '');
+        overrides.dataEncryptionKey = secrets.dataEncryptionKey !== effectiveSession
+          ? secrets.dataEncryptionKey
+          : crypto.randomBytes(48).toString('hex');
+      }
       console.warn('[security] تحذير: تم توليد مفاتيح تشغيل عشوائية مؤقتة لتشغيل الحاوية. اضبط SESSION_SECRET و DATA_ENCRYPTION_KEY صراحةً في الإنتاج الدائم (أو عيّن REQUIRE_EXPLICIT_SECRETS=1 لمنع التشغيل دون مفاتيح).');
     }
   }

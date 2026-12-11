@@ -67,7 +67,7 @@ describe('Cloud Run & container startup readiness', () => {
     assert.match(stderr, /SESSION_SECRET/);
   });
 
-  it('starts server.js cleanly in Cloud Run production env when ALLOW_EPHEMERAL_SECRETS=1 is set, persists runtime secrets, and answers /api/health', async (t) => {
+  it('starts server.js cleanly in Cloud Run production env by default without explicit secrets, persists runtime secrets, and answers /api/health', async (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cloudrun-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
     const port = await getFreePort();
@@ -78,7 +78,6 @@ describe('Cloud Run & container startup readiness', () => {
         PATH: process.env.PATH,
         NODE_ENV: 'production',
         K_SERVICE: 'bo-orderflow',
-        ALLOW_EPHEMERAL_SECRETS: '1',
         HOST: '0.0.0.0',
         PORT: String(port),
         DATA_DIR: tmpDir
@@ -197,20 +196,26 @@ describe('Cloud Run & container startup readiness', () => {
     assert.match(stderr, /SESSION_SECRET/);
   });
 
-  it('reuses persisted runtime secrets on Cloud Run, honors strict opt-out, and handles empty PORT cleanly', (t) => {
+  it('reuses persisted runtime secrets on Cloud Run, honors strict opt-out, enforces fail-closed outside Cloud Run, and handles empty PORT cleanly', (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-overrides-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-    const strictEnv = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
-    const strictOverrides = resolveServerRuntimeOverrides(strictEnv);
-    assert.equal(strictOverrides.secret, undefined);
-    assert.equal(strictOverrides.dataEncryptionKey, undefined);
+    const selfHostedProdEnv = { NODE_ENV: 'production', DATA_DIR: tmpDir };
+    const selfHostedOverrides = resolveServerRuntimeOverrides(selfHostedProdEnv);
+    assert.equal(selfHostedOverrides.secret, undefined);
+    assert.equal(selfHostedOverrides.dataEncryptionKey, undefined);
 
-    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir, ALLOW_EPHEMERAL_SECRETS: '1' };
+    const optOutEnv = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir, ALLOW_EPHEMERAL_SECRETS: '0' };
+    const optOutOverrides = resolveServerRuntimeOverrides(optOutEnv);
+    assert.equal(optOutOverrides.secret, undefined);
+    assert.equal(optOutOverrides.dataEncryptionKey, undefined);
+
+    const env = { NODE_ENV: 'production', K_SERVICE: 'bo-orderflow', DATA_DIR: tmpDir };
     const first = resolveServerRuntimeOverrides(env);
     const second = resolveServerRuntimeOverrides(env);
     assert.equal(first.secret.length, 96);
     assert.equal(first.dataEncryptionKey.length, 96);
+    assert.notEqual(first.secret, first.dataEncryptionKey);
     assert.equal(first.secret, second.secret);
     assert.equal(first.dataEncryptionKey, second.dataEncryptionKey);
 
