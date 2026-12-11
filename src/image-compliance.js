@@ -75,22 +75,25 @@ function evaluateImageCompliance({ width, height, sampleWidth, sampleHeight, rgb
   let aspectTitle = '';
   let aspectHint = '';
   if (mkt === 'amazon' || mkt === 'jumia') {
+    const mktShort = mkt === 'jumia' ? 'جوميا' : 'أمازون';
+    const mktFull = mkt === 'jumia' ? 'جوميا مصر' : 'أمازون مصر';
     aspectPassed = Math.abs(aspectRatio - 1) <= 0.02;
     aspectTitle = aspectPassed
-      ? 'نسبة الأبعاد مربعة 1:1 مطابقة تمامًا لشروط أمازون'
-      : `نسبة الأبعاد (${w}:${h}) غير مربعة 1:1 المطلوبة لأمازون`;
+      ? `نسبة الأبعاد مربعة 1:1 مطابقة تمامًا لشروط ${mktShort}`
+      : `نسبة الأبعاد (${w}:${h}) غير مربعة 1:1 المطلوبة لـ${mktShort}`;
     aspectHint = aspectPassed
       ? 'النسبة مربعة مثالية.'
-      : 'أمازون مصر تشترط نسبة 1:1 (مثال ١٦٠٠×١٦٠٠) للصورة الرئيسية.';
+      : `${mktFull} تشترط نسبة 1:1 (مثال ١٦٠٠×١٦٠٠) للصورة الرئيسية.`;
   } else {
     // Noon & Trendyol: accept 1:1 (±2%) OR 4:5 (0.8 ±3%) OR 730x1000 (0.73 ±3%)
+    const mktShort = mkt === 'noon' ? 'نون' : 'ترينديول';
     const isSquare = Math.abs(aspectRatio - 1) <= 0.02;
     const isFourFive = Math.abs(aspectRatio - 0.8) <= 0.03;
     const isNoonPortrait = Math.abs(aspectRatio - 0.73) <= 0.03;
     aspectPassed = isSquare || isFourFive || isNoonPortrait;
     aspectTitle = aspectPassed
-      ? `نسبة الأبعاد (${isSquare ? '1:1' : isFourFive ? '4:5' : '730×1000'}) مطابقة لشروط ${mkt === 'noon' ? 'نون' : 'ترينديول'}`
-      : `نسبة الأبعاد (${w}×${h}) غير مطابقة لنون (تقبل 1:1 أو 4:5 أو 730×1000)`;
+      ? `نسبة الأبعاد (${isSquare ? '1:1' : isFourFive ? '4:5' : '730×1000'}) مطابقة لشروط ${mktShort}`
+      : `نسبة الأبعاد (${w}×${h}) غير مطابقة لـ${mktShort} (تقبل 1:1 أو 4:5 أو 730×1000)`;
     aspectHint = aspectPassed
       ? 'النسبة معتمدة للمنصة.'
       : 'اضبط المقاس على 1:1 أو 4:5 (١٢٨٠×١٦٠٠) لعدم اقتصاص المنتج في بطاقات العرض.';
@@ -214,7 +217,7 @@ function evaluateImageCompliance({ width, height, sampleWidth, sampleHeight, rgb
     fillTitle = `المنتج صغير داخل الإطار (${fillPct}٪ فقط — أمازون ونون تطلبان نحو ٨٥٪)`;
     fillHint = 'استخدم «إصلاح تلقائي فوري» لقص الهوامش الزائدة وتكبير المنتج وتوسيطه تلقائيًا ليملأ ٨٥٪ من الإطار.';
     score -= fillRatio < 0.55 ? 20 : 12;
-  } else if (fillRatio > 0.95) {
+  } else if (fillRatio > 0.92) {
     fillSeverity = 'warning';
     fillTitle = `المنتج قريب جدًا من الحواف (${fillPct}٪ — قد يُقتص جزء منه)`;
     fillHint = 'أضف هامشًا أبيضًا متوازنًا (نحو ٧٫٥٪ من كل جانب) لتصل النسبة إلى ٨٥٪.';

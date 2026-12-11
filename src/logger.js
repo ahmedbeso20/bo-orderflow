@@ -61,6 +61,9 @@ function createLogger(cfg = {}) {
     });
 
     if (!errorWebhookUrl || typeof fetchFn !== 'function') return Promise.resolve({ sent: false });
+    if (cfg.enforcedProd && !/^https:\/\//i.test(errorWebhookUrl)) {
+      return Promise.resolve({ sent: false, error: 'https_required' });
+    }
 
     const now = Date.now();
     const last = recentErrors.get(sig) || 0;

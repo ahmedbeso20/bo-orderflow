@@ -20,6 +20,18 @@ module.exports = (r, app) => {
     const host = (cfg.trustProxy && fwd('x-forwarded-host')) || req.headers.host || 'localhost';
     const proto = (cfg.trustProxy && fwd('x-forwarded-proto')) || 'http';
     if (!/^[a-z0-9.\-:\[\]]+$/i.test(host) || !/^https?$/.test(proto)) throw new HttpError(400, 'ترويسة مضيف غير صالحة');
+    if (cfg.enforcedProd) {
+      const allowedHosts = new Set(
+        (Array.isArray(cfg.allowedOrigins) ? cfg.allowedOrigins : [])
+          .map((entry) => {
+            try { return new URL(entry).host.toLowerCase(); } catch { return String(entry || '').trim().toLowerCase(); }
+          })
+          .filter(Boolean)
+      );
+      if (!allowedHosts.has(host.toLowerCase())) {
+        throw new HttpError(500, 'لم يتم ضبط عنوان التطبيق العام (APP_URL) أو تضمين المضيف ضمن ALLOWED_ORIGINS في بيئة الإنتاج.', { code: 'CONFIG_ERROR' });
+      }
+    }
     return `${proto}://${host}`;
   }
 
@@ -73,7 +85,7 @@ module.exports = (r, app) => {
 
     const provider = payments.active();
     if (!provider) throw new HttpError(503, 'الدفع الإلكتروني غير مُفعّل حاليًا. تواصل مع الدعم لتفعيل باقتك.', { code: 'PAYMENT_UNAVAILABLE' });
-    if (user.is_demo && provider.mode === 'live') throw new HttpError(403, 'أنشئ حسابًا حقيقيًا لإتمام الدفع', { code: 'DEMO_NO_PAY' });
+    if (user.is_demo && provider.mode !== 'sandbox') throw new HttpError(403, 'أنشئ حسابًا حقيقيًا لإتمام الدفع', { code: 'DEMO_NO_PAY' });
     if (!user.is_demo && app.getPlatformSettings().require_email_verification === '1' && !user.email_verified_at) {
       throw new HttpError(403, 'يرجى تأكيد بريدك الإلكتروني أولًا قبل إتمام الاشتراك.', { code: 'EMAIL_VERIFICATION_REQUIRED' });
     }

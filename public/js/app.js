@@ -5,6 +5,16 @@ const $ = (sel) => document.querySelector(sel);
 const fmtNum = (val) => (+val || 0).toLocaleString('ar-EG', { maximumFractionDigits: 1 });
 const fmtEGP = (val) => fmtNum(val) + ' ج.م';
 const esc = (str) => String(str ?? '').replace(/[<>&"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+const safeHref = (u) => {
+  const s = String(u ?? '').trim();
+  if (!s || /[\u0000-\u001F\u007F]/.test(s)) return '';
+  return (s.startsWith('#') || (s.startsWith('/') && !s.startsWith('//')) || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) ? s : '';
+};
+const safeImgSrc = (u) => {
+  const s = String(u ?? '').trim();
+  if (!s || /[\u0000-\u001F\u007F]/.test(s)) return '';
+  return ((s.startsWith('/') && !s.startsWith('//')) || /^https?:\/\//i.test(s) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(s)) ? s : '';
+};
 const UI = window.OrderFlowUI || { svgIcon: () => '', renderBentoVisual: () => '', computeProfitBreakdown: () => ({}), computePlanQuote: () => ({}) };
 const GROWTH = window.OrderFlowGrowth || { PARTNER_CERTIFICATIONS: [], SOLUTIONS_TABS: [], EXPERT_SERVICES_UI: [], SELLER_GUIDES: [], computeOnboardingProgress: () => ({ steps: [], completedCount: 0, totalCount: 4, percent: 0, isComplete: false }), renderStudioPhotoOnCanvas: () => null };
 const ico = (name, size = 18, cls = '') => UI.svgIcon(name, size, cls);
@@ -85,7 +95,7 @@ const renderMarketChip = (key, size = 30) => {
   return `<b class="mk-badge" title="${m.name}" style="background:${m.bg};color:${m.color}">${m.short}</b>`;
 };
 
-const renderBadge = (text, cls = '') => `<span class="badge ${cls}">${text}</span>`;
+const renderBadge = (text, cls = '') => `<span class="badge ${esc(cls)}">${esc(text)}</span>`;
 
 const renderApprovalBadge = (status, reason = '') => {
   const st = APPROVAL_STATUS[status] || APPROVAL_STATUS.pending;
@@ -101,8 +111,11 @@ const PRESET_PROD_IMAGES = [
 ];
 
 const renderProdThumb = (p) => {
-  if (p && p.image) {
-    return `<span class="prod-thumb"><img src="${esc(p.image)}" alt="${esc(p.name || '')}" loading="lazy" referrerpolicy="no-referrer"></span>`;
+  const raw = p && p.image;
+  const safe = raw ? safeImgSrc(raw) : '';
+  const isPreset = !safe && raw && PRESET_PROD_IMAGES.some((pr) => pr.url === raw);
+  if (safe || isPreset) {
+    return `<span class="prod-thumb"><img src="${isPreset ? esc(raw) : esc(safe)}" alt="${esc(p.name || '')}" loading="lazy" referrerpolicy="no-referrer"></span>`;
   }
   return `<span class="prod-thumb" aria-hidden="true">${ico('prod', 20)}</span>`;
 };
@@ -237,7 +250,7 @@ const pgState = {
   gateway: { loaded: false, enabled: true, sandbox: false, collectsCardData: false, externalGatewayReady: false, walletNumber: '', methods: [{ id: 'wallet' }, { id: 'kashier' }] }
 };
 
-// بيانات المعاينة التفاعلية الحية في الهيرو
+// أرقام محاكاة توضيحية للعرض — بيانات المعاينة التفاعلية الحية في الهيرو
 const heroLiveState = {
   a: { orders: 128, revenue: 74200, profit: 1680, cod: 18400 },
   n: { orders: 86, revenue: 49500, profit: 1240, cod: 12900 },
@@ -291,19 +304,20 @@ class ApiError extends Error {
   }
 }
 
-const getImpersonateToken = () => {
-  try { return sessionStorage.getItem('omni_impersonate_token') || ''; } catch (_) { return ''; }
-};
+const { getImpersonateToken, setImpersonationToken } = (() => {
+  let memoryImpersonateToken = '';
+  return {
+    getImpersonateToken: () => memoryImpersonateToken,
+    setImpersonationToken: (t) => {
+      memoryImpersonateToken = t ? String(t) : '';
+      try { sessionStorage.removeItem('omni_impersonate_token'); } catch (_) {}
+    }
+  };
+})();
 
-const setImpersonationToken = (t) => {
-  try {
-    if (t) sessionStorage.setItem('omni_impersonate_token', t);
-    else sessionStorage.removeItem('omni_impersonate_token');
-  } catch (_) {}
-};
-
-// Cleanup any legacy token left in localStorage — sessions rely exclusively on HttpOnly cookies
+// Cleanup any legacy tokens left in browser storage — sessions rely exclusively on HttpOnly cookies
 try { localStorage.removeItem('omni_token'); } catch (_) {}
+try { sessionStorage.removeItem('omni_impersonate_token'); } catch (_) {}
 
 async function openAuthedHtml(url, title, downloadName) {
   try {
@@ -323,7 +337,7 @@ async function openAuthedHtml(url, title, downloadName) {
         <button type="button" class="btn btn-ac btn-sm" id="btn-print-doc-frame">🖨️ طباعة المستند</button>
         <a class="btn btn-gh btn-sm" href="${objUrl}" download="${esc(downloadName || 'document.html')}">📥 تنزيل نسخة HTML</a>
       </div>
-      <iframe id="doc-preview-frame" title="${esc(title)}" src="${objUrl}" style="width:100%;height:70vh;border:1px solid var(--bd);border-radius:10px;background:#fff"></iframe>
+      <iframe id="doc-preview-frame" title="${esc(title)}" src="${objUrl}" sandbox="allow-scripts allow-modals allow-same-origin" style="width:100%;height:70vh;border:1px solid var(--bd);border-radius:10px;background:#fff"></iframe>
     `, true);
     const btn = $('#btn-print-doc-frame');
     const frame = $('#doc-preview-frame');
@@ -472,7 +486,7 @@ function clearSession() {
   pgState.lastReceipt = null;
   ordersById.clear();
   try { localStorage.removeItem('omni_token'); } catch (_) {}
-  try { sessionStorage.removeItem('omni_impersonate_token'); } catch (_) {}
+  setImpersonationToken('');
   Object.assign(state, { prodQuery: '', prodStockFilter: 'all', orderQuery: '', orderStatusFilter: -1, orderPage: 1, marketplaceConnections: [], marketplaceSchemas: {} });
 }
 
@@ -488,7 +502,7 @@ async function loadSession() {
     applySession(await api('GET', '/api/bootstrap'));
   } catch (e) {
     if (getImpersonateToken()) {
-      try { sessionStorage.removeItem('omni_impersonate_token'); } catch (_) {}
+      setImpersonationToken('');
       try { applySession(await api('GET', '/api/bootstrap')); return; } catch (_) {}
     }
     clearSession();
@@ -582,7 +596,7 @@ function enhanceA11y(root = document) {
 const renderAdvisor = (a) => `
   <div class="card ai-glow">
     <div class="row-wrap" style="margin-bottom:12px">
-      <span class="ai-badge" style="${a.thinking ? 'background:linear-gradient(135deg,#0C5CA4,#1CB4D0);color:#fff;border-color:transparent' : ''}">${a.thinking ? '🧠 تقرير التفكير العميق الفائق (Gemini 4 Argon)' : (a.source === 'gemini' ? '✨ تقرير المستشار الذكي Gemini' : '📊 تحليل آلي لبيانات متجرك')}</span>
+      <span class="ai-badge" style="${a.thinking ? 'background:linear-gradient(135deg,#0C5CA4,#1CB4D0);color:#fff;border-color:transparent' : ''}">${a.thinking ? '🧠 تقرير التفكير العميق الفائق (Gemini 2.5)' : (a.source === 'gemini' ? '✨ تقرير المستشار الذكي Gemini' : '📊 تحليل آلي لبيانات متجرك')}</span>
       <b>${esc(a.data.headline)}</b>
       <span class="sp"></span>
       <button class="btn btn-gh btn-sm" data-a="close-advisor">إخفاء ✕</button>
@@ -642,7 +656,7 @@ const renderMarketResearch = (m) => `
       <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--bd);font-size:12px">
         <b class="mu">المصادر المرجعية من بحث جوجل:</b>
         <div class="row-wrap" style="margin-top:4px;gap:6px">
-          ${m.sources.slice(0, 3).map((s) => `<a href="${esc(s.uri)}" target="_blank" rel="noopener noreferrer" class="badge pr" style="text-decoration:underline">${esc(s.title)} ↗</a>`).join('')}
+          ${m.sources.slice(0, 3).map((s) => { const href = safeHref(s.uri); return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="badge pr" style="text-decoration:underline">${esc(s.title)} ↗</a>` : ''; }).join('')}
         </div>
       </div>` : ''}
   </div>
@@ -701,7 +715,7 @@ const MERCHANT_STORIES = [
   {
     quote: 'بعد ربط أمازون ونون على OrderFlow، المزامنة بقت فورية وإلغاءات نفاد المخزون وصلت لصفر.',
     name: 'م. أحمد عبد الرحمن',
-    role: 'متجر النور للإلكترونيات · القاهرة',
+    role: 'دلتا سمارت للإلكترونيات · القاهرة',
     metric: '−٩٦٪ غرامات نفاد المخزون',
     avatar: '/assets/images/merchant_avatar_ahmed.jpg'
   },
@@ -818,6 +832,7 @@ const renderHeroPreviewCard = () => {
       </div>
       <button type="button" class="btn btn-sm btn-ac" data-a="hero-sim-order" title="جرب محاكاة وصول طلب جديد وخصم المخزون">${ico('zap', 14)} محاكاة طلب جديد</button>
     </div>
+    <small style="display:block;text-align:center;color:#9AB3CE;font-size:11px;margin-top:8px;opacity:.9">أرقام محاكاة توضيحية للعرض.</small>
   `;
 };
 
@@ -1090,6 +1105,7 @@ const renderLanding = () => `
       <div class="sec-header">
         <span class="sec-kicker">آراء عملائنا</span>
         <h2>تجار يثقون في OrderFlow يوميًا</h2>
+        <p class="mu" style="font-size:12.5px;margin-top:6px">أمثلة وأرقام محاكاة توضيحية للعرض تعكس سيناريوهات استخدام نموذجية.</p>
       </div>
       <div class="grid-3">
         ${MERCHANT_STORIES.map(s => `
@@ -1225,7 +1241,7 @@ function renderSiteFooter() {
 const views = {};
 
 // 5.1 لوحة التحكم الرئيسية (#/dash)
-const MARKET_BAR = { a: '#0C5CA4', n: '#1CB4D0', j: '#087F72' };
+const MARKET_BAR = { a: '#0C5CA4', n: '#1CB4D0', j: '#087F72', t: '#E85D04', k: '#7C3AED' };
 
 const renderSalesChart = (months) => {
   const rev = months.map((m) => m.revenue / 1000);
@@ -1377,7 +1393,7 @@ views.dash = (d) => {
         <button type="button" class="pill ${state.sourceFilter === 'connected' ? 'on' : ''}" data-a="src-filter" data-v="connected">المتصلة بالأسواق فقط</button>
       </div>
       <span class="sp"></span>
-      <label class="row" style="cursor:pointer;font-size:13px;font-weight:700;gap:7px;background:var(--bg-elev);padding:7px 14px;border-radius:11px;border:1px solid var(--bd);white-space:nowrap;align-items:center" title="تفعيل نموذج gemini-4-argon عالي التفكير لتحليل متجرك واستخراج خطة استراتيجية دقيقة">
+      <label class="row" style="cursor:pointer;font-size:13px;font-weight:700;gap:7px;background:var(--bg-elev);padding:7px 14px;border-radius:11px;border:1px solid var(--bd);white-space:nowrap;align-items:center" title="تفعيل نموذج Gemini 2.5 عالي التفكير لتحليل متجرك واستخراج خطة استراتيجية دقيقة">
         <input type="checkbox" id="chk-high-thinking" ${state.highThinking ? 'checked' : ''} style="cursor:pointer;width:auto;min-height:auto;margin:0" data-a="toggle-thinking">
         ${ico('brain', 15)}
         <span style="white-space:nowrap">وضع التفكير العميق</span>
@@ -1421,7 +1437,7 @@ views.dash = (d) => {
 
       <div class="card">
         <h3>توزيع المبيعات حسب السوق</h3>
-        ${['a', 'n', 'j'].map((m) => renderProgressRow(MARKETPLACES[m].name, d.marketShare[m].pct, MARKET_BAR[m], fmtEGP(d.marketShare[m].amount))).join('')}
+        ${['a', 'n', 'j', 't', 'k'].map((m) => { const mk = MARKETPLACES[m] || MARKETPLACES_EXTRA[m]; const sh = (d.marketShare && d.marketShare[m]) || { pct: 0, amount: 0 }; return renderProgressRow(mk.name, sh.pct, MARKET_BAR[m], fmtEGP(sh.amount)); }).join('')}
 
         <h3 style="margin-top:20px">طرق الدفع المفضلة للعملاء</h3>
         ${renderProgressRow('الدفع عند الاستلام (COD)', d.payShare.cod, 'var(--ac)')}
@@ -1590,7 +1606,7 @@ const renderOrdersTable = (d) => {
         `<div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
           ${o.status === 0 && o.approvalStatus !== 'rejected' ? `
             <button class="btn btn-gh btn-sm" data-a="set-status" data-id="${o.id}" data-s="1">تم الشحن ◂</button>
-            ${!me.isDemo && !o.awbNumber && (o.courier === 'بوسطة' || o.courier === 'أرامكس') ? `<button class="btn btn-gh btn-sm" data-a="create-order-awb" data-id="${o.id}" title="إصدار بوليصة شحن عبر API">🏷 بوليصة API</button>` : ''}
+            ${!me.isDemo && !o.awbNumber && (o.courier === 'بوسطة' || o.courier === 'أرامكس' || o.courier === 'مايلرز') ? `<button class="btn btn-gh btn-sm" data-a="create-order-awb" data-id="${o.id}" title="إصدار بوليصة شحن عبر API">🏷 بوليصة API</button>` : ''}
             <button class="btn btn-er btn-sm" data-a="cancel-order" data-id="${o.id}" title="إلغاء الطلب وإرجاع المخزون">✕ إلغاء</button>
           ` : ''}
           ${o.awbNumber && !me.isDemo ? `<button class="btn btn-gh btn-sm" data-a="track-order-awb" data-id="${o.id}">📍 تتبع الشحنة</button>` : ''}
@@ -1887,7 +1903,7 @@ views.cod = (d) => {
       <div class="row-wrap" style="margin-bottom:14px">
         <div>
           <h3 style="margin:0">ربط شركات الشحن الحقيقية عبر API (بوالص AWB والتتبع المباشر)</h3>
-          <small class="mu">اربط حسابك الفعلي في بوسطة (Bosta) أو أرامكس (Aramex) لإصدار البوالص وتتبع الشحنات مباشرة من صفحة الطلبات. تُشفّر المفاتيح بـ AES-256-GCM.</small>
+          <small class="mu">اربط حسابك الفعلي في بوسطة (Bosta) أو أرامكس (Aramex) أو مايلرز (Mylerz) لإصدار البوالص وتتبع الشحنات مباشرة من صفحة الطلبات. تُشفّر المفاتيح بـ AES-256-GCM.</small>
         </div>
       </div>
       <div class="grid-equal" style="gap:14px">
@@ -1924,7 +1940,7 @@ const renderAIListingCards = (data) => {
     <div class="row-wrap" style="margin-bottom:10px">
       <span class="ai-badge">${data.source === 'gemini' ? '✨ تم التوليد بواسطة Gemini' : '📝 قالب جاهز — فعّل مفتاح Gemini للتوليد الذكي'}</span>
       <span class="sp"></span>
-      ${data.pricingTip ? renderBadge(esc(data.pricingTip), 'ok') : ''}
+      ${data.pricingTip ? renderBadge(data.pricingTip, 'ok') : ''}
     </div>
     ${suggestions.map((s, idx) => `
       <div class="card" style="margin-bottom:12px">
@@ -2098,13 +2114,13 @@ const renderPhotoStudioTab = () => {
           ${hasAfter ? `
             <div class="ps-compare-wrap ${ps.targetMarketplace === 'noon' ? 'ratio-4-5' : ''}" data-testid="ps-compare-stage">
               ${ps.compareMode === 'before' && hasBefore ? `
-                <img src="${ps.beforeDataUrl}" alt="الصورة الأصلية قبل التحسين" class="ps-compare-img">
+                <img src="${esc(safeImgSrc(ps.beforeDataUrl))}" alt="الصورة الأصلية قبل التحسين" class="ps-compare-img">
               ` : ps.compareMode === 'after' ? `
-                <img src="${ps.afterDataUrl}" alt="الصورة النهائية بعد الإصلاح" class="ps-compare-img">
+                <img src="${esc(safeImgSrc(ps.afterDataUrl))}" alt="الصورة النهائية بعد الإصلاح" class="ps-compare-img">
               ` : `
                 <div class="ps-split-box">
-                  <img src="${ps.afterDataUrl}" alt="بعد الإصلاح" class="ps-compare-img">
-                  ${hasBefore ? `<img src="${ps.beforeDataUrl}" alt="قبل الإصلاح" class="ps-compare-img ps-compare-overlay" style="clip-path:inset(0 0 0 ${ps.compareSplit}%)">` : ''}
+                  <img src="${esc(safeImgSrc(ps.afterDataUrl))}" alt="بعد الإصلاح" class="ps-compare-img">
+                  ${hasBefore ? `<img src="${esc(safeImgSrc(ps.beforeDataUrl))}" alt="قبل الإصلاح" class="ps-compare-img ps-compare-overlay" style="clip-path:inset(0 0 0 ${ps.compareSplit}%)">` : ''}
                   <div class="ps-split-divider" style="left:${ps.compareSplit}%"></div>
                 </div>
                 <div class="row" style="gap:10px;margin-top:8px;width:100%">
@@ -2141,7 +2157,7 @@ const renderPhotoStudioTab = () => {
               <div class="ps-gallery-strip">
                 ${ps.gallery.map((g) => `
                   <div class="ps-gallery-tile ${g.role === 'main' ? 'is-main' : ''}">
-                    <img src="${esc(g.url)}" alt="صورة منتج">
+                    <img src="${esc(safeImgSrc(g.url))}" alt="صورة منتج">
                     <div class="row" style="justify-content:space-between;gap:4px;margin-top:6px">
                       ${g.role === 'main'
                         ? renderBadge('رئيسية ★', 'ok')
@@ -2953,7 +2969,7 @@ views.returns = (d) => {
           esc(o.courier),
           `<small>${esc(o.items || '—')}</small>`,
           `<b>${fmtEGP(o.total)}</b>`,
-          o.returnReason ? renderBadge(esc(o.returnReason), 'wn') : '<span class="mu">غير محدد</span>',
+          o.returnReason ? renderBadge(o.returnReason, 'wn') : '<span class="mu">غير محدد</span>',
           `<button class="btn btn-gh btn-sm" data-a="edit-return-reason" data-id="${o.id}" data-reason="${esc(o.returnReason || '')}">✎ تحديد السبب</button>`
         ])
       ) : emptyState('↩️', 'لا توجد شحنات مرتجعة', 'عند تحويل حالة أي طلب مشحون إلى «مرتجع»، سيظهر هنا مع إعادة كمياته للمخزون تلقائيًا.')}
@@ -3006,7 +3022,7 @@ views.customers = (d) => {
         ${list.length ? renderTable(
           ['اسم العميل والملاحظات', 'الموبايل / البريد', 'المحافظة', 'الطلبات', 'تم التسليم', 'مرتجع / ملغى', 'إجمالي المشتريات', 'آخر طلب', 'إجراءات'],
           list.map((c) => [
-            `<div><b>${esc(c.name)}</b>${c.tags ? `<div style="margin-top:3px">${renderBadge(esc(c.tags), 'pr')}</div>` : ''}${c.notes ? `<small class="mu" style="display:block;margin-top:3px;max-width:220px;white-space:normal">${esc(c.notes)}</small>` : ''}</div>`,
+            `<div><b>${esc(c.name)}</b>${c.tags ? `<div style="margin-top:3px">${renderBadge(c.tags, 'pr')}</div>` : ''}${c.notes ? `<small class="mu" style="display:block;margin-top:3px;max-width:220px;white-space:normal">${esc(c.notes)}</small>` : ''}</div>`,
             `<div>${c.phone ? `<code dir="ltr">${esc(c.phone)}</code>` : '<span class="mu">—</span>'}${c.email ? `<br><small dir="ltr" class="mu">${esc(c.email)}</small>` : ''}</div>`,
             esc(c.gov || '—'),
             `<b>${fmtNum(c.ordersCount)}</b>`,
@@ -3055,7 +3071,7 @@ views.notifications = (d) => {
                 <p class="mu" style="font-size:13.5px;margin:0">${esc(n.body)}</p>
               </div>
               <div class="row" style="gap:6px">
-                ${n.link ? `<a class="btn btn-gh btn-sm" href="${esc(n.link)}">عرض ◂</a>` : ''}
+                ${safeHref(n.link) ? `<a class="btn btn-gh btn-sm" href="${esc(safeHref(n.link))}">عرض ◂</a>` : ''}
                 ${!n.readAt ? `<button class="btn btn-gh btn-sm" data-a="notif-read" data-id="${n.id}">كمقروء ✓</button>` : ''}
               </div>
             </div>
@@ -3278,7 +3294,7 @@ views.admin = (d) => {
           recentClients.map((c) => [
             `<b>${esc(c.storeName)}</b>`,
             `<code dir="ltr">${esc(c.phone)}</code>`,
-            renderBadge(esc(c.plan), 'pr'),
+            renderBadge(c.plan, 'pr'),
             renderBadge(c.status === 'suspended' ? 'موقوف' : 'نشط', c.status === 'suspended' ? 'er' : 'ok'),
             `${fmtNum(c.productsCount)} منتج · ${fmtNum(c.ordersCount)} طلب`,
             `<a class="btn btn-gh btn-sm" href="#/admin/clients/${c.id}">التفاصيل ◂</a>`
@@ -3327,7 +3343,7 @@ views['admin/clients'] = (d) => {
           `<b>#${c.id}</b>`,
           `<div><b>${esc(c.storeName)}</b>${c.isDemo ? ' ' + renderBadge('تجريبي', 'wn') : ''}</div>`,
           `<div><code dir="ltr">${esc(c.phone)}</code>${c.email ? `<br><small dir="ltr" class="mu">${esc(c.email)}</small>` : ''}</div>`,
-          renderBadge(esc(c.planName || c.plan), c.plan === 'free' ? '' : 'pr'),
+          renderBadge(c.planName || c.plan, c.plan === 'free' ? '' : 'pr'),
           renderBadge(c.status === 'suspended' ? 'موقوف ✕' : 'نشط ✓', c.status === 'suspended' ? 'er' : 'ok'),
           `${fmtNum(c.productsCount)} ${c.pendingProductsCount ? renderBadge(`${fmtNum(c.pendingProductsCount)} معلق`, 'wn') : ''}`,
           `${fmtNum(c.ordersCount)} ${c.pendingOrdersCount ? renderBadge(`${fmtNum(c.pendingOrdersCount)} معلق`, 'wn') : ''}`,
@@ -3335,8 +3351,8 @@ views['admin/clients'] = (d) => {
           `<div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
             <a class="btn btn-gh btn-sm" href="#/admin/clients/${c.id}">التفاصيل ◂</a>
             <button class="btn btn-gh btn-sm" data-a="admin-impersonate" data-id="${c.id}" title="تصفح لوحة التاجر بوضع القراءة فقط">👁️ معاينة</button>
-            <button class="btn btn-gh btn-sm" data-a="admin-change-plan-modal" data-id="${c.id}" data-plan="${c.plan}" data-cycle="${c.planCycle || 'monthly'}" data-name="${esc(c.storeName)}">الباقة</button>
-            <button class="btn ${c.status === 'suspended' ? 'btn-ok' : 'btn-er'} btn-sm" data-a="admin-toggle-client-status" data-id="${c.id}" data-status="${c.status}" data-name="${esc(c.storeName)}">
+            <button class="btn btn-gh btn-sm" data-a="admin-change-plan-modal" data-id="${esc(c.id)}" data-plan="${esc(c.plan)}" data-cycle="${esc(c.planCycle || 'monthly')}" data-name="${esc(c.storeName)}">الباقة</button>
+            <button class="btn ${c.status === 'suspended' ? 'btn-ok' : 'btn-er'} btn-sm" data-a="admin-toggle-client-status" data-id="${esc(c.id)}" data-status="${esc(c.status)}" data-name="${esc(c.storeName)}">
               ${c.status === 'suspended' ? 'تفعيل ✓' : 'إيقاف ✕'}
             </button>
           </div>`
@@ -3364,7 +3380,7 @@ views['admin/client-detail'] = (d) => {
             <a href="#/admin/clients" class="btn btn-gh btn-sm">▸ كل التجار</a>
             <h3 style="margin:0">${esc(c.storeName)} (#${c.id})</h3>
             ${renderBadge(c.status === 'suspended' ? 'حساب موقوف' : 'حساب نشط', c.status === 'suspended' ? 'er' : 'ok')}
-            ${renderBadge(esc(planObj.name), 'pr')}
+            ${renderBadge(planObj.name, 'pr')}
           </div>
           <p class="mu" style="font-size:13.5px;margin:4px 0 0">
             الموبايل: <code dir="ltr">${esc(c.phone)}</code> · البريد: <code dir="ltr">${esc(c.email || '—')}</code> · الرقم الضريبي: <code dir="ltr">${esc(settingsObj.taxId || c.taxId || '—')}</code> · InstaPay: <code dir="ltr">${esc(settingsObj.instaPayHandle || c.instaPayHandle || '—')}</code>
@@ -3427,7 +3443,7 @@ views['admin/client-detail'] = (d) => {
             `<code dir="ltr">${esc(py.txRef)}</code>`,
             esc(py.planName),
             fmtEGP(py.amount),
-            renderBadge(esc(py.status), py.status === 'paid' ? 'ok' : 'wn'),
+            renderBadge(py.status, py.status === 'paid' ? 'ok' : 'wn'),
             fmtDate(py.createdAt)
           ])
         ) : '<p class="mu ctr">لا توجد مدفوعات مسجلة.</p>'}
@@ -3550,9 +3566,9 @@ views['admin/payments'] = (d) => {
           esc(py.planName),
           py.cycle === 'yearly' ? 'سنوي' : 'شهري',
           `${esc(py.methodShort)}<br><small dir="ltr" class="mu">${esc(py.payerInfo || '')}</small>`,
-          py.coupon ? renderBadge(esc(py.coupon), 'ok') : '—',
+          py.coupon ? renderBadge(py.coupon, 'ok') : '—',
           `<b>${fmtEGP(py.amount)}</b>`,
-          renderBadge(esc(py.status), py.status === 'paid' ? 'ok' : py.status === 'failed' ? 'er' : 'wn'),
+          renderBadge(py.status, py.status === 'paid' ? 'ok' : py.status === 'failed' ? 'er' : 'wn'),
           fmtDate(py.createdAt)
         ])
       ) : emptyState('💳', 'لا توجد مدفوعات مطابقة', 'لم يتم تسجيل عمليات دفع مطابقة لمعايير التصفية.')}
@@ -3736,7 +3752,7 @@ const PUBLIC_PAGES = {
       <h3>٢. إلغاء التجديد التلقائي</h3>
       <p>يمكنك إيقاف التجديد التلقائي لاشتراكك في أي وقت بضغطة زر من صفحة «شباك الدفع والاشتراك»، وسيظل اشتراكك ساريًا حتى نهاية الفترة المدفوعة دون أي رسوم إضافية.</p>
       <h3>٣. طريقة الاسترداد</h3>
-      <p>يُرد المبلغ بنفس وسيلة الدفع الأصلية (بطاقة بنكية، محفظة إلكترونية، أو تحويل InstaPay) خلال ٣ إلى ٧ أيام عمل.</p>
+      <p>تُراجع طلبات الاسترداد خلال يومي عمل، ويُرد المبلغ بنفس وسيلة الدفع الأصلية (بطاقة بنكية، محفظة إلكترونية، أو تحويل InstaPay) خلال 5–14 يوم عمل وفق سياسات البنك المُصدِر للبطاقة.</p>
     </div>
   `,
   contact: () => `
@@ -3748,8 +3764,8 @@ const PUBLIC_PAGES = {
         <h3>قنوات التواصل المباشر</h3>
         <ul>
           <li><b>البريد الإلكتروني:</b> <code dir="ltr">support@orderflow.eg</code></li>
-          <li><b>خدمة التجار (واتساب):</b> <code dir="ltr">+20 100 000 0000</code></li>
-          <li><b>المقر الرئيسي:</b> التجمع الخامس، القاهرة الجديدة، جمهورية مصر العربية</li>
+          <li><b>خدمة التجار والدعم الفني:</b> عبر نموذج التواصل المباشر أو تذاكر الدعم داخل لوحة التحكم أو البريد الإلكتروني الرسمي أعلاه</li>
+          <li><b>المقر الرئيسي:</b> القاهرة، جمهورية مصر العربية</li>
           <li><b>مواعيد العمل:</b> يوميًا من ٩ صباحًا حتى ٩ مساءً بتوقيت القاهرة</li>
         </ul>
       </div>
@@ -5189,7 +5205,11 @@ act('toggle-autorenew', async () => {
   const next = !(planInfo && planInfo.autoRenew);
   const r = await api('POST', '/api/billing/auto-renew', { autoRenew: next });
   planInfo = r.plan;
-  showToast(next ? 'تم تفعيل التجديد التلقائي للاشتراك ✓' : 'تم إيقاف التجديد التلقائي للاشتراك');
+  if (r.autoRenewSupported === false || r.message) {
+    showToast(r.message || 'التجديد التلقائي غير مدعوم حاليًا؛ سيتم تنبيهك قبل انتهاء الاشتراك للتجديد اليدوي.', 5200);
+  } else {
+    showToast(next ? 'تم تفعيل التجديد التلقائي للاشتراك ✓' : 'تم إيقاف التجديد التلقائي للاشتراك');
+  }
   renderApp(true);
 });
 
@@ -5389,7 +5409,7 @@ act('cancel-order-submit', async () => {
 actions['edit-return-reason'] = (el) => {
   openDialog(`↩ سبب ارتجاع الطلب #${arDigits(el.dataset.no)}`, `
     <form data-submit="save-return-reason" novalidate>
-      <input type="hidden" id="rr-id" value="${el.dataset.id}">
+      <input type="hidden" id="rr-id" value="${esc(el.dataset.id)}">
       <label for="rr-text">سبب المرتجع (RTO)</label>
       <input id="rr-text" value="${esc(el.dataset.reason || '')}" placeholder="مثال: العميل لم يرد على المندوب / رفض الاستلام">
       <button class="btn" style="width:100%" type="submit">حفظ سبب المرتجع</button>
@@ -5474,13 +5494,14 @@ const fillOrderLines = (m) => {
 inputs['order-market'] = (el) => fillOrderLines(el.value);
 
 actions['new-order'] = () => {
-  const market = ['a', 'n', 'j'].find((k) => availFor(k).length);
+  const allMktKeys = ['a', 'n', 'j', 't', 'k'];
+  const market = allMktKeys.find((k) => availFor(k).length);
   if (!market) return showToast('أضف منتجًا متاحًا في المخزون أولًا');
   openDialog('+ تسجيل طلب جديد', `
     <form data-submit="save-order" novalidate>
       <div class="grid-equal" style="gap:10px">
         <div><label for="no-market">السوق</label>
-          <select id="no-market" data-i="order-market">${['a', 'n', 'j'].map((k) => `<option value="${k}" ${k === market ? 'selected' : ''}>${MARKETPLACES[k].name}</option>`).join('')}</select></div>
+          <select id="no-market" data-i="order-market">${allMktKeys.map((k) => `<option value="${k}" ${k === market ? 'selected' : ''}>${(MARKETPLACES[k] || MARKETPLACES_EXTRA[k]).name}</option>`).join('')}</select></div>
         <div><label for="no-courier">شركة الشحن</label>
           <select id="no-courier">${COURIER_NAMES.map((c) => `<option>${c}</option>`).join('')}</select></div>
       </div>
@@ -6066,20 +6087,25 @@ inputs['ps-select-prod'] = async (el) => {
 inputs['ps-upload-file'] = (el) => {
   const file = el.files && el.files[0];
   if (!file) return;
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    return showToast('⚠️ يُسمح فقط بصور PNG أو JPEG أو WEBP');
+  }
   if (file.size > 4 * 1024 * 1024) return showToast('⚠️ الحد الأقصى لحجم الصورة ٤ ميجابايت');
   const reader = new FileReader();
   reader.onload = () => {
+    const dataUrl = safeImgSrc(reader.result);
+    if (!dataUrl) return showToast('⚠️ صيغة الصورة غير مدعومة');
     const img = new Image();
     img.onload = () => {
       const ps = growthState.photoStudio;
       ps.uploadedImg = img;
-      ps.beforeDataUrl = String(reader.result || '');
+      ps.beforeDataUrl = dataUrl;
       ps.afterDataUrl = '';
       ps.afterCompliance = null;
       runPhotoStudioAudit(img);
       renderApp(true);
     };
-    img.src = reader.result;
+    img.src = dataUrl;
   };
   reader.readAsDataURL(file);
 };
@@ -6192,7 +6218,7 @@ act('ps-ai-generate', async () => {
       actions['ps-auto-fix']();
       return;
     }
-    const genUrl = r.imageUrl || (r.image && r.image.url) || '';
+    const genUrl = safeImgSrc(r.imageUrl || (r.image && r.image.url) || '');
     if (genUrl) {
       ps.afterDataUrl = genUrl;
       ps.afterSource = 'ai_studio';
@@ -6594,9 +6620,9 @@ act('ai-store-advisor', async () => {
   const btn = $('#btn-ai-advisor');
   const thinking = Boolean(state.highThinking || $('#chk-high-thinking')?.checked);
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span> ${thinking ? 'جاري التفكير العميق (Gemini 4 Argon)...' : 'جاري تحليل بيانات متجرك...'}`;
+  btn.innerHTML = `<span class="spinner"></span> ${thinking ? 'جاري التفكير العميق (Gemini 2.5)...' : 'جاري تحليل بيانات متجرك...'}`;
   panel.style.marginBottom = '18px';
-  panel.innerHTML = `<div class="card ai-glow"><div class="row"><span class="spinner" style="border-top-color:var(--pr)"></span><b>${thinking ? 'يقوم المستشار الاستراتيجي بتشغيل وضع التفكير العميق (Gemini 4 Argon) لمقارنة عمولات الأسواق الثلاثة وتدفقات COD...' : 'يقوم المستشار الذكي بتحليل المخزون وهوامش الربح وتحصيلات الشحن...'}</b></div></div>`;
+  panel.innerHTML = `<div class="card ai-glow"><div class="row"><span class="spinner" style="border-top-color:var(--pr)"></span><b>${thinking ? 'يقوم المستشار الاستراتيجي بتشغيل وضع التفكير العميق (Gemini 2.5) لمقارنة عمولات الأسواق الثلاثة وتدفقات COD...' : 'يقوم المستشار الذكي بتحليل المخزون وهوامش الربح وتحصيلات الشحن...'}</b></div></div>`;
   try {
     const r = await api('POST', '/api/ai/advisor', { thinking });
     aiCache.advisor = r.advisor;
@@ -6691,8 +6717,10 @@ act('open-api-cfg', async (el) => {
   const creds = (conn && conn.credentials) || {};
   const isDemo = Boolean(me && me.isDemo);
 
+  const safeKey = esc(key);
   const fieldsHtml = (schema.fields || []).map((f) => {
-    const id = `api-f-${key}-${f.name}`;
+    const safeId = esc(`api-f-${key}-${f.name}`);
+    const safeName = esc(f.name);
     const curVal = creds[f.name];
     if (f.secret) {
       const saved = curVal && typeof curVal === 'object' && curVal.configured;
@@ -6700,14 +6728,14 @@ act('open-api-cfg', async (el) => {
       return `
         <div class="api-field-row">
           <div class="row" style="justify-content:space-between;margin-bottom:4px">
-            <label for="${id}" style="margin:0">${esc(f.label)} ${f.required && !saved ? '<span class="er-tx">*</span>' : ''}</label>
+            <label for="${safeId}" style="margin:0">${esc(f.label)} ${f.required && !saved ? '<span class="er-tx">*</span>' : ''}</label>
             ${saved ? `<span class="api-saved-pill" dir="ltr">محفوظ ومشفّر (${esc(masked)})</span>` : ''}
           </div>
           ${f.multiline
-            ? `<textarea id="${id}" name="${f.name}" rows="3" dir="ltr" placeholder="${saved ? 'اتركه فارغًا للإبقاء على المفتاح المشفّر الحالي أو الصق مفتاحًا جديدًا' : esc(f.placeholder || '')}" ${isDemo ? 'disabled' : ''}></textarea>`
+            ? `<textarea id="${safeId}" name="${safeName}" rows="3" dir="ltr" placeholder="${saved ? 'اتركه فارغًا للإبقاء على المفتاح المشفّر الحالي أو الصق مفتاحًا جديدًا' : esc(f.placeholder || '')}" ${isDemo ? 'disabled' : ''}></textarea>`
             : `<div class="api-secret-wrap">
-                <input id="${id}" name="${f.name}" type="password" autocomplete="new-password" dir="ltr" placeholder="${saved ? 'محفوظ ومشفّر — اتركه فارغًا للإبقاء عليه' : esc(f.placeholder || '')}" ${isDemo ? 'disabled' : ''}>
-                <button type="button" class="btn btn-gh btn-sm api-eye-btn" data-a="toggle-api-secret" data-target="${id}" aria-label="إظهار أو إخفاء القيمة">إظهار</button>
+                <input id="${safeId}" name="${safeName}" type="password" autocomplete="new-password" dir="ltr" placeholder="${saved ? 'محفوظ ومشفّر — اتركه فارغًا للإبقاء عليه' : esc(f.placeholder || '')}" ${isDemo ? 'disabled' : ''}>
+                <button type="button" class="btn btn-gh btn-sm api-eye-btn" data-a="toggle-api-secret" data-target="${safeId}" aria-label="إظهار أو إخفاء القيمة">إظهار</button>
               </div>`
           }
         </div>
@@ -6716,8 +6744,8 @@ act('open-api-cfg', async (el) => {
     const textVal = typeof curVal === 'string' ? curVal : (f.defaultValue || '');
     return `
       <div class="api-field-row">
-        <label for="${id}">${esc(f.label)} ${f.required ? '<span class="er-tx">*</span>' : ''}</label>
-        <input id="${id}" name="${f.name}" type="text" dir="ltr" value="${esc(textVal)}" placeholder="${esc(f.placeholder || '')}" ${isDemo ? 'disabled' : ''}>
+        <label for="${safeId}">${esc(f.label)} ${f.required ? '<span class="er-tx">*</span>' : ''}</label>
+        <input id="${safeId}" name="${safeName}" type="text" dir="ltr" value="${esc(textVal)}" placeholder="${esc(f.placeholder || '')}" ${isDemo ? 'disabled' : ''}>
       </div>
     `;
   }).join('');
@@ -6741,10 +6769,10 @@ act('open-api-cfg', async (el) => {
       </div>
     `}
 
-    <form id="api-conn-form" data-platform="${key}">
+    <form id="api-conn-form" data-platform="${safeKey}">
       <div class="api-field-row">
-        <label for="api-env-${key}">بيئة التشغيل (Environment)</label>
-        <select id="api-env-${key}" name="environment" ${isDemo ? 'disabled' : ''}>
+        <label for="api-env-${safeKey}">بيئة التشغيل (Environment)</label>
+        <select id="api-env-${safeKey}" name="environment" ${isDemo ? 'disabled' : ''}>
           <option value="production" ${(conn?.environment || 'production') === 'production' ? 'selected' : ''}>الإنتاج الفعلي (Production — بيانات المتجر الحقيقية)</option>
           <option value="sandbox" ${conn?.environment === 'sandbox' ? 'selected' : ''}>بيئة الاختبار (Sandbox)</option>
         </select>
@@ -6754,13 +6782,13 @@ act('open-api-cfg', async (el) => {
 
     <div class="row-wrap" style="justify-content:space-between;margin-top:18px;gap:10px">
       <div>
-        ${conn?.configured && !isDemo ? `<button type="button" class="btn btn-er btn-sm" data-a="delete-api-conn" data-k="${key}">حذف المفاتيح وفصل الربط</button>` : ''}
+        ${conn?.configured && !isDemo ? `<button type="button" class="btn btn-er btn-sm" data-a="delete-api-conn" data-k="${safeKey}">حذف المفاتيح وفصل الربط</button>` : ''}
       </div>
       <div class="row-wrap" style="gap:8px">
         <button type="button" class="btn btn-gh btn-sm" data-a="close-dlg">إغلاق</button>
         ${!isDemo ? `
-          <button type="button" class="btn btn-gh btn-sm" data-a="save-api-conn-only" data-k="${key}">حفظ فقط</button>
-          <button type="button" class="btn btn-ac btn-sm" data-a="save-api-conn" data-k="${key}">${ico('zap', 14)} حفظ واختبار وسحب البيانات</button>
+          <button type="button" class="btn btn-gh btn-sm" data-a="save-api-conn-only" data-k="${safeKey}">حفظ فقط</button>
+          <button type="button" class="btn btn-ac btn-sm" data-a="save-api-conn" data-k="${safeKey}">${ico('zap', 14)} حفظ واختبار وسحب البيانات</button>
         ` : ''}
       </div>
     </div>
@@ -6784,7 +6812,7 @@ async function submitApiConnection(key, testNow) {
   if (!schema) return;
   const credentials = {};
   for (const f of schema.fields || []) {
-    const el = form.querySelector(`[name="${f.name}"]`);
+    const el = [...form.elements].find((node) => node.name === f.name);
     if (el) credentials[f.name] = el.value.trim();
   }
   const envEl = form.querySelector('[name="environment"]');
@@ -6947,7 +6975,7 @@ async function initForced2faSetup() {
     const r = await api('POST', '/api/account/2fa/setup');
     slot.innerHTML = `
       <div style="text-align:center;margin-bottom:14px">
-        <div style="display:inline-block;padding:10px;background:#fff;border-radius:12px;border:1px solid var(--bd)">${r.qrSvg}</div>
+        <div style="display:inline-block;padding:10px;background:#fff;border-radius:12px;border:1px solid var(--bd)"><img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(String(r.qrSvg || ''))}" alt="رمز QR للمصادقة الثنائية" width="180" height="180"></div>
       </div>
       <p class="mu" style="font-size:12.5px;margin-bottom:6px">امسح رمز QR بتطبيق المصادقة أو أدخل المفتاح السري يدويًا:</p>
       <code dir="ltr" style="display:block;padding:10px;border-radius:8px;background:var(--bg);text-align:center;font-size:14px;letter-spacing:2px;margin-bottom:14px;word-break:break-all">${esc(r.secret)}</code>
@@ -7033,7 +7061,7 @@ act('start-2fa-setup', async () => {
   if (!slot) return;
   slot.innerHTML = `
     <div style="text-align:center;margin-bottom:14px">
-      <div style="display:inline-block;padding:10px;background:#fff;border-radius:12px;border:1px solid var(--bd)">${r.qrSvg}</div>
+      <div style="display:inline-block;padding:10px;background:#fff;border-radius:12px;border:1px solid var(--bd)"><img src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(String(r.qrSvg || ''))}" alt="رمز QR للمصادقة الثنائية" width="180" height="180"></div>
     </div>
     <p class="mu" style="font-size:12.5px;margin-bottom:6px">امسح الرمز بتطبيق المصادقة أو أدخل المفتاح السري يدويًا:</p>
     <code dir="ltr" style="display:block;padding:10px;border-radius:8px;background:var(--bg);text-align:center;font-size:14px;letter-spacing:2px;margin-bottom:14px;word-break:break-all">${esc(r.secret)}</code>
@@ -7528,7 +7556,7 @@ try {
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
 } catch (_) {}
 
-// تحديث هادئ لعداد المبيعات في الهيرو
+// تحديث هادئ لعداد المبيعات في الهيرو (أرقام محاكاة توضيحية للعرض)
 setInterval(() => {
   const profitEl = $('#hero-profit');
   if (!profitEl) return;
@@ -7577,6 +7605,12 @@ if (window.OrderFlowRBAC && typeof window.OrderFlowRBAC.registerRbacViews === 'f
     downloadFile,
     go
   });
+}
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  const registerSw = () => navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if (document.readyState === 'complete') registerSw();
+  else window.addEventListener('load', registerSw, { once: true });
 }
 
 boot();

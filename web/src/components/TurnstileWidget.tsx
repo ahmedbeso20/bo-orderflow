@@ -63,6 +63,8 @@ export function TurnstileWidget({ siteKey, onToken }: TurnstileWidgetProps) {
       });
     };
 
+    let attachedScript: HTMLScriptElement | null = null;
+
     if (window.turnstile) {
       mount();
     } else {
@@ -75,15 +77,13 @@ export function TurnstileWidget({ siteKey, onToken }: TurnstileWidgetProps) {
         script.defer = true;
         document.head.appendChild(script);
       }
+      attachedScript = script;
       script.addEventListener('load', mount);
-      return () => {
-        cancelled = true;
-        script?.removeEventListener('load', mount);
-      };
     }
 
     return () => {
       cancelled = true;
+      attachedScript?.removeEventListener('load', mount);
       if (widgetIdRef.current && window.turnstile) {
         try {
           window.turnstile.remove(widgetIdRef.current);

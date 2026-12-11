@@ -44,6 +44,11 @@ services:
       SERVE_LEGACY_SPA: ${SERVE_LEGACY_SPA:-0}
       TRUST_PROXY: ${TRUST_PROXY:-1}
       ALLOW_IFRAME: ${ALLOW_IFRAME:-0}
+      REQUIRE_EXPLICIT_SECRETS: ${REQUIRE_EXPLICIT_SECRETS:-1}
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
     volumes:
       - orderflow_data:/app/data
     healthcheck:
@@ -67,6 +72,10 @@ services:
       NODE_ENV: production
       API_ORIGIN: http://api:3000
       ALLOW_IFRAME: ${ALLOW_IFRAME:-0}
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/login"]
       interval: 30s

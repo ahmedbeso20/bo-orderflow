@@ -55,10 +55,10 @@ function VerifyEmailContent() {
           className="space-y-4 text-right"
         >
           <div className="space-y-1">
-            <label className="text-xs font-bold block">رمز التوثيق من البريد الإلكتروني</label>
-            <input className="of-input" dir="ltr" value={token} onChange={(e) => setToken(e.target.value)} required />
+            <label htmlFor="verify-email-token" className="text-xs font-bold block">رمز التوثيق من البريد الإلكتروني</label>
+            <input id="verify-email-token" className="of-input" dir="ltr" value={token} onChange={(e) => setToken(e.target.value)} required />
           </div>
-          {status === 'error' && <p className="text-xs font-bold text-[var(--danger)]">{message}</p>}
+          {status === 'error' && <p role="alert" className="text-xs font-bold text-[var(--danger)]">{message}</p>}
           <button type="submit" className="w-full rounded-xl bg-[#0C5CA4] py-3 text-sm font-bold text-white">
             تأكيد البريد الإلكتروني
           </button>

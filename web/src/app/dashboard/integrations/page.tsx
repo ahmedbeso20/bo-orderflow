@@ -2,9 +2,10 @@
 
 import React, { useEffect, useState } from 'react';
 import { AppShell } from '@/components/AppShell';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { api, ApiError } from '@/lib/api';
 import { useBootstrap } from '@/lib/useBootstrap';
-import { fmtDate } from '@/lib/format';
+import { fmtDate, fmtNum, formatOutboxStatusAr, safeExternalUrl } from '@/lib/format';
 
 interface FieldSchema {
   name?: string;
@@ -64,6 +65,32 @@ interface OutboxItem {
   attempts: number;
   lastError?: string;
   updatedAt?: string;
+}
+
+interface InventorySyncJob {
+  id: number;
+  productId?: number;
+  productName?: string;
+  productSku?: string;
+  platform: string;
+  platformName?: string;
+  channelSku?: string;
+  desiredStock?: number;
+  reason?: string;
+  status: string;
+  attempts: number;
+  lastError?: string;
+  updatedAt?: string;
+  createdAt?: string;
+}
+
+interface InventorySyncOverview {
+  stats?: {
+    pending?: number;
+    syncedLast24h?: number;
+    failed?: number;
+  };
+  jobs?: InventorySyncJob[];
 }
 
 interface CourierConn {
@@ -222,12 +249,13 @@ function buildInitialCreds(
 }
 
 export default function IntegrationsPage() {
-  const { data: boot, reload } = useBootstrap();
+  const { data: boot, error: bootError, reload } = useBootstrap();
   const [schemas, setSchemas] = useState<PlatformSchema[]>(DEFAULT_MARKETS);
   const [courierSchemas, setCourierSchemas] = useState<PlatformSchema[]>(DEFAULT_COURIERS);
   const [connections, setConnections] = useState<MarketConn[]>([]);
   const [syncRuns, setSyncRuns] = useState<SyncRun[]>([]);
   const [outbox, setOutbox] = useState<OutboxItem[]>([]);
+  const [invSync, setInvSync] = useState<InventorySyncOverview>({ stats: { pending: 0, syncedLast24h: 0, failed: 0 }, jobs: [] });
   const [selected, setSelected] = useState('a');
   const [environment, setEnvironment] = useState<'sandbox' | 'production'>('production');
   const [creds, setCreds] = useState<Record<string, string>>({});
@@ -237,13 +265,14 @@ export default function IntegrationsPage() {
   const [courierEnv, setCourierEnv] = useState<'sandbox' | 'production'>('production');
   const [courierCreds, setCourierCreds] = useState<Record<string, string>>({});
 
+  const [pendingDisconnect, setPendingDisconnect] = useState<{ kind: 'market' | 'courier'; key: string; name: string } | null>(null);
   const [busyKey, setBusyKey] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
   async function loadAll() {
     try {
-      const [mRes, cRes, oRes] = await Promise.all([
+      const [mRes, cRes, oRes, invRes] = await Promise.all([
         api.get<{
           schemas?: Record<string, { name?: string; label?: string; docsHint?: string; authMethod?: string; fields?: FieldSchema[] }> | PlatformSchema[];
           connections?: MarketConn[];
@@ -253,7 +282,8 @@ export default function IntegrationsPage() {
           schemas?: Record<string, { name?: string; label?: string; fields?: FieldSchema[] }> | PlatformSchema[];
           connections?: CourierConn[];
         }>('/api/couriers/connections').catch(() => ({ schemas: undefined, connections: [] })),
-        api.get<{ items?: OutboxItem[] }>('/api/integrations/outbox').catch(() => ({ items: [] }))
+        api.get<{ items?: OutboxItem[] }>('/api/integrations/outbox').catch(() => ({ items: [] })),
+        api.get<InventorySyncOverview>('/api/integrations/inventory-sync').catch(() => ({ stats: { pending: 0, syncedLast24h: 0, failed: 0 }, jobs: [] }))
       ]);
       const nextMarkets = normalizeSchemaList(mRes.schemas, DEFAULT_MARKETS);
       const nextCouriers = normalizeSchemaList(cRes.schemas, DEFAULT_COURIERS);
@@ -265,6 +295,7 @@ export default function IntegrationsPage() {
       setSyncRuns(mRes.syncRuns || []);
       setCourierConns(nextCConns);
       setOutbox(oRes.items || []);
+      setInvSync(invRes || { stats: { pending: 0, syncedLast24h: 0, failed: 0 }, jobs: [] });
 
       const curSchema = nextMarkets.find((s) => s.key === selected) || nextMarkets[0];
       const curConn = nextConns.find((c) => c.platform === curSchema.key);
@@ -324,11 +355,12 @@ export default function IntegrationsPage() {
     setBusyKey('amz-oauth');
     try {
       const r = await api.get<{ authUrl?: string }>('/api/integrations/amazon/oauth/start');
-      if (r.authUrl) {
-        window.location.assign(r.authUrl);
+      const safeUrl = safeExternalUrl(r.authUrl);
+      if (safeUrl) {
+        window.location.assign(safeUrl);
         return;
       }
-      setError('تعذر توليد رابط تفويض أمازون');
+      setError('تعذر توليد رابط تفويض أمازون صالح');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'تعذر بدء ربط أمازون عبر OAuth');
     } finally {
@@ -451,14 +483,23 @@ export default function IntegrationsPage() {
     }
   }
 
-  async function removeMarket(key: string) {
+  async function confirmDisconnect() {
+    if (!pendingDisconnect) return;
+    const { kind, key } = pendingDisconnect;
+    setPendingDisconnect(null);
     setNotice('');
     setError('');
-    setBusyKey(`del-${key}`);
+    setBusyKey(kind === 'market' ? `del-${key}` : `del-courier-${key}`);
     try {
-      await api.del(`/api/integrations/connections/${key}`);
-      setNotice('تم فصل الربط وحذف المفاتيح المشفّرة بنجاح');
-      await Promise.all([loadAll(), reload()]);
+      if (kind === 'market') {
+        await api.del(`/api/integrations/connections/${key}`);
+        setNotice('تم فصل الربط وحذف المفاتيح المشفّرة بنجاح');
+        await Promise.all([loadAll(), reload()]);
+      } else {
+        await api.del(`/api/couriers/connections/${key}`);
+        setNotice('تم فصل شركة الشحن بنجاح');
+        await loadAll();
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'تعذر فصل الربط');
     } finally {
@@ -476,6 +517,57 @@ export default function IntegrationsPage() {
       await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'تعذر معالجة طابور المزامنة');
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function retryFailedOutbox() {
+    setNotice('');
+    setError('');
+    setBusyKey('outbox-retry');
+    try {
+      const r = await api.post<{ retried?: number; message?: string }>('/api/integrations/outbox/retry', {});
+      setNotice(r.message || `تمت إعادة جدولة العمليات الفاشلة (${r.retried ?? 0}) ✓`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'تعذر إعادة محاولة العناصر الفاشلة');
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function pushAllInventory() {
+    setNotice('');
+    setError('');
+    setBusyKey('inv-push-all');
+    try {
+      const r = await api.post<InventorySyncOverview & { message?: string; enqueued?: number }>('/api/integrations/inventory-sync/push-all', {});
+      if (r.stats || r.jobs) {
+        setInvSync({ stats: r.stats, jobs: r.jobs });
+      }
+      setNotice(r.message || `تمت جدولة ودفع المخزون المعتمد (${r.enqueued ?? 0} عملية) ✓`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'تعذر دفع المخزون إلى المنصات');
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  async function retryInventoryJob(jobId: number) {
+    setNotice('');
+    setError('');
+    setBusyKey(`inv-retry-${jobId}`);
+    try {
+      const r = await api.post<InventorySyncOverview & { message?: string }>(`/api/integrations/inventory-sync/${jobId}/retry`, {});
+      if (r.stats || r.jobs) {
+        setInvSync({ stats: r.stats, jobs: r.jobs });
+      }
+      setNotice(r.message || 'تمت إعادة محاولة مزامنة المخزون ✓');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'تعذر إعادة محاولة المهمة');
     } finally {
       setBusyKey('');
     }
@@ -527,25 +619,20 @@ export default function IntegrationsPage() {
     }
   }
 
-  async function removeCourier(key: string) {
-    setNotice('');
-    setError('');
-    setBusyKey(`del-courier-${key}`);
-    try {
-      await api.del(`/api/couriers/connections/${key}`);
-      setNotice('تم فصل شركة الشحن بنجاح');
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'تعذر فصل شركة الشحن');
-    } finally {
-      setBusyKey('');
-    }
-  }
+  const hasFailedOutbox = outbox.some((item) => item.status === 'failed' || item.status === 'error');
+  const invStats = invSync.stats || { pending: 0, syncedLast24h: 0, failed: 0 };
+  const invJobs = invSync.jobs || [];
 
   return (
-    <AppShell title="ربط المنصات وشركات الشحن" subtitle="أمازون، نون، جوميا، ترينديول، كنز + بوسطة وأرامكس ومايلرز بتشفير AES-256-GCM" user={boot?.me}>
-      {notice && <p className="mb-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 p-3 text-sm font-bold text-emerald-700 dark:text-emerald-300">{notice}</p>}
-      {error && <p className="mb-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 p-3 text-sm font-bold text-[var(--danger)]">{error}</p>}
+    <AppShell
+      title="ربط المنصات وشركات الشحن"
+      subtitle="أمازون، نون، جوميا، ترينديول، كنز + بوسطة وأرامكس ومايلرز بتشفير AES-256-GCM"
+      user={boot?.me}
+      error={bootError}
+      onRetry={() => void reload()}
+    >
+      {notice && <p role="status" className="mb-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 p-3 text-sm font-bold text-emerald-700 dark:text-emerald-300">{notice}</p>}
+      {error && <p role="alert" className="mb-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 p-3 text-sm font-bold text-[var(--danger)]">{error}</p>}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
         <section className="of-card p-6 space-y-3">
@@ -590,7 +677,7 @@ export default function IntegrationsPage() {
                       )}
                     </div>
                     <div className="text-xs text-[var(--muted)]">
-                      {c?.configured ? `مفعّل (${c.environment || 'production'})` : 'غير متصل بعد'}
+                      {c?.configured ? `مفعّل (${c.environment === 'sandbox' ? 'اختبار' : 'إنتاج'})` : 'غير متصل بعد'}
                       {c?.lastSyncAt ? ` · آخر مزامنة: ${fmtDate(c.lastSyncAt)}` : ''}
                     </div>
                   </div>
@@ -623,7 +710,7 @@ export default function IntegrationsPage() {
                         <button
                           type="button"
                           disabled={busyKey === `del-${m.key}`}
-                          onClick={() => void removeMarket(m.key)}
+                          onClick={() => setPendingDisconnect({ kind: 'market', key: m.key, name: m.name })}
                           className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-xs font-bold text-rose-600 disabled:opacity-60"
                         >
                           فصل
@@ -648,8 +735,9 @@ export default function IntegrationsPage() {
             </p>
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-bold block">بيئة التشغيل</label>
+            <label htmlFor="market-env" className="text-xs font-bold block">بيئة التشغيل</label>
             <select
+              id="market-env"
               className="of-input"
               value={environment}
               onChange={(e) => setEnvironment(e.target.value as 'sandbox' | 'production')}
@@ -660,11 +748,12 @@ export default function IntegrationsPage() {
           </div>
           {activeSchema.fields.map((f) => {
             const key = fieldIdOf(f);
+            const inputId = `market-field-${activeSchema.key}-${key}`;
             const secretInfo = f.secret ? getSecretStatus(activeMarketConn, key) : null;
             const isRequired = Boolean(f.required) && !(secretInfo?.configured);
             return (
               <div key={key} className="space-y-1">
-                <label className="text-xs font-bold block">
+                <label htmlFor={inputId} className="text-xs font-bold block">
                   {f.label}{' '}
                   {secretInfo?.configured ? (
                     <span className="font-mono-num text-[10px] text-emerald-700 dark:text-emerald-300" dir="ltr">
@@ -674,6 +763,7 @@ export default function IntegrationsPage() {
                 </label>
                 {f.multiline ? (
                   <textarea
+                    id={inputId}
                     rows={3}
                     className="of-input font-mono-num text-xs"
                     dir="ltr"
@@ -684,6 +774,7 @@ export default function IntegrationsPage() {
                   />
                 ) : (
                   <input
+                    id={inputId}
                     type={f.secret ? 'password' : 'text'}
                     className="of-input"
                     dir="ltr"
@@ -732,7 +823,7 @@ export default function IntegrationsPage() {
                   <div>
                     <div className="font-bold text-sm">{cs.name}</div>
                     <div className="text-xs text-[var(--muted)]">
-                      {c?.configured ? `متصل (${c.environment || 'production'})` : 'غير متصل بعد'}
+                      {c?.configured ? `متصل (${c.environment === 'sandbox' ? 'اختبار' : 'إنتاج'})` : 'غير متصل بعد'}
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -756,7 +847,7 @@ export default function IntegrationsPage() {
                         <button
                           type="button"
                           disabled={busyKey === `del-courier-${cs.key}`}
-                          onClick={() => void removeCourier(cs.key)}
+                          onClick={() => setPendingDisconnect({ kind: 'courier', key: cs.key, name: cs.name })}
                           className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-xs font-bold text-rose-600 disabled:opacity-60"
                         >
                           فصل
@@ -774,8 +865,9 @@ export default function IntegrationsPage() {
         <form onSubmit={saveCourier} className="of-card p-6 space-y-4">
           <h2 className="font-extrabold text-base">إعداد شركة الشحن: {activeCourierSchema.name}</h2>
           <div className="space-y-1">
-            <label className="text-xs font-bold block">بيئة الشحن</label>
+            <label htmlFor="courier-env" className="text-xs font-bold block">بيئة الشحن</label>
             <select
+              id="courier-env"
               className="of-input"
               value={courierEnv}
               onChange={(e) => setCourierEnv(e.target.value as 'sandbox' | 'production')}
@@ -786,11 +878,12 @@ export default function IntegrationsPage() {
           </div>
           {activeCourierSchema.fields.map((f) => {
             const key = fieldIdOf(f);
+            const inputId = `courier-field-${activeCourierSchema.key}-${key}`;
             const secretInfo = f.secret ? getSecretStatus(activeCourierConn, key) : null;
             const isRequired = Boolean(f.required) && !(secretInfo?.configured);
             return (
               <div key={key} className="space-y-1">
-                <label className="text-xs font-bold block">
+                <label htmlFor={inputId} className="text-xs font-bold block">
                   {f.label}{' '}
                   {secretInfo?.configured ? (
                     <span className="font-mono-num text-[10px] text-emerald-700 dark:text-emerald-300" dir="ltr">
@@ -799,6 +892,7 @@ export default function IntegrationsPage() {
                   ) : null}
                 </label>
                 <input
+                  id={inputId}
                   type={f.secret ? 'password' : 'text'}
                   className="of-input"
                   dir="ltr"
@@ -820,18 +914,103 @@ export default function IntegrationsPage() {
         </form>
       </div>
 
+      {/* Realtime Inventory Sync Queue */}
+      <section className="of-card overflow-x-auto mb-6">
+        <div className="p-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-extrabold text-sm">مزامنة المخزون الفورية (منع البيع على المكشوف)</h2>
+            <p className="text-xs text-[var(--muted)] mt-0.5">
+              قيد الانتظار: <strong className="font-mono-num">{fmtNum(invStats.pending)}</strong> ·
+              تمت آخر ٢٤ ساعة: <strong className="font-mono-num text-emerald-600">{fmtNum(invStats.syncedLast24h)}</strong> ·
+              فشلت: <strong className="font-mono-num text-rose-600">{fmtNum(invStats.failed)}</strong>
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busyKey === 'inv-push-all'}
+            onClick={() => void pushAllInventory()}
+            className="rounded-lg bg-[#0C5CA4] hover:bg-[#094a85] px-3.5 py-1.5 text-xs font-bold text-white disabled:opacity-60"
+          >
+            {busyKey === 'inv-push-all' ? 'جارٍ دفع المخزون...' : '⚡ دفع كل المخزون المعتمد الآن'}
+          </button>
+        </div>
+        <table className="w-full text-sm text-right">
+          <thead className="bg-[var(--surface-alt)] text-xs">
+            <tr>
+              <th className="p-3">المنتج / SKU</th>
+              <th className="p-3">السوق</th>
+              <th className="p-3">الكمية المدفوعة</th>
+              <th className="p-3">الحالة</th>
+              <th className="p-3">المحاولات</th>
+              <th className="p-3">ملاحظة / إجراء</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border)]">
+            {invJobs.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="p-6 text-center text-xs text-[var(--muted)]">
+                  لا توجد مهام في طابور مزامنة المخزون الفورية حاليًا.
+                </td>
+              </tr>
+            ) : (
+              invJobs.slice(0, 20).map((job) => (
+                <tr key={job.id}>
+                  <td className="p-3">
+                    <div className="font-bold text-xs">{job.productName || 'منتج'}</div>
+                    <div className="font-mono-num text-[11px] text-[var(--muted)]" dir="ltr">
+                      {job.channelSku || job.productSku || '—'}
+                    </div>
+                  </td>
+                  <td className="p-3 text-xs font-bold">{job.platformName || job.platform}</td>
+                  <td className="p-3 font-mono-num font-bold">{fmtNum(job.desiredStock)}</td>
+                  <td className="p-3 text-xs font-bold">{formatOutboxStatusAr(job.status)}</td>
+                  <td className="p-3 font-mono-num text-xs">{fmtNum(job.attempts)}</td>
+                  <td className="p-3 text-xs flex flex-wrap items-center gap-2">
+                    <span className="text-[var(--muted)] max-w-xs truncate" title={job.lastError || ''}>
+                      {job.lastError || '—'}
+                    </span>
+                    {job.status === 'failed' && (
+                      <button
+                        type="button"
+                        disabled={busyKey === `inv-retry-${job.id}`}
+                        onClick={() => void retryInventoryJob(job.id)}
+                        className="rounded-lg border border-[#0C5CA4]/40 px-2 py-0.5 text-[11px] font-bold text-[var(--primary)] hover:bg-[#0C5CA4]/10 disabled:opacity-60"
+                      >
+                        {busyKey === `inv-retry-${job.id}` ? '...' : 'إعادة المحاولة'}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </section>
+
       {outbox.length > 0 && (
         <section className="of-card overflow-x-auto mb-6">
-          <div className="p-4 border-b border-[var(--border)] flex items-center justify-between gap-2">
+          <div className="p-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
             <strong className="text-sm">طابور دفع المخزون للأسواق (Stock Sync Outbox)</strong>
-            <button
-              type="button"
-              disabled={busyKey === 'outbox'}
-              onClick={() => void processOutboxNow()}
-              className="rounded-lg bg-[#0C5CA4] px-3 py-1.5 text-xs font-bold text-white disabled:opacity-60"
-            >
-              تشغيل المزامنة الآن
-            </button>
+            <div className="flex flex-wrap gap-2">
+              {hasFailedOutbox && (
+                <button
+                  type="button"
+                  disabled={busyKey === 'outbox-retry'}
+                  onClick={() => void retryFailedOutbox()}
+                  className="rounded-lg border border-amber-500/40 px-3 py-1.5 text-xs font-bold text-amber-700 dark:text-amber-300 disabled:opacity-60"
+                >
+                  {busyKey === 'outbox-retry' ? 'جارٍ الإعادة...' : 'إعادة محاولة الفاشلة'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyKey === 'outbox'}
+                onClick={() => void processOutboxNow()}
+                className="rounded-lg bg-[#0C5CA4] px-3 py-1.5 text-xs font-bold text-white disabled:opacity-60"
+              >
+                تشغيل المزامنة الآن
+              </button>
+            </div>
           </div>
           <table className="w-full text-sm text-right">
             <thead className="bg-[var(--surface-alt)] text-xs">
@@ -850,7 +1029,7 @@ export default function IntegrationsPage() {
                   <td className="p-3 font-bold">{item.platformName || schemas.find((s) => s.key === item.platform)?.name || item.platform}</td>
                   <td className="p-3 font-mono-num text-xs" dir="ltr">{item.sku}</td>
                   <td className="p-3 font-mono-num font-bold">{item.qty ?? item.stock ?? 0}</td>
-                  <td className="p-3 text-xs font-bold">{item.status}</td>
+                  <td className="p-3 text-xs font-bold">{formatOutboxStatusAr(item.status)}</td>
                   <td className="p-3 font-mono-num">{item.attempts}</td>
                   <td className="p-3 text-xs text-[var(--muted)]">{item.lastError || '—'}</td>
                 </tr>
@@ -876,7 +1055,7 @@ export default function IntegrationsPage() {
             </thead>
             <tbody className="divide-y divide-[var(--border)]">
               {syncRuns.slice(0, 15).map((r) => {
-                const derivedStatus = r.status || (r.error ? 'فشل' : r.finishedAt ? 'مكتمل ✓' : 'جارٍ التنفيذ');
+                const derivedStatus = r.status ? formatOutboxStatusAr(r.status) : (r.error ? 'فشل' : r.finishedAt ? 'مكتمل ✓' : 'جارٍ التنفيذ');
                 const newCount = r.ordersNew ?? r.importedOrders ?? 0;
                 const updCount = r.ordersUpdated ?? r.updatedProducts ?? 0;
                 return (
@@ -894,6 +1073,17 @@ export default function IntegrationsPage() {
           </table>
         </section>
       )}
+
+      <ConfirmDialog
+        open={Boolean(pendingDisconnect)}
+        title={`فصل الربط: ${pendingDisconnect?.name || ''}`}
+        description="سيتم حذف مفاتيح API المشفّرة وإيقاف المزامنة التلقائية مع هذه الخدمة. يمكنك إعادة الربط في أي وقت لاحقًا."
+        confirmLabel="تأكيد الفصل"
+        cancelLabel="إلغاء"
+        destructive
+        onConfirm={() => void confirmDisconnect()}
+        onCancel={() => setPendingDisconnect(null)}
+      />
     </AppShell>
   );
 }

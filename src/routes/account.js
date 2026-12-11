@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
 const zlib = require('node:zlib');
 const {
   verifyPassword, hashPassword, generateTotpSecret, verifyTotpCode,
@@ -100,7 +102,37 @@ function buildZip(entries) {
 module.exports = (r, app) => {
   const { q, tx, cfg, limiter, cipher, session, mailer, notify, logAudit, logPiiAccess, model, connectors, getPlatformSettings, sms } = app;
   const reload = (id) => q('SELECT * FROM users WHERE id = ?').get(id);
-  const noDemo = (u) => { if (u.is_demo) throw new HttpError(403, 'هذا الإجراء غير متاح في الحساب التجريبي'); };
+  const noDemo = (u) => { if (u.is_demo) throw new HttpError(403, 'هذا الإجراء غير متاح في الحساب التجريبي', { code: 'DEMO_RESTRICTED' }); };
+  const PENDING_2FA_TTL_MS = 30 * 60_000;
+  const pendingTotpIssuedAt = new Map();
+  const markPendingTotp = (uid) => {
+    if (pendingTotpIssuedAt.has(uid)) pendingTotpIssuedAt.delete(uid);
+    pendingTotpIssuedAt.set(uid, Date.now());
+    if (pendingTotpIssuedAt.size > 5000) {
+      const oldest = pendingTotpIssuedAt.keys().next().value;
+      if (oldest !== undefined) pendingTotpIssuedAt.delete(oldest);
+    }
+  };
+  const cleanupUploadFilesForUsers = (userIds) => {
+    const ids = (Array.isArray(userIds) ? userIds : [userIds]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return;
+    if (typeof app.deleteUserUploadFiles === 'function') {
+      try { app.deleteUserUploadFiles(ids); return; } catch (_) {}
+    }
+    try {
+      const uploadsDir = path.resolve(cfg.uploadsDir);
+      const phs = ids.map(() => '?').join(',');
+      const rows = q(`SELECT filename FROM user_uploads WHERE user_id IN (${phs})`).all(...ids);
+      for (const row of rows) {
+        const name = String(row.filename || '');
+        if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) continue;
+        const full = path.resolve(uploadsDir, name);
+        if (full.startsWith(uploadsDir + path.sep)) {
+          try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  };
 
   /** كل ما تحتاجه الواجهة عند الفتح في طلب واحد */
   r.get('/api/bootstrap', ({ user }) => {
@@ -133,10 +165,10 @@ module.exports = (r, app) => {
     const secret = cipher.decrypt(cur.totp_secret_enc);
     const step = verifyTotpCode(secret, code);
     if (step) {
-      if (step <= Number(cur.totp_last_step || 0)) {
+      const upd = q('UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?').run(step, cur.id, step);
+      if (upd.changes !== 1) {
         throw new HttpError(401, 'تم استخدام رمز المصادقة الثنائية هذا بالفعل؛ انتظر الرمز التالي.', { code: 'REPLAY_2FA' });
       }
-      q('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, cur.id);
       return { ok: true, step, usedRecovery: false };
     }
     if (allowRecovery) {
@@ -145,7 +177,8 @@ module.exports = (r, app) => {
         const recs = q('SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').all(cur.id);
         for (const rec of recs) {
           if (await verifyPassword(normRec, rec.code_hash)) {
-            q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ?').run(nowIso(), rec.id);
+            const upd = q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), rec.id);
+            if (upd.changes !== 1) continue;
             return { ok: true, step: 0, usedRecovery: true };
           }
         }
@@ -155,6 +188,9 @@ module.exports = (r, app) => {
   }
 
   async function requireSensitiveReauth(user, body, actionLabel = 'تعديل بيانات الحساب الحساسة') {
+    if (!limiter.hit(`settings-reauth:${user.id}`, 10, 900_000)) {
+      throw new HttpError(429, 'محاولات تحقق كثيرة، انتظر قليلًا ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
+    }
     const cur = reload(user.id);
     const curPass = String(body.currentPassword ?? body.password ?? '');
     if (!curPass || !(await verifyPassword(curPass, cur.pass_hash))) {
@@ -168,7 +204,7 @@ module.exports = (r, app) => {
     }
   }
 
-  r.put('/api/settings', async ({ user, body }) => {
+  r.put('/api/settings', async ({ user, body, res, ip }) => {
     const f = {};
     if (body.storeName !== undefined) f.store_name = text(body.storeName, 'اسم المتجر', { min: 2, max: 60 });
     if (body.taxId !== undefined) {
@@ -182,12 +218,15 @@ module.exports = (r, app) => {
       f.instapay = cleanIpa ? cipher.encrypt(cleanIpa) : '';
     }
     let changingContact = false;
+    let phoneChanged = false;
+    let emailChanged = false;
     if (!user.is_demo) { // الموبايل والبريد هما بيانات الدخول، فلا تُعدَّل في الحساب التجريبي
       if (body.storePhone !== undefined) {
         f.phone = phone(body.storePhone);
         if (f.phone !== user.phone) {
           f.phone_verified_at = null;
           changingContact = true;
+          phoneChanged = true;
         }
       }
       if (body.storeEmail !== undefined) {
@@ -195,6 +234,7 @@ module.exports = (r, app) => {
         if ((f.email || null) !== (user.email || null)) {
           f.email_verified_at = null;
           changingContact = true;
+          emailChanged = true;
         }
       }
     }
@@ -204,8 +244,16 @@ module.exports = (r, app) => {
     if (f.phone && q('SELECT 1 FROM users WHERE phone = ? AND id <> ?').get(f.phone, user.id)) throw new HttpError(409, 'رقم الموبايل مستخدم في حساب آخر');
     if (f.email && q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(f.email, user.id)) throw new HttpError(409, 'البريد الإلكتروني مستخدم في حساب آخر');
     const keys = Object.keys(f); // أسماء الأعمدة ثابتة أعلاه فقط
-    if (keys.length) q(`UPDATE users SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), user.id);
+    if (keys.length) {
+      const setClauses = keys.map((k) => `${k} = ?`);
+      if (changingContact) setClauses.push('token_ver = token_ver + 1');
+      q(`UPDATE users SET ${setClauses.join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), user.id);
+    }
     const fresh = reload(user.id);
+    if (changingContact) {
+      session.issue(res, fresh);
+      logAudit(user.id, 'security.contact_changed', 'user', user.id, { phoneChanged, emailChanged }, ip);
+    }
     return { settings: model.settingsOf(fresh), me: model.meOf(fresh) };
   });
 
@@ -299,6 +347,7 @@ module.exports = (r, app) => {
     const secret = generateTotpSecret();
     // نخزّن السر الجديد في عمود معلّق فقط دون تعطيل 2FA الحالي أو المساس بـ totp_secret_enc
     q('UPDATE users SET totp_pending_secret_enc = ? WHERE id = ?').run(cipher.encrypt(secret), user.id);
+    markPendingTotp(user.id);
     const otpauthUri = buildTotpUri({
       secret,
       accountName: cur.email || cur.phone || `user-${cur.id}`,
@@ -320,8 +369,17 @@ module.exports = (r, app) => {
 
   r.post('/api/account/2fa/enable', async ({ user, body, res, ip }) => {
     noDemo(user);
+    if (!limiter.hit(`2fa-enable:${user.id}`, 10, 900_000)) {
+      throw new HttpError(429, 'محاولات تفعيل كثيرة، انتظر ١٥ دقيقة ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
+    }
     const cur = reload(user.id);
     if (!cur.totp_pending_secret_enc) throw bad('ابدأ إعداد المصادقة الثنائية أولًا للحصول على المفتاح');
+    const issuedAt = pendingTotpIssuedAt.get(user.id);
+    if (issuedAt !== undefined && Date.now() - issuedAt > PENDING_2FA_TTL_MS) {
+      q("UPDATE users SET totp_pending_secret_enc = '' WHERE id = ?").run(user.id);
+      pendingTotpIssuedAt.delete(user.id);
+      throw bad('انتهت صلاحية إعداد المصادقة الثنائية (٣٠ دقيقة). يرجى بدء الإعداد مجددًا.');
+    }
     const secret = cipher.decrypt(cur.totp_pending_secret_enc);
     const code = String(body.code || body.totpCode || body.otp || '').trim();
     const step = verifyTotpCode(secret, code);
@@ -337,15 +395,16 @@ module.exports = (r, app) => {
     const hashes = await Promise.all(recoveryCodes.map((c) => hashPassword(normalizeRecoveryCode(c))));
     const now = nowIso();
     tx(() => {
-      q("UPDATE users SET totp_secret_enc = totp_pending_secret_enc, totp_pending_secret_enc = '', totp_enabled = 1, totp_last_step = ? WHERE id = ?").run(step, user.id);
+      q("UPDATE users SET totp_secret_enc = totp_pending_secret_enc, totp_pending_secret_enc = '', totp_enabled = 1, totp_last_step = ?, token_ver = token_ver + 1 WHERE id = ?").run(step, user.id);
       q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(user.id);
       const ins = q('INSERT INTO totp_recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)');
       for (const h of hashes) ins.run(user.id, h, now);
     });
+    pendingTotpIssuedAt.delete(user.id);
 
     logAudit(user.id, 'security.2fa_enabled', 'user', user.id, { role: user.role }, ip);
     const fresh = reload(user.id);
-    // ترقية الجلسة المقيدة إلى جلسة كاملة بعد تفعيل 2FA
+    // ترقية الجلسة الحالية وإبطال جميع الجلسات الأقدم بعد تفعيل 2FA
     session.issue(res, fresh);
     if (fresh.role === 'owner' && app.trackOwnerLoginIp) {
       await app.trackOwnerLoginIp(fresh, ip);
@@ -360,7 +419,7 @@ module.exports = (r, app) => {
     };
   });
 
-  r.post('/api/account/2fa/disable', async ({ user, body, ip }) => {
+  r.post('/api/account/2fa/disable', async ({ user, body, res, ip }) => {
     noDemo(user);
     if (user.role === 'owner' || user.role === 'moderator') {
       throw new HttpError(403, 'المصادقة الثنائية إلزامية لحسابات المالك والمشرفين ولا يمكن تعطيلها.', { code: '2FA_MANDATORY_FOR_STAFF' });
@@ -377,11 +436,13 @@ module.exports = (r, app) => {
       }
     }
     tx(() => {
-      q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0 WHERE id = ?").run(user.id);
+      q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0, token_ver = token_ver + 1 WHERE id = ?").run(user.id);
       q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(user.id);
     });
+    pendingTotpIssuedAt.delete(user.id);
     logAudit(user.id, 'security.2fa_disabled', 'user', user.id, { role: user.role }, ip);
     const fresh = reload(user.id);
+    session.issue(res, fresh);
     return { ok: true, totpEnabled: false, me: model.meOf(fresh), settings: model.settingsOf(fresh) };
   });
 
@@ -415,6 +476,17 @@ module.exports = (r, app) => {
     const customers = q('SELECT * FROM customers WHERE user_id = ? ORDER BY id DESC').all(user.id).map(model.customerOf);
     const payments = model.paymentsOf(user.id);
     const notifications = q('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC').all(user.id).map(model.notificationOf);
+    const payouts = q('SELECT * FROM payouts WHERE user_id = ? ORDER BY id DESC').all(user.id).map((p) => ({
+      ...p,
+      handle: cipher ? cipher.decrypt(p.handle) : String(p.handle || '')
+    }));
+    const supportTickets = q('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const serviceRequests = q('SELECT * FROM service_requests WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const inventoryBatches = q('SELECT * FROM inventory_batches WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const merchantExpenses = q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const marketFeeRules = q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const orderFeeLines = q('SELECT * FROM order_fee_lines WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const productImages = q('SELECT * FROM product_images WHERE user_id = ? ORDER BY id DESC').all(user.id);
 
     const zipBuf = buildZip([
       { name: 'profile.json', content: JSON.stringify(profile, null, 2) },
@@ -422,7 +494,15 @@ module.exports = (r, app) => {
       { name: 'orders.json', content: JSON.stringify(orders, null, 2) },
       { name: 'customers.json', content: JSON.stringify(customers, null, 2) },
       { name: 'payments.json', content: JSON.stringify(payments, null, 2) },
-      { name: 'notifications.json', content: JSON.stringify(notifications, null, 2) }
+      { name: 'notifications.json', content: JSON.stringify(notifications, null, 2) },
+      { name: 'payouts.json', content: JSON.stringify(payouts, null, 2) },
+      { name: 'support_tickets.json', content: JSON.stringify(supportTickets, null, 2) },
+      { name: 'service_requests.json', content: JSON.stringify(serviceRequests, null, 2) },
+      { name: 'inventory_batches.json', content: JSON.stringify(inventoryBatches, null, 2) },
+      { name: 'merchant_expenses.json', content: JSON.stringify(merchantExpenses, null, 2) },
+      { name: 'market_fee_rules.json', content: JSON.stringify(marketFeeRules, null, 2) },
+      { name: 'order_fee_lines.json', content: JSON.stringify(orderFeeLines, null, 2) },
+      { name: 'product_images.json', content: JSON.stringify(productImages, null, 2) }
     ]);
 
     logAudit(user.id, 'account.data_export', 'user', user.id, { orders: orders.length, customers: customers.length, products: products.length }, ip);
@@ -452,6 +532,9 @@ module.exports = (r, app) => {
     noDemo(user);
     if (user.role === 'owner') {
       throw new HttpError(403, 'لا يمكن حذف حساب مالك المنصة لحماية استمرارية النظام.', { code: 'OWNER_PROTECTED' });
+    }
+    if (user.role === 'moderator') {
+      throw new HttpError(403, 'تتم إدارة وحذف حسابات المشرفين عبر مالك المنصة فقط.', { code: 'STAFF_PROTECTED' });
     }
     if (!limiter.hit(`delreq:${user.id}`, 5, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
     if (!(await verifyPassword(String(body.password ?? ''), user.pass_hash))) {
@@ -509,6 +592,9 @@ module.exports = (r, app) => {
 
   // نقطة الربط مع المنصات: تسحب البيانات الحقيقية لكل منصة مربوطة بـ API وتزامن العناصر المعتمدة
   r.post('/api/sync', async ({ user }) => {
+    if (!limiter.hit(`sync:${user.id}`, 10, 600_000)) {
+      throw new HttpError(429, 'طلبات مزامنة كثيرة، انتظر قليلًا ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
+    }
     const markets = MARKET_KEYS.filter((k) => parseJson(user.integrations, {})[k]);
     if (!markets.length) throw new HttpError(409, 'فعّل ربط سوق واحد على الأقل من صفحة التكاملات أولًا');
     const now = nowIso();
@@ -590,6 +676,10 @@ module.exports = (r, app) => {
   });
 
   r.post('/api/support/tickets', async ({ user, body }) => {
+    noDemo(user);
+    if (!limiter.hit(`support:${user.id}`, 10, 3600_000)) {
+      throw new HttpError(429, 'تجاوزت الحد المسموح لتذاكر الدعم الفني (١٠ تذاكر في الساعة). حاول لاحقًا.', { code: 'RATE_LIMITED' });
+    }
     const subject = text(body.subject, 'موضوع التذكرة', { min: 3, max: 140 });
     const message = text(body.message, 'تفاصيل المشكلة أو الاستفسار', { min: 5, max: 2000 });
     const now = nowIso();
@@ -632,6 +722,8 @@ module.exports = (r, app) => {
 
   r.post('/api/demo/reset', ({ user }) => {
     if (!user.is_demo) throw new HttpError(403, 'متاح للحساب التجريبي فقط');
+    cleanupUploadFilesForUsers([user.id]);
+    try { q('DELETE FROM user_uploads WHERE user_id = ?').run(user.id); } catch (_) {}
     seedDemo(app, user.id);
     return { ok: true };
   });
@@ -658,6 +750,9 @@ module.exports = (r, app) => {
     if (user.role === 'owner') {
       throw new HttpError(403, 'لا يمكن حذف حساب مالك المنصة من قاعدة البيانات لحماية استمرارية النظام.', { code: 'OWNER_PROTECTED' });
     }
+    if (user.role === 'moderator') {
+      throw new HttpError(403, 'تتم إدارة وحذف حسابات المشرفين عبر مالك المنصة فقط.', { code: 'STAFF_PROTECTED' });
+    }
     if (!user.is_demo) {
       if (!limiter.hit(`pw:${user.id}`, 5, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
       const cur = reload(user.id);
@@ -669,6 +764,7 @@ module.exports = (r, app) => {
         }
       }
       const now = nowIso();
+      cleanupUploadFilesForUsers([user.id]);
       const archivedCount = tx(() => {
         const pays = q('SELECT * FROM plan_payments WHERE user_id = ?').all(user.id);
         for (const p of pays) {
@@ -687,6 +783,7 @@ module.exports = (r, app) => {
       session.clear(res);
       return { ok: true, anonymizedPayments: archivedCount };
     }
+    cleanupUploadFilesForUsers([user.id]);
     q('DELETE FROM users WHERE id = ?').run(user.id); // تُحذف بيانات الحساب التجريبي تلقائيًا
     session.clear(res);
     return { ok: true };

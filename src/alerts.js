@@ -42,6 +42,8 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
     }
 
     if (SEVERITY_RANK[sev] >= SEVERITY_RANK.high && owner.email && app.mailer) {
+      const base = String(app.cfg?.appUrl || 'http://localhost:3000').replace(/\/+$/, '');
+      const securityUrl = typeof app.appUrlPath === 'function' ? app.appUrlPath('/owner/security') : `${base}/#/owner/security`;
       Promise.resolve(app.mailer.send({
         to: owner.email,
         subject: `[OrderFlow Security ${sev.toUpperCase()}] ${safeTitle}`,
@@ -49,15 +51,17 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
         severity: sev,
         alertTitle: safeTitle,
         details: safeDetails,
-        url: `${app.cfg?.appUrl || 'http://localhost:3000'}/#/owner/security`,
-        text: `تنبيه أمني (${sev}) على منصة OrderFlow:\n${safeTitle}\n${summaryText}\nراجع لوحة الأمان: ${app.cfg?.appUrl || 'http://localhost:3000'}/#/owner/security`
+        url: securityUrl,
+        text: `تنبيه أمني (${sev}) على منصة OrderFlow:\n${safeTitle}\n${summaryText}\nراجع لوحة الأمان: ${securityUrl}`
       })).catch(() => {});
     }
   }
 
   const webhookUrl = String(app.cfg?.alertWebhookUrl || '').trim();
   const fetchFn = app.cfg?.fetch || globalThis.fetch;
-  if (webhookUrl && typeof fetchFn === 'function') {
+  if (webhookUrl && app.cfg?.enforcedProd && !/^https:\/\//i.test(webhookUrl)) {
+    console.warn('[alerts] تم تجاهل ALERT_WEBHOOK_URL لأنه لا يستخدم بروتوكول HTTPS في بيئة الإنتاج.');
+  } else if (webhookUrl && typeof fetchFn === 'function') {
     Promise.resolve(fetchFn(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

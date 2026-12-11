@@ -114,8 +114,9 @@ function ResetPasswordForm() {
                 {doneMsg}
               </p>
               <div className="space-y-1">
-                <label className="text-xs font-bold block">رمز المصادقة الثنائية (6 أرقام أو كود استرداد)</label>
+                <label htmlFor="reset-totp" className="text-xs font-bold block">رمز المصادقة الثنائية (6 أرقام أو كود استرداد)</label>
                 <input
+                  id="reset-totp"
                   className="of-input text-center tracking-widest font-mono-num"
                   dir="ltr"
                   maxLength={12}
@@ -129,32 +130,32 @@ function ResetPasswordForm() {
           ) : mode === 'token' ? (
             <>
               <div className="space-y-1">
-                <label className="text-xs font-bold block">رمز الاستعادة (Token)</label>
-                <input className="of-input" dir="ltr" value={token} onChange={(e) => setToken(e.target.value)} required />
+                <label htmlFor="reset-token" className="text-xs font-bold block">رمز الاستعادة (Token)</label>
+                <input id="reset-token" className="of-input" dir="ltr" value={token} onChange={(e) => setToken(e.target.value)} required />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-bold block">كلمة المرور الجديدة</label>
-                <input type="password" dir="ltr" className="of-input" value={password} onChange={(e) => setPassword(e.target.value)} required />
+                <label htmlFor="reset-password-token" className="text-xs font-bold block">كلمة المرور الجديدة</label>
+                <input id="reset-password-token" type="password" dir="ltr" className="of-input" value={password} onChange={(e) => setPassword(e.target.value)} required />
               </div>
             </>
           ) : (
             <>
               <div className="space-y-1">
-                <label className="text-xs font-bold block">رقم الموبايل</label>
-                <input className="of-input" dir="ltr" placeholder="010xxxxxxxx" value={phoneNum} onChange={(e) => setPhoneNum(e.target.value)} required />
+                <label htmlFor="reset-phone" className="text-xs font-bold block">رقم الموبايل</label>
+                <input id="reset-phone" className="of-input" dir="ltr" placeholder="010xxxxxxxx" value={phoneNum} onChange={(e) => setPhoneNum(e.target.value)} required />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-bold block">رمز SMS OTP (6 أرقام)</label>
-                <input className="of-input text-center font-mono-num tracking-widest" dir="ltr" maxLength={6} value={otp} onChange={(e) => setOtp(e.target.value)} required />
+                <label htmlFor="reset-otp" className="text-xs font-bold block">رمز SMS OTP (6 أرقام)</label>
+                <input id="reset-otp" className="of-input text-center font-mono-num tracking-widest" dir="ltr" maxLength={6} value={otp} onChange={(e) => setOtp(e.target.value)} required />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-bold block">كلمة المرور الجديدة</label>
-                <input type="password" dir="ltr" className="of-input" value={password} onChange={(e) => setPassword(e.target.value)} required />
+                <label htmlFor="reset-password-otp" className="text-xs font-bold block">كلمة المرور الجديدة</label>
+                <input id="reset-password-otp" type="password" dir="ltr" className="of-input" value={password} onChange={(e) => setPassword(e.target.value)} required />
               </div>
             </>
           )}
 
-          {error && <p className="text-xs font-bold text-[var(--danger)]">{error}</p>}
+          {error && <p role="alert" className="text-xs font-bold text-[var(--danger)]">{error}</p>}
           <button type="submit" disabled={loading} className="w-full rounded-xl bg-[#0C5CA4] py-3 text-sm font-bold text-white disabled:opacity-60">
             {loading ? 'جارٍ الحفظ...' : challengeToken ? 'تأكيد رمز 2FA والدخول' : 'حفظ كلمة المرور'}
           </button>

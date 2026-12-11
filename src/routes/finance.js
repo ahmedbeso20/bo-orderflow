@@ -11,14 +11,28 @@ const FEES = `CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' T
 const NET = `CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total - (CASE WHEN COALESCE(fees_source, 'estimated') != 'estimated' AND actual_market_fees IS NOT NULL THEN actual_market_fees + COALESCE(other_platform_fees, 0) + COALESCE(ad_fee_alloc, 0) ELSE total * ${FEE_RATE_SQL} END) - cost_total - COALESCE(packaging_total, 0) - ship_fee WHEN status = 3 AND approval_status != 'rejected' THEN -(ship_fee + (CASE WHEN COALESCE(return_ship_fee, 0) > 0 THEN return_ship_fee ELSE ship_fee * 0.8 END) + COALESCE(actual_market_fees, 0) + COALESCE(packaging_total, 0)) ELSE 0 END`;
 
 
-module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter, logAudit }) => {
+module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter, logAudit, logPiiAccess, sendSecurityAlert }) => {
   const iso = (t) => new Date(t).toISOString();
   const pct = (cur, prev) => (prev ? Math.round(((cur - prev) / Math.abs(prev)) * 1000) / 10 : null);
   const ipaOf = (u) => (cipher ? cipher.decrypt(u.instapay) : String(u.instapay || ''));
 
+  const trackBulkExport = (user, ip, target) => {
+    if (!limiter) return;
+    if (!limiter.hit(`bulk-exp:${user.id}`, 3, 600_000)) {
+      if (sendSecurityAlert) {
+        sendSecurityAlert({
+          severity: 'high',
+          title: 'تصدير بيانات متكرر بشكل غير معتاد',
+          details: { userId: user.id, storeName: user.store_name, target, ip }
+        }).catch(() => {});
+      }
+      throw new HttpError(429, 'تجاوزت الحد المسموح لتصدير البيانات مؤقتًا، انتظر بضع دقائق ثم حاول مجددًا', { code: 'RATE_LIMITED' });
+    }
+  };
+
   const { codBalances } = model;
 
-  r.get('/api/dashboard', ({ user, query }) => {
+  r.get('/api/dashboard', ({ user, query, ip }) => {
     const range = [7, 30, 90].includes(+query.range) ? +query.range : 30;
     const market = MARKETS[query.market] ? query.market : null;
     const sourceFilter = query.source === 'connected' ? 'connected' : 'all';
@@ -67,6 +81,16 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     for (const k of Object.keys(payShare)) payShare[k] = pTotal ? Math.round((payShare[k] / pTotal) * 1000) / 10 : 0;
 
     const recent = q(`SELECT * FROM orders WHERE user_id = ?${mk} ORDER BY created_at DESC, id DESC LIMIT 5`).all(...[user.id, ...(market ? [market] : [])]).map(model.orderOf);
+    if (logPiiAccess && recent.length > 0) {
+      logPiiAccess({
+        actorId: user._impersonatedBy || user.id,
+        ownerUserId: user.id,
+        action: user._impersonatedBy ? 'impersonate_view_dashboard_orders' : 'dashboard_recent_orders',
+        targetType: 'order',
+        count: recent.length,
+        ip
+      });
+    }
     const conns = connectors ? connectors.listForUser(user.id) : [];
     const hasActiveConnection = conns.some((c) => c.configured && c.enabled);
     const unpricedCostCount = Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND cost <= 0').get(user.id)?.n || 0);
@@ -99,6 +123,21 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     courierConnections: couriers ? couriers.listForUser(user.id) : []
   }));
 
+  r.get('/api/cod/payouts', ({ user }) => {
+    const rows = q('SELECT * FROM payouts WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 100').all(user.id);
+    return {
+      payouts: rows.map((p) => ({
+        id: p.id,
+        courier: p.courier,
+        gross: round2(p.gross),
+        fees: round2(p.fees),
+        net: round2(p.net),
+        handle: cipher ? cipher.decrypt(p.handle) : String(p.handle || ''),
+        createdAt: p.created_at
+      }))
+    };
+  });
+
   r.post('/api/cod/:courier/payout', ({ user, params }) => {
     const label = COURIER_BY_KEY[params.courier];
     if (!label) throw new HttpError(404, 'شركة الشحن غير معروفة');
@@ -108,7 +147,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       const c = codBalances(user.id).couriers.find((x) => x.key === params.courier);
       if (c.collected <= 0 || c.net <= 0) throw new HttpError(409, 'لا يوجد رصيد قابل للسحب لدى هذه الشركة حاليًا');
       const now = nowIso();
-      q("UPDATE orders SET settled_at = ? WHERE user_id = ? AND pay = ? AND courier = ? AND status = 2 AND settled_at IS NULL").run(now, user.id, COD, label);
+      q("UPDATE orders SET settled_at = ? WHERE user_id = ? AND pay = ? AND courier = ? AND status = 2 AND approval_status != 'rejected' AND settled_at IS NULL").run(now, user.id, COD, label);
       q('INSERT INTO payouts (user_id,courier,gross,fees,net,handle,created_at) VALUES (?,?,?,?,?,?,?)').run(user.id, label, c.collected, c.fees, c.net, cipher ? cipher.encrypt(handle) : handle, now);
       return c;
     });
@@ -204,24 +243,29 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     const secret = String(cfg?.courierWebhookSecrets?.[courierKey] || cfg?.courierWebhookSecret || '').trim();
     if (!secret) throw new HttpError(503, 'لم يتم ضبط مفتاح توقيع Webhook لشركة الشحن على الخادم');
 
-    // المصادقة بتوقيع HMAC-SHA256 على الجسم الخام فقط (يُرفض أي تمرير للمفتاح السري كنص صريح في الترويسة)
+    // المصادقة بتوقيع HMAC-SHA256 على الجسم الخام أو على `${tsHeader}.${rawBody}` عند توفر ترويسة التوقيت
     const sigHeader = String(req.headers['x-courier-signature'] || req.headers['x-webhook-signature'] || '').trim();
     if (!sigHeader) {
       throw new HttpError(401, 'توقيع HMAC الخاص بـ Webhook شركة الشحن مفقود', { code: 'INVALID_WEBHOOK_SIGNATURE' });
     }
-    const expectedHmac = crypto.createHmac('sha256', secret).update(rawBody || Buffer.from('')).digest('hex');
+    const tsHeader = String(req.headers['x-webhook-timestamp'] || req.headers['x-courier-timestamp'] || '').trim();
+    const rawBuf = rawBody || Buffer.from('');
+    const givenSig = sigHeader.replace(/^sha256=/i, '').toLowerCase();
+    const expectedHmac = crypto.createHmac('sha256', secret).update(rawBuf).digest('hex');
+    const expectedTsHmac = tsHeader
+      ? crypto.createHmac('sha256', secret).update(Buffer.concat([Buffer.from(`${tsHeader}.`, 'utf8'), rawBuf])).digest('hex')
+      : '';
     const eqSafe = (a, b) => {
       const ba = Buffer.from(String(a || ''), 'utf8');
       const bb = Buffer.from(String(b || ''), 'utf8');
       return ba.length === bb.length && ba.length > 0 && crypto.timingSafeEqual(ba, bb);
     };
-    const sigOk = eqSafe(sigHeader.replace(/^sha256=/i, '').toLowerCase(), expectedHmac);
+    const sigOk = eqSafe(givenSig, expectedHmac) || (Boolean(expectedTsHmac) && eqSafe(givenSig, expectedTsHmac));
     if (!sigOk) {
       throw new HttpError(401, 'توقيع Webhook شركة الشحن غير صالح', { code: 'INVALID_WEBHOOK_SIGNATURE' });
     }
 
     // فحص نافذة الطابع الزمني (±5 دقائق) لمنع إعادة التشغيل في حال أرسل المزوّد ترويسة التوقيت
-    const tsHeader = String(req.headers['x-webhook-timestamp'] || req.headers['x-courier-timestamp'] || '').trim();
     if (tsHeader) {
       const parsedNum = Number(tsHeader);
       const tsMs = Number.isFinite(parsedNum)
@@ -235,7 +279,13 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     const awb = String(body?.trackingNumber || body?.awbNumber || body?.barcode || body?.shipmentNumber || '').trim();
     if (!awb) throw new HttpError(400, 'رقم البوليصة (trackingNumber / awbNumber) مطلوب');
     const statusText = String(body?.state?.value || body?.state || body?.status || body?.UpdateDescription || '').trim().slice(0, 120);
-    const mapped = /deliver/i.test(statusText) ? 2 : /return|rto|reject|terminat|cancel/i.test(statusText) ? 3 : /picked|transit|out for|dispatch|ship/i.test(statusText) ? 1 : null;
+    const mapped = /undeliver|not[\s_-]*deliver|failed[\s_-]*deliver|delivery[\s_-]*(fail|reject|attempt|cancel|return)|return|rto|reject|terminat|cancel/i.test(statusText)
+      ? 3
+      : /\bdeliver/i.test(statusText)
+        ? 2
+        : /picked|transit|out for|dispatch|ship/i.test(statusText)
+          ? 1
+          : null;
 
     // معرّف فريد للحدث لمنع إعادة التشغيل (Replay Protection)
     const explicitEventId = String(req.headers['x-webhook-id'] || req.headers['x-event-id'] || body?.eventId || body?.event_id || '').trim().slice(0, 128);
@@ -243,8 +293,11 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       .update(`${courierKey}:${awb}:${statusText}:${tsHeader || (rawBody ? rawBody.toString('utf8') : '')}`)
       .digest('hex');
 
-    // مطابقة الطلب مع التحقق الصارم من تبعية الطلب لنفس شركة الشحن المرسلة
-    const order = q('SELECT * FROM orders WHERE awb_number = ? AND (LOWER(courier) = ? OR courier = ?) ORDER BY id DESC LIMIT 1')
+    // مطابقة الطلب مع التحقق الصارم من تبعية الطلب لنفس شركة الشحن وحساب حقيقي نشط
+    const order = q(`SELECT o.* FROM orders o
+      JOIN users u ON u.id = o.user_id
+      WHERE o.awb_number = ? AND (LOWER(o.courier) = ? OR o.courier = ?) AND u.is_demo = 0 AND u.status = 'active'
+      ORDER BY o.id DESC LIMIT 1`)
       .get(awb, courierKey, courierLabel);
     if (!order) return { ok: true, matched: false, awbNumber: awb };
 
@@ -336,7 +389,8 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     return buildFullPnlReport(q, { userId: user.id, from, to, market });
   });
 
-  r.get('/api/finance/pnl/export.csv', ({ user, query, res }) => {
+  r.get('/api/finance/pnl/export.csv', ({ user, query, res, ip }) => {
+    trackBulkExport(user, ip, 'pnl.csv');
     const market = MARKETS[query.market] ? query.market : 'all';
     const report = buildFullPnlReport(q, { userId: user.id, from: query.from || null, to: query.to || null, market });
     const rows = [
@@ -367,6 +421,9 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
   });
 
   r.post('/api/finance/settlements/import', ({ user, body }) => {
+    if (limiter && !limiter.hit(`settle-imp:${user.id}`, 20, 3600_000)) {
+      throw new HttpError(429, 'تجاوزت الحد المسموح لاستيراد ملفات التسوية (٢٠ مرة في الساعة). حاول لاحقًا.', { code: 'RATE_LIMITED' });
+    }
     let rawRows = [];
     if (typeof body.csv === 'string' && body.csv.trim()) {
       const parsed = parseSettlementCsv(body.csv);
@@ -374,6 +431,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       const headerAliases = {
         externalRef: ['externalref', 'external_ref', 'order_id', 'orderid', 'ref', 'رقم الطلب الخارجي', 'مرجع الطلب'],
         market: ['market', 'platform', 'channel', 'السوق', 'المنصة'],
+        type: ['type', 'transaction_type', 'transactiontype', 'entry_type', 'kind', 'النوع', 'نوع العملية'],
         commission: ['commission', 'referral_fee', 'عمولة', 'العمولة'],
         shippingFee: ['shippingfee', 'shipping_fee', 'fulfillment', 'شحن', 'الشحن'],
         returnPenalty: ['returnpenalty', 'return_penalty', 'rto_fee', 'return_ship_fee', 'غرامة المرتجع', 'شحن المرتجع'],
@@ -410,9 +468,11 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     let feeLinesInserted = 0;
     const unmatchedRefs = [];
 
-    const parseMoneyCell = (v) => {
+    const parseMoneyCell = (v, preserveSign = false) => {
       const n = Number(String(v ?? '').replace(/[^\d.-]/g, ''));
-      return Number.isFinite(n) ? Math.abs(round2(n)) : 0;
+      if (!Number.isFinite(n)) return 0;
+      const rounded = round2(n);
+      return preserveSign ? rounded : Math.abs(rounded);
     };
 
     tx(() => {
@@ -439,12 +499,14 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
           continue;
         }
 
-        const commission = parseMoneyCell(row.commission);
-        const shippingFee = parseMoneyCell(row.shippingFee ?? row.shipping_fee);
-        const returnPenalty = parseMoneyCell(row.returnPenalty ?? row.return_penalty);
-        const adFee = parseMoneyCell(row.adFee ?? row.ad_fee);
-        const otherFees = parseMoneyCell(row.otherFees ?? row.other_fees);
-        const vat = parseMoneyCell(row.vat);
+        const rowType = String(row.type || row.transactionType || row.transaction_type || '').trim().toLowerCase();
+        const preserveSign = /refund|reversal|reverse|credit|reimburse|مرتجع|استرداد|رد/.test(rowType);
+        const commission = parseMoneyCell(row.commission, preserveSign);
+        const shippingFee = parseMoneyCell(row.shippingFee ?? row.shipping_fee, preserveSign);
+        const returnPenalty = parseMoneyCell(row.returnPenalty ?? row.return_penalty, preserveSign);
+        const adFee = parseMoneyCell(row.adFee ?? row.ad_fee, preserveSign);
+        const otherFees = parseMoneyCell(row.otherFees ?? row.other_fees, preserveSign);
+        const vat = parseMoneyCell(row.vat, preserveSign);
 
         q('DELETE FROM order_fee_lines WHERE user_id = ? AND order_id = ?').run(user.id, order.id);
         const lines = [
@@ -453,8 +515,8 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
           { code: 'ReturnPenalty', label: 'غرامة وشحن المرتجع (CSV)', amount: returnPenalty, vat: 0 },
           { code: 'AdFee', label: 'رسوم الإعلانات الممولة (CSV)', amount: adFee, vat: 0 },
           { code: 'OtherFees', label: 'رسوم منصة إضافية (CSV)', amount: otherFees, vat: 0 }
-        ].filter((l) => l.amount > 0 || l.vat > 0);
-        if (!lines.length && vat > 0) {
+        ].filter((l) => l.amount !== 0 || l.vat !== 0);
+        if (!lines.length && vat !== 0) {
           lines.push({ code: 'VAT', label: 'ضريبة القيمة المضافة ١٤٪ (CSV)', amount: 0, vat });
         }
 
@@ -469,7 +531,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
            SET actual_market_fees = ?,
                other_platform_fees = ?,
                ad_fee_alloc = ?,
-               return_ship_fee = CASE WHEN ? > 0 THEN ? ELSE return_ship_fee END,
+               return_ship_fee = CASE WHEN ? <> 0 THEN ? ELSE return_ship_fee END,
                fees_source = 'csv_settled',
                financial_settled_at = ?
            WHERE id = ? AND user_id = ?`).run(
@@ -527,9 +589,16 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     const customsOther = money(body.customsOtherPerUnit ?? body.customs_other_per_unit ?? 0, 'جمارك/مصاريف للوحدة', { min: 0, max: 1_000_000 });
     const batchCode = text(body.batchCode || body.batch_code || `B-${Date.now().toString(36).toUpperCase()}`, 'كود الدُفعة', { max: 40, optional: true });
     const notes = text(body.notes || '', 'ملاحظات', { max: 300, optional: true });
-    const purchasedAt = body.purchasedAt && /^\d{4}-\d{2}-\d{2}/.test(String(body.purchasedAt))
-      ? new Date(String(body.purchasedAt)).toISOString()
-      : nowIso();
+    let purchasedAt;
+    if (body.purchasedAt !== undefined && body.purchasedAt !== null && String(body.purchasedAt).trim() !== '') {
+      const rawDate = String(body.purchasedAt).trim();
+      if (!/^\d{4}-\d{2}-\d{2}/.test(rawDate)) throw bad('تاريخ الشراء غير صالح (استخدم الصيغة YYYY-MM-DD)');
+      const parsed = new Date(rawDate);
+      if (!Number.isFinite(parsed.getTime())) throw bad('تاريخ الشراء غير صالح');
+      purchasedAt = parsed.toISOString();
+    } else {
+      purchasedAt = nowIso();
+    }
     const addToStock = body.addToStock !== false;
     const landed = round2(unitCost + inboundShip + customsOther);
     const now = nowIso();
@@ -692,9 +761,20 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
   });
 
   /** تفصيل الرسوم والأرباح لطلب محدد (Order Fee Drilldown) */
-  r.get('/api/orders/:id/fees', ({ user, params }) => {
+  r.get('/api/orders/:id/fees', ({ user, params, ip }) => {
     const order = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!order) throw new HttpError(404, 'الطلب غير موجود');
+    if (logPiiAccess) {
+      logPiiAccess({
+        actorId: user._impersonatedBy || user.id,
+        ownerUserId: user.id,
+        action: user._impersonatedBy ? 'impersonate_view_order_fees' : 'order_fees_detail',
+        targetType: 'order',
+        targetId: order.id,
+        count: 1,
+        ip
+      });
+    }
     const lines = q('SELECT * FROM order_fee_lines WHERE user_id = ? AND order_id = ? ORDER BY id ASC').all(user.id, order.id);
     const rules = q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(user.id);
     const feeRulesMap = new Map(rules.map((row) => [`${row.market}:${row.cat || 'all'}`, row]));

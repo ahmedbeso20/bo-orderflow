@@ -9,8 +9,11 @@ data/.dev-secrets.json
 data/.runtime-secrets.json
 .env*
 test
-media_*.jpg
-media_*.png
-Gemini_Generated_Image_*
+public/assets/aistudio
+src/assets
+bun.lock
+**/media_*.jpg
+**/media_*.png
+**/Gemini_Generated_Image_*
 coverage
 .playwright-cli

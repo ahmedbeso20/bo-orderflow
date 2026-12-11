@@ -52,6 +52,29 @@ async function verifyTurnstileToken(token, remoteIp, cfg = {}) {
     });
   }
 
+  const verifiedHost = String(data.hostname || '').trim().toLowerCase();
+  if (cfg.enforcedProd && verifiedHost) {
+    const allowedHosts = new Set();
+    const rawList = [cfg.appUrl, ...(Array.isArray(cfg.allowedOrigins) ? cfg.allowedOrigins : [])];
+    for (const raw of rawList) {
+      if (!raw) continue;
+      try {
+        const h = new URL(String(raw)).hostname.toLowerCase();
+        if (h) {
+          allowedHosts.add(h);
+          if (cfg.isAiStudioHost && /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i.test(h)) {
+            allowedHosts.add(/^ais-dev-/i.test(h) ? h.replace(/^ais-dev-/i, 'ais-pre-') : h.replace(/^ais-pre-/i, 'ais-dev-'));
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    if (allowedHosts.size > 0 && !allowedHosts.has(verifiedHost)) {
+      throw new HttpError(400, 'فشل التحقق الأمني (CAPTCHA)؛ النطاق غير مطابق.', {
+        code: 'CAPTCHA_HOSTNAME_MISMATCH'
+      });
+    }
+  }
+
   return { verified: true, skipped: false, hostname: data.hostname || '' };
 }
 

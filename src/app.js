@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
 const http = require('node:http');
 const { load } = require('./config');
 const { openDb, backupDatabase, listBackups, uploadBackupToS3, testS3Connection } = require('./db');
@@ -6,7 +8,7 @@ const { createSession, hashPasswordSync, requireOwner, requireModerator, require
 const { ROLES, requiredRoleForPath, canAccessPanel } = require('./rbac');
 const { createModel, normalizePhoneForIndex } = require('./model');
 const { createRouter, createLimiter, createSqliteLimiter, createStatic, readBody, clientIp, sendJson, sendText, securityHeaders } = require('./http');
-const { HttpError, phone, email, clean, esc, nowIso } = require('./util');
+const { HttpError, phone, email, clean, esc, nowIso, parseJson } = require('./util');
 const { createFieldCipher, sanitizePayload } = require('./security');
 const { createPayments } = require('./payments');
 const { createMailer } = require('./mailer');
@@ -17,7 +19,14 @@ const { createLogger } = require('./logger');
 const { sendSecurityAlert, trackOwnerLoginIp } = require('./alerts');
 const pkg = require('../package.json');
 
-const SECURITY_LIMIT_PREFIXES = ['login-', '2fa-', 'reg:', 'forgot-', 'reset-', 'contact:', 'otp-', 'export-', 'verify-resend:', 'demo:', 'bulk-exp:', 'wh-courier:', 'amz-oauth', 'outbox-proc:', 'prod-import:'];
+const SECURITY_LIMIT_PREFIXES = [
+  'login-', '2fa-', 'reg:', 'forgot-', 'reset-', 'contact:', 'otp-', 'export-',
+  'verify-resend:', 'demo:', 'bulk-exp:', 'wh-courier:', 'amz-oauth', 'outbox-proc:',
+  'prod-import:', 'pw:', 'vmail:', 'delreq:', 'cpn:', 'pay:', 'wh:', 'ai:', 'upload:',
+  'support:', 'sync:', 'settings-reauth:', '2fa-enable:', 'verify-email:', 'settle-imp:',
+  'backup:', 'consult:', 'svc:', 'alert-fail-', 'alert-sent-', 'conn-', 'courier-',
+  'awb-', 'inv-push-all:'
+];
 const isSecurityLimitKey = (key) => SECURITY_LIMIT_PREFIXES.some((p) => String(key || '').startsWith(p));
 
 /** يضمن وجود حساب المالك الوحيد فقط (1 Owner Max — محمي بفهرس فريد في قاعدة البيانات) */
@@ -29,10 +38,16 @@ function ensureSingleOwner(cfg, q) {
     }
     return;
   }
-  let ph = '';
-  try { ph = cfg.ownerPhone ? phone(cfg.ownerPhone) : '01099990000'; } catch { ph = clean(cfg.ownerPhone) || '01099990000'; }
-  let mail = null;
-  try { mail = cfg.ownerEmail ? email(cfg.ownerEmail) : 'owner@orderflow.eg'; } catch { mail = 'owner@orderflow.eg'; }
+  let explicitPh = '';
+  if (cfg.ownerPhone) {
+    try { explicitPh = phone(cfg.ownerPhone); } catch { explicitPh = clean(cfg.ownerPhone); }
+  }
+  let explicitMail = null;
+  if (cfg.ownerEmail) {
+    try { explicitMail = email(cfg.ownerEmail); } catch { explicitMail = null; }
+  }
+  const ph = explicitPh || '01099990000';
+  const mail = explicitMail || 'owner@orderflow.eg';
   const ownerName = clean(cfg.ownerName) || 'مالك منصة OrderFlow';
 
   const existingOwner = q("SELECT * FROM users WHERE role = 'owner'").get();
@@ -40,7 +55,7 @@ function ensureSingleOwner(cfg, q) {
     // لا نعيد كتابة كلمة مرور المالك عند كل تشغيل إلا عند تفعيل OWNER_FORCE_RESET=1 صراحةً
     if (cfg.ownerForceReset) {
       const hash = hashPasswordSync(cfg.ownerPassword);
-      q("UPDATE users SET phone = ?, email = ?, pass_hash = ?, store_name = ?, full_name = ?, status = 'active' WHERE id = ?")
+      q("UPDATE users SET phone = ?, email = ?, pass_hash = ?, store_name = ?, full_name = ?, status = 'active', token_ver = token_ver + 1 WHERE id = ?")
         .run(ph, mail, hash, ownerName, ownerName, existingOwner.id);
     }
     return;
@@ -48,7 +63,16 @@ function ensureSingleOwner(cfg, q) {
 
   const hash = hashPasswordSync(cfg.ownerPassword);
 
-  const byCred = q('SELECT * FROM users WHERE phone = ? OR (email IS NOT NULL AND email = ?)').get(ph, mail);
+  const matchPh = cfg.hasExplicitOwnerPhone === false ? '' : explicitPh;
+  const matchMail = cfg.hasExplicitOwnerEmail === false ? null : explicitMail;
+  let byCred = null;
+  if (matchPh && matchMail) {
+    byCred = q('SELECT * FROM users WHERE phone = ? OR (email IS NOT NULL AND email = ?)').get(matchPh, matchMail);
+  } else if (matchPh) {
+    byCred = q('SELECT * FROM users WHERE phone = ?').get(matchPh);
+  } else if (matchMail) {
+    byCred = q('SELECT * FROM users WHERE email IS NOT NULL AND email = ?').get(matchMail);
+  }
   if (byCred) {
     q("UPDATE users SET phone = ?, email = ?, pass_hash = ?, store_name = ?, full_name = ?, role = 'owner', status = 'active', plan = 'business' WHERE id = ?")
       .run(ph, mail, hash, ownerName, ownerName, byCred.id);
@@ -147,12 +171,14 @@ function createApp(overrides = {}) {
     }
   };
 
-  let decryptAlertRaised = false;
+  let closed = false;
+  let lastDecryptAlertMs = 0;
   let appRef = null;
   const cipher = createFieldCipher(cfg.encryptionKey || cfg.secret, {
     onDecryptFailure() {
-      if (!decryptAlertRaised && appRef) {
-        decryptAlertRaised = true;
+      const now = Date.now();
+      if (!closed && appRef && (now - lastDecryptAlertMs >= 10 * 60_000)) {
+        lastDecryptAlertMs = now;
         sendSecurityAlert(appRef, {
           severity: 'critical',
           title: 'عدم تطابق مفتاح تشفير البيانات (DATA_ENCRYPTION_KEY mismatch)',
@@ -172,12 +198,31 @@ function createApp(overrides = {}) {
   if (cfg.enforcedProd && (!cfg.backupEncryptionKey || cfg.backupEncryptionKey.length < 32)) {
     console.warn('[backup] تحذير إنتاج: لم يُضبط BACKUP_ENCRYPTION_KEY (32 حرفًا على الأقل) — النسخ الاحتياطية ستُحفظ بدون تشفير.');
   }
+  if (cfg.enforcedProd && !cfg.turnstileSecretKey) {
+    console.warn('[turnstile] تحذير إنتاج: لم يُضبط TURNSTILE_SECRET_KEY — التحقق الأمني (CAPTCHA) غير مفعّل على نماذج التسجيل والاستعادة والتواصل.');
+  }
 
-  const notify = (userId, type, title, body = '', link = '') => {
+  const CRITICAL_NOTIF_LINKS = new Set(['#/owner/security', '#/pay', '#/set', '#/help', '#/']);
+  const OPTIONAL_NOTIF_CATS = new Set(['s', 'o', 'f', 'w']);
+  const notify = (userId, type, title, body = '', link = '', opts = {}) => {
     try {
+      const notifType = type || 'info';
+      const safeLink = String(link || '');
+      const isCritical = Boolean(opts?.critical) || notifType === 'error' || notifType === 'ok' || CRITICAL_NOTIF_LINKS.has(safeLink);
+      const prefKey = opts?.category && OPTIONAL_NOTIF_CATS.has(opts.category) ? opts.category : null;
+      if (!isCritical && prefKey) {
+        const uRow = store.q('SELECT notifications FROM users WHERE id = ?').get(userId);
+        if (uRow && uRow.notifications) {
+          const prefs = parseJson(uRow.notifications, {});
+          if (prefs[prefKey] === 0 || prefs[prefKey] === false) return false;
+        }
+      }
       store.q('INSERT INTO notifications (user_id, type, title, body, link, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(userId, type || 'info', String(title || '').slice(0, 200), String(body || '').slice(0, 600), String(link || ''), nowIso());
-    } catch (_) {}
+        .run(userId, notifType, String(title || '').slice(0, 200), String(body || '').slice(0, 600), safeLink, nowIso());
+      return true;
+    } catch (_) {
+      return false;
+    }
   };
 
   const logAudit = (actorId, action, targetType = '', targetId = null, details = {}, ip = '') => {
@@ -223,6 +268,7 @@ function createApp(overrides = {}) {
       require_email_verification: cfg.enforcedProd ? '1' : '0',
       pii_retention_days: String(cfg.piiRetentionDays || 30),
       maintenance_notice: '',
+      first_started_at: '',
       last_backup_at: '',
       last_backup_file: '',
       last_backup_upload_status: '',
@@ -245,6 +291,17 @@ function createApp(overrides = {}) {
       .run(String(key), String(value ?? ''), nowIso());
   };
 
+  if (cfg.dbFile && cfg.dbFile !== ':memory:') {
+    try {
+      const existingStart = store.q("SELECT value FROM platform_settings WHERE key = 'first_started_at'").get();
+      if (!existingStart || !existingStart.value) {
+        setPlatformSetting('first_started_at', nowIso());
+      }
+    } catch (err) {
+      logger.error('first_started_at_init_error', { error: err?.message || String(err) });
+    }
+  }
+
   ensureSingleOwner(cfg, store.q);
   ensureDefaultModerator(cfg, store.q);
 
@@ -252,15 +309,32 @@ function createApp(overrides = {}) {
   try {
     const missingTaxHash = store.q("SELECT id, tax_id FROM users WHERE tax_id <> '' AND (tax_id_hash IS NULL OR tax_id_hash = '')").all();
     for (const row of missingTaxHash) {
-      const plainTax = cipher.decrypt(row.tax_id);
-      const h = plainTax ? cipher.blindIndex(plainTax) : '';
-      if (h) store.q('UPDATE users SET tax_id_hash = ? WHERE id = ?').run(h, row.id);
+      try {
+        const plainTax = cipher.decrypt(row.tax_id, { strict: true });
+        const h = plainTax ? cipher.blindIndex(plainTax) : '';
+        if (h) store.q('UPDATE users SET tax_id_hash = ? WHERE id = ?').run(h, row.id);
+      } catch (err) {
+        logger.error('tax_id_hash_migration_row_skipped', { userId: row.id, error: err?.message || String(err) });
+      }
     }
-  } catch (_) {}
+  } catch (err) {
+    logger.error('tax_id_hash_migration_error', { error: err?.message || String(err) });
+  }
 
   // TASK 7 #4: ترحيل idempotent مرة واحدة عند التشغيل لتشفير بيانات المشترين النصية القديمة وتعبئة phone_hash
+  // مع التحقق الصارم من فك التشفير وعدم استبدال أي نص مشفّر بسلسلة فارغة عند اختلاف المفتاح
   try {
     store.tx(() => {
+      const readFieldStrict = (raw) => {
+        const str = String(raw || '');
+        if (!str) return { plain: '', encrypted: false, raw: '' };
+        if (str.startsWith('enc:v1:')) {
+          const plain = cipher.decrypt(str, { strict: true });
+          return { plain, encrypted: true, raw: str };
+        }
+        return { plain: str, encrypted: false, raw: str };
+      };
+
       const plainOrders = store.q(
         `SELECT id, customer, phone, address, phone_hash FROM orders
          WHERE (customer <> '' AND customer NOT LIKE 'enc:v1:%')
@@ -269,18 +343,22 @@ function createApp(overrides = {}) {
             OR (phone <> '' AND (phone_hash IS NULL OR phone_hash = ''))`
       ).all();
       for (const o of plainOrders) {
-        const plainCust = cipher.isEncrypted(o.customer) ? cipher.decrypt(o.customer) : String(o.customer || '');
-        const plainPhone = cipher.isEncrypted(o.phone) ? cipher.decrypt(o.phone) : String(o.phone || '');
-        const plainAddr = cipher.isEncrypted(o.address) ? cipher.decrypt(o.address) : String(o.address || '');
-        const pHash = plainPhone ? cipher.blindIndex(normalizePhoneForIndex(plainPhone)) : '';
-        store.q('UPDATE orders SET customer = ?, phone = ?, address = ?, phone_hash = ? WHERE id = ?')
-          .run(
-            plainCust ? cipher.encrypt(plainCust) : '',
-            plainPhone ? cipher.encrypt(plainPhone) : '',
-            plainAddr ? cipher.encrypt(plainAddr) : '',
-            pHash,
-            o.id
-          );
+        try {
+          const cust = readFieldStrict(o.customer);
+          const phField = readFieldStrict(o.phone);
+          const addr = readFieldStrict(o.address);
+          const pHash = phField.plain ? cipher.blindIndex(normalizePhoneForIndex(phField.plain)) : '';
+          store.q('UPDATE orders SET customer = ?, phone = ?, address = ?, phone_hash = ? WHERE id = ?')
+            .run(
+              cust.encrypted ? cust.raw : (cust.plain ? cipher.encrypt(cust.plain) : ''),
+              phField.encrypted ? phField.raw : (phField.plain ? cipher.encrypt(phField.plain) : ''),
+              addr.encrypted ? addr.raw : (addr.plain ? cipher.encrypt(addr.plain) : ''),
+              pHash,
+              o.id
+            );
+        } catch (err) {
+          logger.error('pii_startup_migration_row_skipped', { table: 'orders', id: o.id, error: err?.message || String(err) });
+        }
       }
 
       const plainCustomers = store.q(
@@ -292,24 +370,28 @@ function createApp(overrides = {}) {
             OR (phone <> '' AND (phone_hash IS NULL OR phone_hash = ''))`
       ).all();
       for (const c of plainCustomers) {
-        const plainName = cipher.isEncrypted(c.name) ? cipher.decrypt(c.name) : String(c.name || '');
-        const plainPhone = cipher.isEncrypted(c.phone) ? cipher.decrypt(c.phone) : String(c.phone || '');
-        const plainEmail = cipher.isEncrypted(c.email) ? cipher.decrypt(c.email) : String(c.email || '');
-        const plainAddr = cipher.isEncrypted(c.address) ? cipher.decrypt(c.address) : String(c.address || '');
-        let pHash = plainPhone ? cipher.blindIndex(normalizePhoneForIndex(plainPhone)) : '';
-        if (pHash) {
-          const dup = store.q('SELECT id FROM customers WHERE user_id = ? AND phone_hash = ? AND id <> ?').get(c.user_id, pHash, c.id);
-          if (dup) pHash = '';
+        try {
+          const nameF = readFieldStrict(c.name);
+          const phField = readFieldStrict(c.phone);
+          const emailF = readFieldStrict(c.email);
+          const addr = readFieldStrict(c.address);
+          let pHash = phField.plain ? cipher.blindIndex(normalizePhoneForIndex(phField.plain)) : '';
+          if (pHash) {
+            const dup = store.q('SELECT id FROM customers WHERE user_id = ? AND phone_hash = ? AND id <> ?').get(c.user_id, pHash, c.id);
+            if (dup) pHash = '';
+          }
+          store.q('UPDATE customers SET name = ?, phone = ?, email = ?, address = ?, phone_hash = ? WHERE id = ?')
+            .run(
+              nameF.encrypted ? nameF.raw : (nameF.plain ? cipher.encrypt(nameF.plain) : ''),
+              phField.encrypted ? phField.raw : (phField.plain ? cipher.encrypt(phField.plain) : ''),
+              emailF.encrypted ? emailF.raw : (emailF.plain ? cipher.encrypt(emailF.plain) : ''),
+              addr.encrypted ? addr.raw : (addr.plain ? cipher.encrypt(addr.plain) : ''),
+              pHash,
+              c.id
+            );
+        } catch (err) {
+          logger.error('pii_startup_migration_row_skipped', { table: 'customers', id: c.id, error: err?.message || String(err) });
         }
-        store.q('UPDATE customers SET name = ?, phone = ?, email = ?, address = ?, phone_hash = ? WHERE id = ?')
-          .run(
-            plainName ? cipher.encrypt(plainName) : '',
-            plainPhone ? cipher.encrypt(plainPhone) : '',
-            plainEmail ? cipher.encrypt(plainEmail) : '',
-            plainAddr ? cipher.encrypt(plainAddr) : '',
-            pHash,
-            c.id
-          );
       }
     });
   } catch (err) {
@@ -430,6 +512,53 @@ function createApp(overrides = {}) {
   };
   app.listBackups = () => listBackups(cfg.backupDir);
 
+  app.deleteUserUploadFiles = (userIds) => {
+    const rawList = Array.isArray(userIds) ? userIds : [userIds];
+    const ids = [...new Set(rawList.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
+    if (!ids.length) return 0;
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = store.db.prepare(`SELECT DISTINCT filename FROM user_uploads WHERE user_id IN (${placeholders})`).all(...ids);
+    if (!rows.length) return 0;
+    const uploadsRoot = path.resolve(cfg.uploadsDir);
+    const realRoot = (() => { try { return fs.realpathSync(uploadsRoot); } catch { return uploadsRoot; } })();
+    const refProdStmt = store.db.prepare(`SELECT 1 FROM products WHERE image = ? AND user_id NOT IN (${placeholders}) LIMIT 1`);
+    const refImgStmt = store.db.prepare(`SELECT 1 FROM product_images WHERE url = ? AND user_id NOT IN (${placeholders}) LIMIT 1`);
+    let removed = 0;
+    for (const row of rows) {
+      const filename = String(row.filename || '');
+      if (!filename || path.basename(filename) !== filename || filename.includes('\0') || filename.startsWith('.')) continue;
+      const publicUrl = `/api/uploads/products/${filename}`;
+      if (refProdStmt.get(publicUrl, ...ids) || refImgStmt.get(publicUrl, ...ids)) continue;
+      const abs = path.resolve(uploadsRoot, filename);
+      if (!abs.startsWith(uploadsRoot + path.sep)) continue;
+      try {
+        const realParent = fs.realpathSync(path.dirname(abs));
+        if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) continue;
+        fs.unlinkSync(abs);
+        removed += 1;
+      } catch (err) {
+        if (err && err.code !== 'ENOENT' && !closed) {
+          logger.error('delete_user_upload_file_error', { filename, error: err.message || String(err) });
+        }
+      }
+    }
+    return removed;
+  };
+
+  const getLastBackupMs = () => {
+    const s = getPlatformSettings();
+    const settingMs = s.last_backup_at ? Date.parse(s.last_backup_at) : 0;
+    const latestFile = listBackups(cfg.backupDir)[0];
+    const fileMs = latestFile?.createdAt ? Date.parse(latestFile.createdAt) : 0;
+    return Math.max(Number.isFinite(settingMs) ? settingMs : 0, Number.isFinite(fileMs) ? fileMs : 0);
+  };
+
+  const logPurgeError = (step, err) => {
+    if (!closed) {
+      logger.error('purge_step_error', { step, error: err?.message || String(err) });
+    }
+  };
+
   const router = createRouter();
   const serveStatic = createStatic(cfg.publicDir);
 
@@ -453,17 +582,25 @@ function createApp(overrides = {}) {
 
   // مهمة الصيانة الدورية (كل ساعة): تنظيف التجريبي، حدود الطلبات، الباقات، إخفاء PII، سجل الوصول، حذف الحسابات، مطابقة كاشير، ومراقبة النسخ الاحتياطي
   const purge = () => {
+    if (closed) return;
     const now = nowIso();
-    store.q('DELETE FROM users WHERE is_demo = 1 AND created_at < ?').run(new Date(Date.now() - cfg.demoTtlSec * 1000).toISOString());
+    try {
+      const demoCutoff = new Date(Date.now() - cfg.demoTtlSec * 1000).toISOString();
+      const expiredDemos = store.q('SELECT id FROM users WHERE is_demo = 1 AND created_at < ?').all(demoCutoff);
+      if (expiredDemos.length) {
+        app.deleteUserUploadFiles(expiredDemos.map((u) => u.id));
+        store.q('DELETE FROM users WHERE is_demo = 1 AND created_at < ?').run(demoCutoff);
+      }
+    } catch (err) { logPurgeError('expired_demos', err); }
     try {
       store.q('DELETE FROM auth_tokens WHERE expires_at < ? OR (used_at IS NOT NULL AND used_at < ?)').run(now, new Date(Date.now() - 86400_000).toISOString());
-    } catch (_) {}
+    } catch (err) { logPurgeError('auth_tokens', err); }
     try {
       store.q('DELETE FROM courier_webhook_events WHERE created_at < ?').run(new Date(Date.now() - 30 * 86400_000).toISOString());
-    } catch (_) {}
+    } catch (err) { logPurgeError('courier_webhook_events', err); }
 
     // TASK 6: تنظيف صفوف rate_limits المنتهية
-    try { sqliteLimiter.purge(); } catch (_) {}
+    try { sqliteLimiter.purge(); } catch (err) { logPurgeError('rate_limits', err); }
 
     // 1) تخفيض الباقات المنتهية تلقائيًا إلى free وإشعار التاجر
     try {
@@ -471,7 +608,7 @@ function createApp(overrides = {}) {
       for (const u of expired) {
         app.model.enforcePlanExpiry(u);
       }
-    } catch (_) {}
+    } catch (err) { logPurgeError('plan_expiry', err); }
 
     // 2) تذكير قبل 3 أيام من انتهاء الاشتراك (مرة واحدة لكل دورة)
     try {
@@ -502,9 +639,9 @@ function createApp(overrides = {}) {
           })).catch(() => {});
         }
       }
-    } catch (_) {}
+    } catch (err) { logPurgeError('plan_reminders', err); }
 
-    // 3) TASK 8: إخفاء بيانات المشترين (PII) للطلبات المكتملة/المرتجعة/الملغاة الأقدم من PII_RETENTION_DAYS
+    // 3) TASK 8: إخفاء بيانات المشترين (PII) للطلبات المكتملة/المرتجعة/الملغاة والعملاء بلا طلبات الأقدم من PII_RETENTION_DAYS
     try {
       const pSettings = getPlatformSettings();
       const retentionDays = Math.max(1, Number(pSettings.pii_retention_days || cfg.piiRetentionDays || 30) || 30);
@@ -512,7 +649,7 @@ function createApp(overrides = {}) {
       const anonLabel = cipher.encrypt('عميل محذوف البيانات');
       const ordersRes = store.q(`
         UPDATE orders
-        SET customer = ?, phone = '', phone_hash = '', address = '', pii_purged_at = ?
+        SET customer = ?, phone = '', phone_hash = '', address = '', awb_number = '', tracking_url = '', pii_purged_at = ?
         WHERE status IN (2, 3, 4)
           AND pii_purged_at IS NULL
           AND COALESCE(delivered_at, cancelled_at, created_at) <= ?
@@ -520,11 +657,15 @@ function createApp(overrides = {}) {
 
       const customersRes = store.q(`
         UPDATE customers
-        SET name = ?, phone = '', phone_hash = '', address = '', email = '', pii_purged_at = ?
+        SET name = ?, phone = '', phone_hash = '', address = '', email = '', notes = '', pii_purged_at = ?
         WHERE pii_purged_at IS NULL
-          AND EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id)
-          AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id AND o.pii_purged_at IS NULL)
-      `).run(anonLabel, now);
+          AND (
+            (EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id)
+              AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id AND o.pii_purged_at IS NULL))
+            OR (NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = customers.id)
+              AND created_at <= ?)
+          )
+      `).run(anonLabel, now, cutoff);
 
       const ordersPurged = Number(ordersRes.changes || 0);
       const customersPurged = Number(customersRes.changes || 0);
@@ -535,13 +676,13 @@ function createApp(overrides = {}) {
           retentionDays
         });
       }
-    } catch (_) {}
+    } catch (err) { logPurgeError('pii_purge', err); }
 
     // 4) TASK 9: حذف سجلات pii_access_log الأقدم من سنة واحدة
     try {
       const oneYearAgo = new Date(Date.now() - 365 * 86400_000).toISOString();
       store.q('DELETE FROM pii_access_log WHERE created_at < ?').run(oneYearAgo);
-    } catch (_) {}
+    } catch (err) { logPurgeError('pii_access_log', err); }
 
     // 5) TASK 17: تنفيذ حذف الحسابات التي مر على طلب حذفها 14 يومًا مع الاحتفاظ بسجل مدفوعات مجهول الهوية لأغراض ضريبية
     try {
@@ -552,29 +693,45 @@ function createApp(overrides = {}) {
           const pays = store.q('SELECT * FROM plan_payments WHERE user_id = ?').all(u.id);
           for (const p of pays) {
             store.q(`INSERT INTO anonymized_payments (receipt_no, tx_ref, plan, cycle, amount, discount, currency, method, status, paid_at, created_at, anonymized_at)
-              VALUES (?, ?, ?, ?, ?, ?, 'EGP', ?, ?, ?, ?, ?)`)
-              .run(p.receipt_no || null, p.tx_ref, p.plan, p.cycle, p.amount, p.discount || 0, p.method, p.status, p.paid_at || null, p.created_at, now);
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+              .run(
+                p.receipt_no || null,
+                p.tx_ref,
+                p.plan,
+                p.cycle,
+                p.amount,
+                p.discount || 0,
+                p.currency || 'EGP',
+                p.method,
+                p.status,
+                p.updated_at || p.created_at || null,
+                p.created_at,
+                now
+              );
           }
+          app.deleteUserUploadFiles([u.id]);
           store.q('DELETE FROM users WHERE id = ?').run(u.id);
           logAudit(null, 'account.scheduled_delete_executed', 'user', u.id, { anonymizedPayments: pays.length });
         });
       }
-    } catch (_) {}
+    } catch (err) { logPurgeError('scheduled_deletions', err); }
 
     // 6) TASK 16: مطابقة مدفوعات كاشير المعلّقة لأكثر من 30 دقيقة
     try {
       if (typeof app.payments.reconcilePendingPayments === 'function') {
-        Promise.resolve(app.payments.reconcilePendingPayments()).catch(() => {});
+        Promise.resolve(app.payments.reconcilePendingPayments()).catch((err) => logPurgeError('reconcile_payments', err));
       }
-    } catch (_) {}
+    } catch (err) { logPurgeError('reconcile_payments', err); }
 
-    // 7) TASK 18C: تنبيه أمني إذا مرت 36 ساعة دون نسخة احتياطية ناجحة (لقواعد البيانات على القرص)
+    // 7) TASK 18C: تنبيه أمني إذا مرت 36 ساعة دون نسخة احتياطية ناجحة (لقواعد البيانات على القرص مع الاحتفاظ بالمرجع عبر إعادة التشغيل)
     try {
       if (cfg.dbFile && cfg.dbFile !== ':memory:') {
         const s = getPlatformSettings();
-        const lastAt = s.last_backup_at ? Date.parse(s.last_backup_at) : 0;
+        const lastAt = getLastBackupMs();
+        const firstStartedMs = s.first_started_at ? Date.parse(s.first_started_at) : 0;
+        const baselineMs = Number.isFinite(firstStartedMs) && firstStartedMs > 0 ? firstStartedMs : startedAtMs;
         const staleMs = 36 * 3600_000;
-        const overdue = lastAt ? (Date.now() - lastAt > staleMs) : (Date.now() - startedAtMs > staleMs);
+        const overdue = lastAt ? (Date.now() - lastAt > staleMs) : (Date.now() - baselineMs > staleMs);
         if (overdue) {
           const recentAlert = store.q(
             "SELECT id FROM security_events WHERE title LIKE '%النسخ الاحتياطي%' AND created_at > ?"
@@ -583,12 +740,12 @@ function createApp(overrides = {}) {
             app.sendSecurityAlert({
               severity: 'high',
               title: 'تأخر النسخ الاحتياطي لقاعدة البيانات لأكثر من 36 ساعة',
-              details: { lastBackupAt: s.last_backup_at || 'never' }
+              details: { lastBackupAt: lastAt ? new Date(lastAt).toISOString() : 'never' }
             }).catch(() => {});
           }
         }
       }
-    } catch (_) {}
+    } catch (err) { logPurgeError('backup_staleness_check', err); }
   };
   app.runPurge = purge;
   purge();
@@ -604,11 +761,28 @@ function createApp(overrides = {}) {
     autoSyncTimer.unref();
   }
 
-  // نسخ احتياطي يومي تلقائي لقاعدة البيانات عبر VACUUM INTO مع الاحتفاظ بآخر 7 نسخ
+  // نسخ احتياطي يومي تلقائي لقاعدة البيانات عبر VACUUM INTO مع فحص التأخر بعد الإقلاع والاحتفاظ بآخر 7 نسخ
+  let startupBackupTimer = null;
   let backupTimer = null;
   if (cfg.dbFile && cfg.dbFile !== ':memory:' && cfg.backupDir) {
+    const canAutoBackup = !cfg.enforcedProd || (cfg.backupEncryptionKey && cfg.backupEncryptionKey.length >= 16);
+    if (canAutoBackup) {
+      startupBackupTimer = setTimeout(() => {
+        if (closed) return;
+        try {
+          const lastAt = getLastBackupMs();
+          if (!lastAt || (Date.now() - lastAt > 24 * 3600_000)) {
+            app.createBackup();
+          }
+        } catch (e) {
+          if (!closed) logger.error('startup_backup_error', { error: e?.message || String(e) });
+        }
+      }, 5000);
+      startupBackupTimer.unref();
+    }
     backupTimer = setInterval(() => {
-      try { app.createBackup(); } catch (e) { logger.error('backup_error', { error: e?.message || String(e) }); }
+      if (closed) return;
+      try { app.createBackup(); } catch (e) { if (!closed) logger.error('backup_error', { error: e?.message || String(e) }); }
     }, 24 * 3600_000);
     backupTimer.unref();
   }
@@ -639,25 +813,57 @@ function createApp(overrides = {}) {
     courierPollTimer.unref();
   }
 
-  const allowedOriginsSet = new Set(
+  const AI_STUDIO_HOST_RE = /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
+  const corsAllowedOriginsSet = new Set(
     cfg.allowedOrigins
       .map((u) => { try { return new URL(u).origin; } catch { return ''; } })
       .filter(Boolean)
   );
-  const hostEntries = [cfg.appUrl, ...cfg.allowedOrigins].filter(Boolean).map((u) => { try { return new URL(u).host; } catch { return ''; } }).filter(Boolean);
-  for (const h of [...hostEntries]) {
-    if (/^ais-dev-/i.test(h)) hostEntries.push(h.replace(/^ais-dev-/i, 'ais-pre-'));
-    else if (/^ais-pre-/i.test(h)) hostEntries.push(h.replace(/^ais-pre-/i, 'ais-dev-'));
+  const trustedOriginsSet = new Set(corsAllowedOriginsSet);
+  const addPairedAiStudioOrigin = (urlObj) => {
+    if (cfg.isAiStudioHost && AI_STUDIO_HOST_RE.test(urlObj.host)) {
+      const pairedHost = /^ais-dev-/i.test(urlObj.host)
+        ? urlObj.host.replace(/^ais-dev-/i, 'ais-pre-')
+        : urlObj.host.replace(/^ais-pre-/i, 'ais-dev-');
+      trustedOriginsSet.add(`${urlObj.protocol}//${pairedHost}`);
+    }
+  };
+  for (const raw of [cfg.appUrl, ...cfg.allowedOrigins]) {
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      trustedOriginsSet.add(parsed.origin);
+      addPairedAiStudioOrigin(parsed);
+    } catch { /* ignore invalid origin */ }
   }
-  const allowedHosts = new Set(hostEntries);
   const sameOrigin = (req) => {
     const origin = req.headers.origin;
     if (!origin) return true;
-    const fHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-    const host = (cfg.trustProxy && fHost) || req.headers.host;
+    const hops = Math.max(1, Number(cfg.trustProxyHops) || 1);
+    let fHost = '';
+    if (cfg.trustProxy && req.headers['x-forwarded-host']) {
+      const parts = String(req.headers['x-forwarded-host']).split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) fHost = parts[Math.max(0, parts.length - hops)];
+    }
+    const host = fHost || req.headers.host || '';
+    let fProto = '';
+    if (cfg.trustProxy && req.headers['x-forwarded-proto']) {
+      const pParts = String(req.headers['x-forwarded-proto']).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+      if (pParts.length) fProto = pParts[Math.max(0, pParts.length - hops)];
+    }
+    const appIsHttps = Boolean(cfg.appUrl && cfg.appUrl.toLowerCase().startsWith('https://'));
+    const expectedProto = (fProto === 'https' || appIsHttps || cfg.enforcedProd || Boolean(req.socket?.encrypted))
+      ? 'https:'
+      : 'http:';
     try {
       const u = new URL(origin);
-      if (u.host === host || allowedHosts.has(u.host) || allowedOriginsSet.has(u.origin)) return true;
+      if (trustedOriginsSet.has(u.origin)) {
+        return !cfg.enforcedProd || u.protocol === 'https:' || u.protocol === expectedProto;
+      }
+      if (host && u.host.toLowerCase() === String(host).toLowerCase()) {
+        if (u.protocol === expectedProto) return true;
+        return !cfg.enforcedProd && (u.protocol === 'http:' || u.protocol === 'https:');
+      }
       if (!cfg.enforcedProd && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return true;
       return false;
     } catch { return false; }
@@ -668,12 +874,12 @@ function createApp(overrides = {}) {
     if (!origin) return false;
     let normalized = '';
     try { normalized = new URL(origin).origin; } catch { return false; }
-    if (!allowedOriginsSet.has(normalized)) return false;
+    if (!corsAllowedOriginsSet.has(normalized)) return false;
     res.setHeader('Access-Control-Allow-Origin', normalized);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Impersonate-Token, Idempotency-Key');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Impersonate-Token, X-Omni-Token, Idempotency-Key');
     res.setHeader('Access-Control-Max-Age', '600');
     return true;
   };
@@ -706,9 +912,11 @@ function createApp(overrides = {}) {
     const isOwnerRoute = route.owner || route.admin || url.pathname.startsWith('/api/owner') || url.pathname.startsWith('/api/admin');
     const isModRoute = route.moderator || url.pathname.startsWith('/api/moderator');
 
-    // كشف الإبطال الفوري للجلسة (عند حذف أو إيقاف المشرف أو تغيير كلمة مروره)
+    // كشف الإبطال الفوري للجلسة (عند حذف أو إيقاف المشرف أو تغيير كلمة مروره أو انتهاء رمز المعاينة)
     if (sess.revoked && route.auth) {
-      session.clear(res);
+      if (!sess.isImpersonation || sess.reason === 'impersonator_revoked') {
+        session.clear(res);
+      }
       throw new HttpError(401, 'تم إنهاء جلستك بواسطة الإدارة، يرجى تسجيل الدخول مجددًا', { code: 'SESSION_REVOKED', reason: sess.reason });
     }
 
@@ -770,7 +978,9 @@ function createApp(overrides = {}) {
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'الطريقة غير مسموحة');
 
       // حماية الوصول المباشر من شريط العنوان لمسارات المالك والمشرفين (/owner, /moderator, /admin)
-      const neededRole = requiredRoleForPath(url.pathname);
+      let normalizedPanelPath = url.pathname;
+      try { normalizedPanelPath = decodeURIComponent(url.pathname).toLowerCase(); } catch { normalizedPanelPath = url.pathname.toLowerCase(); }
+      const neededRole = requiredRoleForPath(normalizedPanelPath);
       if (neededRole) {
         const user = session.read(req);
         if (!canAccessPanel(user, neededRole)) {
@@ -792,22 +1002,37 @@ function createApp(overrides = {}) {
     }
   });
 
-  // حماية الخادم من هجمات Slowloris والاتصالات المعلّقة
-  server.requestTimeout = 30_000;
+  // حماية الخادم من هجمات Slowloris والاتصالات المعلّقة مع إتاحة مهلة كافية لطلبات Gemini (60s)
+  server.requestTimeout = 90_000;
   server.headersTimeout = 15_000;
   server.keepAliveTimeout = 65_000;
   server.maxHeadersCount = 64;
 
   const close = async () => {
+    if (closed) return;
+    closed = true;
     app.connectors.stop?.();
     clearInterval(purgeTimer);
     if (autoSyncTimer) clearInterval(autoSyncTimer);
+    if (startupBackupTimer) clearTimeout(startupBackupTimer);
     if (backupTimer) clearInterval(backupTimer);
     if (outboxTimer) clearInterval(outboxTimer);
     if (inventorySyncTimer) clearInterval(inventorySyncTimer);
     if (courierPollTimer) clearInterval(courierPollTimer);
     limiter.stop();
-    await new Promise((resolve) => { server.close(resolve); server.closeAllConnections?.(); });
+    if (server.listening) {
+      await new Promise((resolve) => {
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections?.();
+        }, 5000);
+        forceTimer.unref();
+        server.close(() => {
+          clearTimeout(forceTimer);
+          resolve();
+        });
+        server.closeIdleConnections?.();
+      });
+    }
     store.close();
   };
 

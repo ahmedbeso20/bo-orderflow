@@ -61,7 +61,7 @@ function saveBase64Image(dataUri, uploadsDir, { q, userId, maxBytes = MAX_UPLOAD
     }
   }
   fs.mkdirSync(uploadsDir, { recursive: true });
-  const filename = `prod-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.${detected.ext}`;
+  const filename = `prod-${Date.now()}-${crypto.randomBytes(12).toString('hex')}.${detected.ext}`;
   fs.writeFileSync(path.join(uploadsDir, filename), buf);
   if (q && userId) {
     try {
@@ -82,9 +82,27 @@ function cleanImage(v, uploadsDir, ctx) {
   }
   if (/^\/(?!\/)[^\s"'<>]+$/.test(s)) {
     if (s.length > 512) throw bad('مسار الصورة طويل جدًا');
+    const uploadPrefix = '/api/uploads/products/';
+    if (s.startsWith(uploadPrefix)) {
+      const fname = s.slice(uploadPrefix.length);
+      if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(fname)) {
+        throw bad('مسار الصورة غير صالح');
+      }
+      if (ctx && ctx.q && ctx.userId) {
+        const owned = ctx.q('SELECT 1 FROM user_uploads WHERE filename = ? AND user_id = ?').get(fname, ctx.userId)
+          || ctx.q('SELECT 1 FROM products WHERE user_id = ? AND image = ? LIMIT 1').get(ctx.userId, s)
+          || ctx.q('SELECT 1 FROM product_images WHERE user_id = ? AND url = ? LIMIT 1').get(ctx.userId, s);
+        if (!owned) {
+          throw new HttpError(403, 'لا يمكنك استخدام صورة مرفوعة غير مملوكة لحسابك', { code: 'IMAGE_NOT_OWNED' });
+        }
+      }
+    }
     return s;
   }
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(s)) {
+    if (ctx && ctx.isDemo) {
+      throw new HttpError(403, 'هذه الميزة متاحة للحسابات المسجّلة فقط', { code: 'DEMO_RESTRICTED' });
+    }
     return saveBase64Image(s, uploadsDir, ctx);
   }
   throw bad('رابط أو صيغة الصورة غير صالحة');
@@ -101,12 +119,21 @@ const MIME_BY_EXT = {
 module.exports = (r, app) => {
   const { q, model, cfg, limiter, sendSecurityAlert } = app;
   const uploadsDir = path.resolve(cfg.uploadsDir);
+  const noDemoUpload = (u) => {
+    if (u && u.is_demo) {
+      throw new HttpError(403, 'هذه الميزة متاحة للحسابات المسجّلة فقط', { code: 'DEMO_RESTRICTED' });
+    }
+  };
 
-  function cleanupLocalProductImage(imageUrl, excludeProductId = null) {
+  function cleanupLocalProductImage(imageUrl, excludeProductId = null, userId = null) {
     const prefix = '/api/uploads/products/';
     if (!imageUrl || !String(imageUrl).startsWith(prefix)) return;
     const filename = String(imageUrl).slice(prefix.length);
     if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(filename)) return;
+    if (userId != null) {
+      const owned = q('SELECT 1 FROM user_uploads WHERE filename = ? AND user_id = ?').get(filename, userId);
+      if (!owned) return;
+    }
     const refCount = excludeProductId == null
       ? q('SELECT COUNT(*) n FROM products WHERE image = ?').get(imageUrl).n
       : q('SELECT COUNT(*) n FROM products WHERE image = ? AND id <> ?').get(imageUrl, excludeProductId).n;
@@ -115,7 +142,13 @@ module.exports = (r, app) => {
     const full = path.resolve(uploadsDir, filename);
     if (!full.startsWith(uploadsDir + path.sep)) return;
     try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
-    try { q('DELETE FROM user_uploads WHERE filename = ?').run(filename); } catch (_) {}
+    try {
+      if (userId != null) {
+        q('DELETE FROM user_uploads WHERE filename = ? AND user_id = ?').run(filename, userId);
+      } else {
+        q('DELETE FROM user_uploads WHERE filename = ?').run(filename);
+      }
+    } catch (_) {}
   }
 
   const mapGalleryRow = (row) => {
@@ -157,7 +190,7 @@ module.exports = (r, app) => {
   };
 
   /** يتحقق من الحقول المرسلة فقط (partial) أو من كلها عند الإنشاء */
-  function read(b, partial, userId = null) {
+  function read(b, partial, userId = null, isDemo = false) {
     const o = {};
     const need = (k) => !partial || b[k] !== undefined;
     if (need('name')) o.name = text(b.name, 'اسم المنتج', { min: 2, max: 140 });
@@ -185,7 +218,7 @@ module.exports = (r, app) => {
     } else if (!partial) {
       o.packaging_cost = 0;
     }
-    if (b.image !== undefined || !partial) o.image = cleanImage(b.image, uploadsDir, { q, userId });
+    if (b.image !== undefined || !partial) o.image = cleanImage(b.image, uploadsDir, { q, userId, isDemo });
     if (need('markets')) {
       const set = new Set(String(b.markets ?? 'a').split(''));
       o.markets = Object.keys(MARKETS).filter((k) => set.has(k)).join('');
@@ -196,6 +229,7 @@ module.exports = (r, app) => {
 
   // رفع صورة منتج إلى نظام الملفات مع التحقق من Magic Bytes وإرجاع رابط آمن
   r.post('/api/products/upload-image', ({ user, body }) => {
+    noDemoUpload(user);
     if (limiter && !limiter.hit(`upload:${user.id}`, 40, 600_000)) {
       throw new HttpError(429, 'طلبات رفع كثيرة، انتظر قليلًا');
     }
@@ -203,6 +237,65 @@ module.exports = (r, app) => {
     const url = saveBase64Image(raw, uploadsDir, { q, userId: user.id });
     return { ok: true, url };
   }, { maxBody: 6_500_000 });
+
+  // استعراض صور المنتجات المرفوعة الخاصة بالتاجر لاستعادة المساحة من الصور اليتيمة
+  r.get('/api/uploads/products', ({ user }) => {
+    const rows = q('SELECT filename, size_bytes, created_at FROM user_uploads WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const inUseSet = new Set();
+    for (const row of q("SELECT image FROM products WHERE user_id = ? AND image LIKE '/api/uploads/products/%'").all(user.id)) {
+      inUseSet.add(row.image);
+    }
+    for (const row of q("SELECT url FROM product_images WHERE user_id = ? AND url LIKE '/api/uploads/products/%'").all(user.id)) {
+      inUseSet.add(row.url);
+    }
+    let totalBytes = 0;
+    const uploads = rows.map((row) => {
+      const url = `/api/uploads/products/${row.filename}`;
+      const sizeBytes = Number(row.size_bytes || 0);
+      totalBytes += sizeBytes;
+      return {
+        filename: row.filename,
+        url,
+        sizeBytes,
+        inUse: inUseSet.has(url),
+        createdAt: row.created_at
+      };
+    });
+    return {
+      ok: true,
+      uploads,
+      count: uploads.length,
+      totalBytes,
+      maxCount: MAX_UPLOADS_PER_USER,
+      maxTotalBytes: MAX_UPLOAD_TOTAL_BYTES
+    };
+  });
+
+  // حذف صورة مرفوعة يتيمة مملوكة للتاجر لاستعادة الحصة التخزينية
+  r.delete('/api/uploads/products/:filename', ({ user, params }) => {
+    const name = String(params.filename || '');
+    if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) {
+      throw new HttpError(404, 'الصورة غير موجودة');
+    }
+    const owned = q('SELECT id, size_bytes FROM user_uploads WHERE filename = ? AND user_id = ?').get(name, user.id);
+    if (!owned) throw new HttpError(404, 'الصورة غير موجودة');
+    const url = `/api/uploads/products/${name}`;
+    const userRefs = Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND image = ?').get(user.id, url)?.n || 0)
+      + Number(q('SELECT COUNT(*) n FROM product_images WHERE user_id = ? AND url = ?').get(user.id, url)?.n || 0);
+    if (userRefs > 0) {
+      throw new HttpError(409, 'لا يمكن حذف الصورة لأنها مستخدمة حاليًا في أحد منتجاتك؛ أزلها من المنتج أولًا.', { code: 'IMAGE_IN_USE' });
+    }
+    q('DELETE FROM user_uploads WHERE filename = ? AND user_id = ?').run(name, user.id);
+    const anyRefs = Number(q('SELECT COUNT(*) n FROM products WHERE image = ?').get(url)?.n || 0)
+      + Number(q('SELECT COUNT(*) n FROM product_images WHERE url = ?').get(url)?.n || 0);
+    if (anyRefs === 0) {
+      const full = path.resolve(uploadsDir, name);
+      if (full.startsWith(uploadsDir + path.sep)) {
+        try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+      }
+    }
+    return { ok: true, deleted: name, reclaimedBytes: Number(owned.size_bytes || 0) };
+  });
 
   // تقديم صور المنتجات المرفوعة من data/uploads/products بأمان (محصور داخل المجلد مع منع تنفيذ السكربتات)
   r.get('/api/uploads/products/:filename', ({ params, res }) => {
@@ -235,7 +328,7 @@ module.exports = (r, app) => {
     if (plan.limit != null && used >= plan.limit) {
       throw new HttpError(402, `وصلت للحد الأقصى (${plan.limit} منتج) في ${plan.name}. رقّ باقتك لإضافة المزيد.`, { code: 'PLAN_LIMIT' });
     }
-    const p = read(body, false, user.id);
+    const p = read(body, false, user.id, Boolean(user.is_demo));
     const now = nowIso();
     const approvalStatus = user.role === 'owner' ? 'approved' : 'pending';
     const costEst = p.cost > 0 ? 0 : 1;
@@ -256,7 +349,7 @@ module.exports = (r, app) => {
 
   r.put('/api/products/:id', ({ user, params, body }) => {
     const cur = find(user.id, params.id);
-    const patch = read(body, true, user.id);
+    const patch = read(body, true, user.id, Boolean(user.is_demo));
     if (cur.approval_status === 'rejected' && user.role !== 'owner') {
       patch.approval_status = 'pending';
       patch.reject_reason = '';
@@ -266,7 +359,7 @@ module.exports = (r, app) => {
     dupSku(() => q(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND user_id = ?`)
       .run(...keys.map((k) => patch[k]), nowIso(), cur.id, user.id));
     if (patch.image !== undefined && cur.image && cur.image !== patch.image) {
-      cleanupLocalProductImage(cur.image, cur.id);
+      cleanupLocalProductImage(cur.image, cur.id, user.id);
     }
     const updated = find(user.id, cur.id);
     const stockAffecting = (
@@ -360,6 +453,7 @@ module.exports = (r, app) => {
   });
 
   r.post('/api/products/:id/images', ({ user, params, body }) => {
+    noDemoUpload(user);
     if (limiter && !limiter.hit(`upload:${user.id}`, 40, 600_000)) {
       throw new HttpError(429, 'طلبات رفع كثيرة، انتظر قليلًا');
     }
@@ -374,7 +468,7 @@ module.exports = (r, app) => {
     if (/^data:image\//i.test(String(raw).trim())) {
       finalUrl = saveBase64Image(raw, uploadsDir, { q, userId: user.id, maxBytes: 4 * 1024 * 1024, disallowGif: true });
     } else {
-      finalUrl = cleanImage(raw, uploadsDir, { q, userId: user.id });
+      finalUrl = cleanImage(raw, uploadsDir, { q, userId: user.id, isDemo: Boolean(user.is_demo) });
     }
     if (!finalUrl) throw bad('أرسل بيانات الصورة أو رابطها');
     const preset = text(body.preset || '', 'النمط', { max: 60, optional: true });
@@ -427,7 +521,7 @@ module.exports = (r, app) => {
         q("UPDATE products SET image = '', updated_at = ? WHERE id = ?").run(nowIso(), p.id);
       }
     }
-    cleanupLocalProductImage(img.url, null);
+    cleanupLocalProductImage(img.url, null, user.id);
     const updated = find(user.id, p.id);
     return { ok: true, images: listProductImages(user.id, p.id), product: model.productOf(updated) };
   });
@@ -436,8 +530,8 @@ module.exports = (r, app) => {
     const p = find(user.id, params.id);
     const imgs = q('SELECT url FROM product_images WHERE user_id = ? AND product_id = ?').all(user.id, p.id);
     q('DELETE FROM products WHERE id = ?').run(p.id);
-    if (p.image) cleanupLocalProductImage(p.image, p.id);
-    for (const row of imgs) cleanupLocalProductImage(row.url, p.id);
+    if (p.image) cleanupLocalProductImage(p.image, p.id, user.id);
+    for (const row of imgs) cleanupLocalProductImage(row.url, p.id, user.id);
     return { ok: true, ...model.meta(user) };
   });
 
@@ -590,11 +684,20 @@ module.exports = (r, app) => {
           stock: item.stock === '' || item.stock === undefined ? 0 : item.stock,
           image: rawImage
         };
-        const p = read(normalized, false, user.id);
-        const existing = q('SELECT id FROM products WHERE user_id = ? AND sku = ?').get(user.id, p.sku);
+        const p = read(normalized, false, user.id, Boolean(user.is_demo));
+        const existing = q('SELECT id, image, approval_status FROM products WHERE user_id = ? AND sku = ?').get(user.id, p.sku);
         if (existing) {
-          q('UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? > 0 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, \'\'), image), updated_at = ? WHERE id = ? AND user_id = ?')
-            .run(p.name, p.cat, p.markets, p.price, p.cost, p.cost, p.stock, p.image, now, existing.id, user.id);
+          const resetRejected = existing.approval_status === 'rejected' && user.role !== 'owner';
+          if (resetRejected) {
+            q("UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? > 0 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, ''), image), approval_status = 'pending', reject_reason = '', updated_at = ? WHERE id = ? AND user_id = ?")
+              .run(p.name, p.cat, p.markets, p.price, p.cost, p.cost, p.stock, p.image, now, existing.id, user.id);
+          } else {
+            q("UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? > 0 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, ''), image), updated_at = ? WHERE id = ? AND user_id = ?")
+              .run(p.name, p.cat, p.markets, p.price, p.cost, p.cost, p.stock, p.image, now, existing.id, user.id);
+          }
+          if (p.image && existing.image && existing.image !== p.image) {
+            cleanupLocalProductImage(existing.image, existing.id, user.id);
+          }
           triggerRealtimeSync(user.id, existing.id, 'csv_import_update');
           updated++;
         } else {

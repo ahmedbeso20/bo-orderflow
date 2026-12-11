@@ -80,7 +80,7 @@ const nowIso = () => new Date().toISOString();
 
 function csvCell(v) {
   let s = v == null ? '' : String(v);
-  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`; // حماية من حقن الصيغ في Excel
+  if (typeof v === 'string' && (/^[\s\r\n]*[=+\-@]|^[\t\r\n]/.test(s))) s = `'${s}`; // حماية من حقن الصيغ في Excel
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 const toCsv = (rows) => '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';

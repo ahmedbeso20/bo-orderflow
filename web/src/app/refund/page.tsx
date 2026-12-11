@@ -2,7 +2,7 @@ import React from 'react';
 import Link from 'next/link';
 
 export const metadata = {
-  title: 'سياسة الاسترداد والإلغاء — OrderFlow',
+  title: 'سياسة الاسترداد والإلغاء',
   description: 'سياسة استرداد وإلغاء الاشتراكات المدفوعة في منصة OrderFlow بالجنيه المصري.'
 };
 

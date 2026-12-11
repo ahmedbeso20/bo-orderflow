@@ -35,6 +35,10 @@ const nextConfig: NextConfig = {
       {
         source: '/api/:path*',
         destination: `${API_ORIGIN}/api/:path*`
+      },
+      {
+        source: '/js/print.js',
+        destination: `${API_ORIGIN}/js/print.js`
       }
     ];
   }

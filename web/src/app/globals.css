@@ -2,6 +2,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light dark;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-alt: #f1f5f9;
@@ -13,6 +14,41 @@
   --accent: #0f766e;
   --danger: #dc2626;
   --warn: #d97706;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-alt: #1e293b;
+  --border: #273549;
+  --ink: #f8fafc;
+  --muted: #94a3b8;
+  --primary: #38bdf8;
+  --primary-hover: #0ea5e9;
+  --accent: #2dd4bf;
+  --danger: #f87171;
+  --warn: #fbbf24;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-alt: #1e293b;
+    --border: #273549;
+    --ink: #f8fafc;
+    --muted: #94a3b8;
+    --primary: #38bdf8;
+    --primary-hover: #0ea5e9;
+    --accent: #2dd4bf;
+    --danger: #f87171;
+    --warn: #fbbf24;
+  }
 }
 
 .dark {
@@ -32,15 +68,15 @@
 html {
   background-color: var(--bg);
   color: var(--ink);
-  font-family: "Cairo", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-cairo), "Cairo", system-ui, -apple-system, sans-serif;
 }
 
 h1, h2, h3, h4 {
-  font-family: "Alexandria", "Cairo", sans-serif;
+  font-family: var(--font-alexandria), "Alexandria", var(--font-cairo), "Cairo", sans-serif;
 }
 
 .font-mono-num {
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--font-ibm-plex-mono), "IBM Plex Mono", ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
 }
 
@@ -64,4 +100,32 @@ h1, h2, h3, h4 {
 
 .of-input:focus {
   border-color: var(--primary);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100dvh - 2rem);
+}
+
+dialog::backdrop {
+  background-color: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog.of-drawer-dialog:modal {
+  margin: 0;
+  margin-inline-start: 0;
+  margin-inline-end: auto;
+  width: 16rem;
+  max-width: 85vw;
+  height: 100dvh;
+  max-height: 100dvh;
 }

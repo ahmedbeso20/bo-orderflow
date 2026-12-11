@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const { HttpError } = require('./util');
+const { parseCookies } = require('./http');
 const { ROLES, hasPermission } = require('./rbac');
 
 const SCRYPT_PARAMS = Object.freeze({
@@ -24,8 +25,10 @@ function hashPasswordSync(pw) {
 }
 
 async function verifyPassword(pw, stored) {
-  const [ver, salt, hash] = String(stored).split('$');
-  const params = SCRYPT_PARAMS[ver];
+  const parts = String(stored).split('$');
+  if (parts.length !== 3) return false;
+  const [ver, salt, hash] = parts;
+  const params = Object.hasOwn(SCRYPT_PARAMS, ver) ? SCRYPT_PARAMS[ver] : null;
   if (!params || !salt || !hash) return false;
   const expected = Buffer.from(hash, 'base64');
   const actual = await scrypt(pw, Buffer.from(salt, 'base64'), params);
@@ -46,7 +49,9 @@ function signToken(secret, payload) {
 
 function verifyToken(secret, token) {
   if (typeof token !== 'string') return null;
-  const [body, sig] = token.split('.');
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
   if (!body || !sig) return null;
   const good = mac(secret, body);
   const given = Buffer.from(sig, 'base64url');
@@ -55,16 +60,6 @@ function verifyToken(secret, token) {
     const p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
     return p.e > Date.now() / 1000 ? p : null;
   } catch { return null; }
-}
-
-function parseCookies(header = '') {
-  const out = {};
-  for (const part of String(header || '').split(';')) {
-    const i = part.indexOf('=');
-    if (i < 1) continue;
-    try { out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim()); } catch { /* تجاهل */ }
-  }
-  return out;
 }
 
 const cookie = (name, value, { maxAge, secure, allowIframe = false }) => {
@@ -224,7 +219,7 @@ function createSession(cfg, q) {
     if (p.r && u.role !== p.r) return { user: null, revoked: true, reason: 'role_changed' };
     if (p.impBy) {
       const owner = q('SELECT id, role, status, token_ver FROM users WHERE id = ?').get(p.impBy);
-      if (!owner || owner.role !== ROLES.OWNER || owner.status !== 'active' || (p.impV !== undefined && owner.token_ver !== p.impV)) {
+      if (!owner || owner.role !== ROLES.OWNER || owner.status !== 'active' || p.impV === undefined || owner.token_ver !== p.impV) {
         return { user: null, revoked: true, reason: 'impersonator_revoked' };
       }
       return { user: { ...u, _impersonatedBy: owner.id, _readOnly: true }, revoked: false, reason: 'ok' };
@@ -240,7 +235,6 @@ function createSession(cfg, q) {
 
   const extractTokens = (req) => {
     const tokens = [];
-    if (req.headers['x-impersonate-token']) tokens.push(String(req.headers['x-impersonate-token']).trim());
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) tokens.push(authHeader.slice(7).trim());
     if (req.headers['x-omni-token']) tokens.push(String(req.headers['x-omni-token']).trim());
@@ -250,6 +244,20 @@ function createSession(cfg, q) {
   };
 
   const inspect = (req) => {
+    if (req.headers['x-impersonate-token'] !== undefined) {
+      const impToken = String(req.headers['x-impersonate-token'] || '').trim();
+      if (!impToken) {
+        return { user: null, revoked: true, reason: 'impersonation_invalid', isImpersonation: true };
+      }
+      const impRes = inspectToken(impToken);
+      if (impRes.user && impRes.user._impersonatedBy) return { ...impRes, isImpersonation: true };
+      return {
+        user: null,
+        revoked: true,
+        reason: impRes.revoked ? impRes.reason : 'impersonation_invalid',
+        isImpersonation: true
+      };
+    }
     let sawRevoked = null;
     for (const token of extractTokens(req)) {
       const res = inspectToken(token);

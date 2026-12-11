@@ -13,8 +13,11 @@ const { decryptBackupFile } = require('../src/db');
 
 if (require.main === module) {
   const inputPath = process.argv[2];
-  const outputPath = process.argv[3] || (inputPath ? inputPath.replace(/\.enc$/i, '.restored.db') : '');
-  const key = process.env.BACKUP_ENCRYPTION_KEY || process.env.DATA_ENCRYPTION_KEY || '';
+  const defaultOutput = inputPath
+    ? (/\.enc$/i.test(inputPath) ? inputPath.replace(/\.enc$/i, '.restored.db') : `${inputPath}.restored.db`)
+    : '';
+  const outputPath = process.argv[3] || defaultOutput;
+  const key = process.env.BACKUP_ENCRYPTION_KEY || '';
 
   if (!inputPath) {
     console.error('Usage: BACKUP_ENCRYPTION_KEY="..." node scripts/restore-backup.js <backup.db.enc> [output.db]');
@@ -28,6 +31,9 @@ if (require.main === module) {
   try {
     const resolvedIn = path.resolve(inputPath);
     const resolvedOut = path.resolve(outputPath);
+    if (resolvedIn === resolvedOut) {
+      throw new Error('Output path must be different from input backup file path.');
+    }
     const res = decryptBackupFile(resolvedIn, resolvedOut, key);
     const bytes = fs.statSync(res).size;
     console.log(JSON.stringify({ ok: true, input: resolvedIn, output: res, bytes }));

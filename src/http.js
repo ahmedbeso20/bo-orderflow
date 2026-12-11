@@ -11,7 +11,7 @@ const MIME = {
   '.webmanifest': 'application/manifest+json', '.zip': 'application/zip'
 };
 
-const CSP_BASE = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; frame-src 'self' https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'";
+const CSP_BASE = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; frame-src 'self' blob: https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'";
 
 function parseCookies(header = '') {
   const out = {};
@@ -30,7 +30,7 @@ function securityHeaders(res, cfg) {
     frameDirective = "frame-ancestors 'none'";
     res.setHeader('X-Frame-Options', 'DENY');
   } else if (cfg.allowIframe) {
-    frameDirective = "frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com";
+    frameDirective = "frame-ancestors 'self' https://aistudio.google.com";
   } else {
     frameDirective = "frame-ancestors 'self'";
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -121,10 +121,21 @@ function createLimiter({ maxEntries = 50_000 } = {}) {
 }
 
 /** محدّد معدّل طلبات دائم محفوظ في SQLite (للمفاتيح الأمنية الحساسة) */
-function createSqliteLimiter(q) {
+function createSqliteLimiter(q, { maxRows = 100_000 } = {}) {
+  const purge = (now = Date.now()) => q('DELETE FROM rate_limits WHERE reset_at <= ?').run(now).changes || 0;
   return {
     hit(key, max, windowMs) {
       const now = Date.now();
+      const k = String(key);
+      const exists = q('SELECT 1 FROM rate_limits WHERE key = ?').get(k);
+      if (!exists) {
+        let total = Number(q('SELECT COUNT(*) AS c FROM rate_limits').get()?.c || 0);
+        if (total >= maxRows) {
+          purge(now);
+          total = Number(q('SELECT COUNT(*) AS c FROM rate_limits').get()?.c || 0);
+          if (total >= maxRows) return false;
+        }
+      }
       const nextReset = now + windowMs;
       const row = q(`
         INSERT INTO rate_limits (key, n, reset_at)
@@ -133,7 +144,7 @@ function createSqliteLimiter(q) {
           n = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.n + 1 END,
           reset_at = CASE WHEN rate_limits.reset_at <= ? THEN ? ELSE rate_limits.reset_at END
         RETURNING n
-      `).get(String(key), nextReset, now, now, nextReset);
+      `).get(k, nextReset, now, now, nextReset);
       return (row ? Number(row.n) : 1) <= max;
     },
     size() {
@@ -143,7 +154,7 @@ function createSqliteLimiter(q) {
       q('DELETE FROM rate_limits WHERE key = ?').run(String(key));
     },
     purge() {
-      return q('DELETE FROM rate_limits WHERE reset_at <= ?').run(Date.now()).changes || 0;
+      return purge(Date.now());
     },
     stop() {}
   };
@@ -175,30 +186,45 @@ function clientIp(req, trustProxy, hops = 1) {
 
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': Buffer.byteLength(body)
+  });
   res.end(body);
 }
 
 function sendText(res, status, body, headers = {}) {
-  res.writeHead(status, { 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body), ...headers });
+  res.writeHead(status, {
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': Buffer.byteLength(body),
+    ...headers
+  });
   res.end(body);
 }
 
 /** يقدّم ملفات public مع ETag وضغط gzip، ويرجع index.html للمسارات بدون امتداد */
 function createStatic(dir) {
   const root = path.resolve(dir);
+  const realRoot = (() => { try { return fs.realpathSync(root); } catch { return root; } })();
   const cache = new Map();
 
   const load = (abs) => {
-    const st = fs.statSync(abs, { throwIfNoEntry: false });
+    let realAbs;
+    try { realAbs = fs.realpathSync(abs); } catch { return null; }
+    if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) return null;
+    const st = fs.statSync(realAbs, { throwIfNoEntry: false });
     if (!st || !st.isFile()) return null;
-    let c = cache.get(abs);
+    let c = cache.get(realAbs);
     if (!c || c.mtime !== st.mtimeMs) {
-      const buf = fs.readFileSync(abs);
-      const type = MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream';
+      const buf = fs.readFileSync(realAbs);
+      const ext = path.extname(realAbs).toLowerCase();
+      const type = MIME[ext] || 'application/octet-stream';
       const compressible = /^(text\/|application\/(json|javascript)|image\/svg)/.test(type) && buf.length > 1024;
-      c = { mtime: st.mtimeMs, buf, type, gz: compressible ? zlib.gzipSync(buf) : null, etag: `W/"${st.size}-${Math.round(st.mtimeMs)}"` };
-      cache.set(abs, c);
+      c = { mtime: st.mtimeMs, buf, ext, type, gz: compressible ? zlib.gzipSync(buf) : null, etag: `W/"${st.size}-${Math.round(st.mtimeMs)}"` };
+      cache.set(realAbs, c);
     }
     return c;
   };
@@ -214,7 +240,16 @@ function createStatic(dir) {
     const c = load(abs) || (!path.extname(rel) ? load(path.join(root, 'index.html')) : null);
     if (!c) return sendText(res, 404, 'الصفحة غير موجودة', { 'Content-Type': 'text/plain; charset=utf-8' });
 
-    const headers = { 'Content-Type': c.type, ETag: c.etag, 'Cache-Control': 'no-cache', Vary: 'Accept-Encoding' };
+    const headers = {
+      'Content-Type': c.type,
+      'X-Content-Type-Options': 'nosniff',
+      ETag: c.etag,
+      'Cache-Control': 'no-cache',
+      Vary: 'Accept-Encoding'
+    };
+    if (c.ext === '.svg') {
+      headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
+    }
     if (req.headers['if-none-match'] === c.etag) { res.writeHead(304, headers); return res.end(); }
     const gzip = c.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
     const body = gzip ? c.gz : c.buf;

@@ -52,6 +52,10 @@ function calcSubscriptionQuote(planId, cycle = 'monthly', couponOrCode = null) {
     discount = coupon.type === 'pct'
       ? Math.round((basePrice * coupon.value) / 100 * 100) / 100
       : Math.min(basePrice, coupon.value);
+    if (coupon.type === 'pct' && coupon.maxDiscount != null && Number.isFinite(Number(coupon.maxDiscount)) && Number(coupon.maxDiscount) >= 0) {
+      discount = Math.min(discount, Number(coupon.maxDiscount));
+    }
+    discount = Math.min(basePrice, Math.max(0, discount));
   }
   const total = Math.max(0, Math.round((basePrice - discount) * 100) / 100);
   const preTax = Math.round((total / (1 + VAT)) * 100) / 100;

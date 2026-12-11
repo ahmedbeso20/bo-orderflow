@@ -14,6 +14,7 @@ RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit
 # Copy application source
 COPY server.js index.html metadata.json ./
 COPY src ./src
+COPY scripts ./scripts
 COPY public ./public
 
 # Persistent SQLite & uploads volume with non-root permissions

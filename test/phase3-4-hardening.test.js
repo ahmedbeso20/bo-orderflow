@@ -85,7 +85,7 @@ describe('Phase 1–4 Hardening & Production Features', () => {
   it('1. 2FA /setup returns 403 when already enabled without re-auth, uses totp_pending_secret_enc without disabling active 2FA', async () => {
     const app = await startApp();
     try {
-      const { cookie } = await createActiveMerchant(app, {
+      let { cookie } = await createActiveMerchant(app, {
         phone: '01011112201',
         email: 'm2fa@p34.eg'
       });
@@ -95,8 +95,14 @@ describe('Phase 1–4 Hardening & Production Features', () => {
       const secret1 = s1.json.secret;
       assert.ok(secret1);
 
+      const pre2faCookie = cookie;
       const en1 = await app.req('POST', '/api/account/2fa/enable', { code: generateTotpCode(secret1) }, { Cookie: cookie });
       assert.equal(en1.status, 200, JSON.stringify(en1.json));
+      cookie = (en1.headers.get('set-cookie') || '').split(';')[0] || cookie;
+
+      // Old pre-2FA session cookie must be revoked by token_ver rotation
+      const revoked = await app.req('POST', '/api/account/2fa/setup', {}, { Cookie: pre2faCookie });
+      assert.equal(revoked.status, 401, JSON.stringify(revoked.json));
 
       // Attempt /setup without password + totpCode -> 403 2FA_ALREADY_ENABLED
       const blocked = await app.req('POST', '/api/account/2fa/setup', {}, { Cookie: cookie });
@@ -130,7 +136,7 @@ describe('Phase 1–4 Hardening & Production Features', () => {
   it('2. TOTP replay protection blocks reusing same code on 2fa/disable, password change, and account/delete', async () => {
     const app = await startApp();
     try {
-      const { cookie } = await createActiveMerchant(app, {
+      let { cookie } = await createActiveMerchant(app, {
         phone: '01011112202',
         email: 'replay@p34.eg'
       });
@@ -139,6 +145,7 @@ describe('Phase 1–4 Hardening & Production Features', () => {
       const code = generateTotpCode(s1.json.secret);
       const en = await app.req('POST', '/api/account/2fa/enable', { code }, { Cookie: cookie });
       assert.equal(en.status, 200);
+      cookie = (en.headers.get('set-cookie') || '').split(';')[0] || cookie;
 
       // Same step code must be rejected on password change
       const pwReplay = await app.req('POST', '/api/account/password', {

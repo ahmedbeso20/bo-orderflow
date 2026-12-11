@@ -1,3 +1,10 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+Disallow: /dashboard
+Disallow: /owner
+Disallow: /admin
+Disallow: /moderator
+Disallow: /setup-2fa
+Disallow: /reset-password
+Disallow: /verify-email

@@ -14,9 +14,10 @@ function createSms(cfg = {}) {
   const fetchFn = cfg.fetch || globalThis.fetch;
   const sentLog = []; // مفيد للاختبارات عند استخدام console
 
+  const hasValidHttpUrl = Boolean(cfg.smsApiUrl) && (!cfg.enforcedProd || /^https:\/\//i.test(String(cfg.smsApiUrl).trim()));
   const configured = Boolean(
     provider === 'console' ||
-    (provider === 'http' && cfg.smsApiUrl) ||
+    (provider === 'http' && hasValidHttpUrl) ||
     (provider === 'twilio' && cfg.twilioAccountSid && cfg.twilioAuthToken && cfg.twilioFrom)
   );
 
@@ -24,42 +25,49 @@ function createSms(cfg = {}) {
     const dest = formatEgyptE164(to);
     const bodyText = String(message ?? text ?? '').trim();
     if (!dest || !bodyText) {
-      return { delivered: false, provider: provider || 'none', error: 'رقم الهاتف أو نص الرسالة فارغ' };
+      return { ok: false, delivered: false, provider: provider || 'none', error: 'رقم الهاتف أو نص الرسالة فارغ' };
     }
 
     if (provider === 'console') {
       if (cfg.enforcedProd) {
-        return { delivered: false, provider: 'console', error: 'مزود console غير مسموح في بيئة الإنتاج' };
+        return { ok: false, delivered: false, provider: 'console', error: 'مزود console غير مسموح في بيئة الإنتاج' };
       }
       sentLog.push({ to: dest, message: bodyText, at: new Date().toISOString() });
       console.log(`[sms:console] to=${dest} msg=${bodyText}`);
-      return { delivered: true, provider: 'console', to: dest };
+      return { ok: true, delivered: true, provider: 'console', to: dest };
     }
 
     if (provider === 'http' && cfg.smsApiUrl) {
+      if (cfg.enforcedProd && !/^https:\/\//i.test(String(cfg.smsApiUrl).trim())) {
+        return { ok: false, delivered: false, provider: 'http', error: 'يجب استخدام رابط HTTPS لبوابة SMS في بيئة الإنتاج' };
+      }
       const tpl = String(cfg.smsBodyTemplate || '{"to":"{to}","message":"{message}","sender":"{sender}"}');
       const jsonSafe = (v) => JSON.stringify(String(v ?? '')).slice(1, -1);
       const rendered = tpl
-        .replace(/\{to\}/g, jsonSafe(dest))
-        .replace(/\{message\}/g, jsonSafe(bodyText))
-        .replace(/\{sender\}/g, jsonSafe(cfg.smsSender || 'OrderFlow'));
+        .replace(/\{to\}/g, () => jsonSafe(dest))
+        .replace(/\{message\}/g, () => jsonSafe(bodyText))
+        .replace(/\{sender\}/g, () => jsonSafe(cfg.smsSender || 'OrderFlow'));
 
       const headers = { 'Content-Type': 'application/json' };
       if (cfg.smsApiKey) {
         headers.Authorization = `Bearer ${cfg.smsApiKey}`;
         headers['X-API-Key'] = cfg.smsApiKey;
       }
-      const res = await fetchFn(cfg.smsApiUrl, {
-        method: 'POST',
-        headers,
-        body: rendered,
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000)
-      });
-      if (!res.ok) {
-        return { delivered: false, provider: 'http', status: res.status, error: `فشل إرسال الرسالة من بوابة SMS (${res.status})` };
+      try {
+        const res = await fetchFn(cfg.smsApiUrl, {
+          method: 'POST',
+          headers,
+          body: rendered,
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000)
+        });
+        if (!res.ok) {
+          return { ok: false, delivered: false, provider: 'http', status: res.status, error: `فشل إرسال الرسالة من بوابة SMS (${res.status})` };
+        }
+        return { ok: true, delivered: true, provider: 'http', to: dest };
+      } catch (err) {
+        return { ok: false, delivered: false, provider: 'http', error: err?.message || 'تعذر الاتصال ببوابة SMS' };
       }
-      return { delivered: true, provider: 'http', to: dest };
     }
 
     if (provider === 'twilio' && cfg.twilioAccountSid && cfg.twilioAuthToken && cfg.twilioFrom) {
@@ -70,23 +78,27 @@ function createSms(cfg = {}) {
         From: cfg.twilioFrom,
         Body: bodyText
       });
-      const res = await fetchFn(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${auth}`,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: form.toString(),
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000)
-      });
-      if (!res.ok) {
-        return { delivered: false, provider: 'twilio', status: res.status, error: `فشل إرسال الرسالة عبر Twilio (${res.status})` };
+      try {
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${auth}`,
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          body: form.toString(),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10_000)
+        });
+        if (!res.ok) {
+          return { ok: false, delivered: false, provider: 'twilio', status: res.status, error: `فشل إرسال الرسالة عبر Twilio (${res.status})` };
+        }
+        return { ok: true, delivered: true, provider: 'twilio', to: dest };
+      } catch (err) {
+        return { ok: false, delivered: false, provider: 'twilio', error: err?.message || 'تعذر الاتصال بخدمة Twilio' };
       }
-      return { delivered: true, provider: 'twilio', to: dest };
     }
 
-    return { delivered: false, provider: provider || 'none', error: 'مزود رسائل SMS غير مضبوط' };
+    return { ok: false, delivered: false, provider: provider || 'none', error: 'مزود رسائل SMS غير مضبوط' };
   }
 
   return {

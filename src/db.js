@@ -794,6 +794,14 @@ CREATE TABLE courier_webhook_events (
   PRIMARY KEY (courier, event_id)
 );
 CREATE INDEX courier_webhook_events_created ON courier_webhook_events(created_at);
+`, `
+-- الترحيل 16: فهارس أداء مفقودة وإزالة فهرس الاسم المشفر المكرر
+CREATE INDEX IF NOT EXISTS payouts_user_created ON payouts(user_id, created_at);
+CREATE INDEX IF NOT EXISTS support_tickets_user ON support_tickets(user_id);
+CREATE INDEX IF NOT EXISTS orders_user_status_pii ON orders(user_id, status, pii_purged_at);
+CREATE INDEX IF NOT EXISTS customers_pii_purged ON customers(pii_purged_at);
+CREATE INDEX IF NOT EXISTS users_deletion_requested ON users(deletion_requested_at);
+DROP INDEX IF EXISTS customers_user_name;
 `];
 
 const crypto = require('node:crypto');
@@ -837,6 +845,7 @@ function initDb(file) {
     }
     if (toggleFk) db.exec('PRAGMA foreign_keys = ON;');
   }
+  enforceDbFilePermissions(file);
   return db;
 }
 
@@ -997,7 +1006,9 @@ async function uploadBackupToS3(filePath, cfg) {
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(body.length)
     },
-    body
+    body,
+    redirect: 'error',
+    signal: AbortSignal.timeout(60_000)
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
@@ -1052,6 +1063,7 @@ async function testS3Connection(cfg = {}) {
         'x-amz-content-sha256': payloadHash,
         Authorization: authorization
       },
+      redirect: 'error',
       signal: AbortSignal.timeout(8000)
     });
     if (res && (res.ok || res.status === 200)) {
@@ -1068,6 +1080,13 @@ async function testS3Connection(cfg = {}) {
  * مع التشفير التلقائي AES-256-GCM عند ضبط encryptionKey وحذف النسخة غير المشفرة والاحتفاظ بآخر keepCount نسخ فقط
  */
 function backupDatabase(db, backupDir, keepCount = 7, opts = {}) {
+  const encKey = opts.encryptionKey ? String(opts.encryptionKey) : '';
+  if (opts.requireEncryption && encKey.length < 16) {
+    throw new Error('مفتاح تشفير النسخ الاحتياطي (BACKUP_ENCRYPTION_KEY) مطلوب ويجب أن يكون 16 حرفًا على الأقل');
+  }
+  if (encKey && encKey.length >= 16 && encKey.length < 32) {
+    console.warn('[backup] تحذير أمني: يُفضّل أن يكون BACKUP_ENCRYPTION_KEY 32 حرفًا على الأقل.');
+  }
   const dir = path.resolve(backupDir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const now = new Date();
@@ -1077,6 +1096,9 @@ function backupDatabase(db, backupDir, keepCount = 7, opts = {}) {
   let dest = path.join(dir, filename);
   let seq = 1;
   while (fs.existsSync(dest) || fs.existsSync(`${dest}.enc`)) {
+    if (seq > 1000) {
+      throw new Error('تعذر إنشاء اسم فريد لملف النسخة الاحتياطية بعد 1000 محاولة');
+    }
     const ms = pad((now.getUTCMilliseconds() + seq++) % 1000, 3);
     filename = `orderflow-backup-${stamp.slice(0, -3)}${ms}.db`;
     dest = path.join(dir, filename);
@@ -1091,12 +1113,18 @@ function backupDatabase(db, backupDir, keepCount = 7, opts = {}) {
   let finalFilename = filename;
   let finalDest = dest;
   let encrypted = false;
-  if (opts.encryptionKey) {
+  if (encKey || opts.requireEncryption) {
     finalFilename = `${filename}.enc`;
     finalDest = `${dest}.enc`;
-    encryptBackupFile(dest, finalDest, opts.encryptionKey);
-    try { fs.unlinkSync(dest); } catch (_) {}
-    encrypted = true;
+    try {
+      encryptBackupFile(dest, finalDest, encKey);
+      encrypted = true;
+    } catch (err) {
+      try { fs.unlinkSync(finalDest); } catch (_) {}
+      throw err;
+    } finally {
+      try { fs.unlinkSync(dest); } catch (_) {}
+    }
   }
 
   const all = listBackups(dir);
@@ -1147,14 +1175,30 @@ function openDb(file) {
   const q = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = db.prepare(sql))); return s; };
 
   let depth = 0;
-  /** ينفّذ fn داخل معاملة ذرّية (كلها أو لا شيء) */
+  /** ينفّذ fn داخل معاملة ذرّية متزامنة (كلها أو لا شيء) */
   const tx = (fn) => {
-    if (depth) return fn();
+    if (depth) {
+      const out = fn();
+      if (out && typeof out.then === 'function') {
+        throw new TypeError('tx() لا يدعم الدوال غير المتزامنة (async/Promise)');
+      }
+      return out;
+    }
     db.exec('BEGIN IMMEDIATE');
     depth = 1;
-    try { const r = fn(); db.exec('COMMIT'); return r; }
-    catch (e) { db.exec('ROLLBACK'); throw e; }
-    finally { depth = 0; }
+    try {
+      const out = fn();
+      if (out && typeof out.then === 'function') {
+        throw new TypeError('tx() لا يدعم الدوال غير المتزامنة (async/Promise)');
+      }
+      db.exec('COMMIT');
+      return out;
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch (_) {}
+      throw e;
+    } finally {
+      depth = 0;
+    }
   };
 
   return { db, q, tx, close: () => db.close() };

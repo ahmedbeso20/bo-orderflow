@@ -122,7 +122,11 @@ function checkLoginStatus(user) {
  * ويعيد الدور المطلوب ('owner' أو 'moderator') أو null للمسارات العامة.
  */
 function requiredRoleForPath(pathname) {
-  const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
+  let decoded = String(pathname || '/');
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch { /* إبقاء المسار كما هو عند وجود ترميز غير صالح */ }
+  const clean = decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase() || '/';
   if (clean === '/owner' || clean.startsWith('/owner/')) return ROLES.OWNER;
   if (clean === '/admin' || clean.startsWith('/admin/')) return ROLES.OWNER;
   if (clean === '/moderator' || clean.startsWith('/moderator/')) return ROLES.MODERATOR;
@@ -131,7 +135,7 @@ function requiredRoleForPath(pathname) {
 
 function canAccessPanel(user, requiredRole) {
   if (!requiredRole) return true;
-  if (!user || user.status !== 'active' || user._readOnly) return false;
+  if (!user || user.status !== 'active' || user._readOnly || user._setup2fa) return false;
   return user.role === requiredRole;
 }
 

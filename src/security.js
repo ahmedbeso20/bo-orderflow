@@ -27,19 +27,44 @@ function deriveSubkey(masterSecret, purpose, length = 32) {
   return Buffer.from(crypto.hkdfSync('sha256', ikm, KDF_SALT, info, length));
 }
 
-let decryptMismatchLogged = false;
+const ENC_FORMAT_RE = /^enc:v1:[A-Za-z0-9_-]{16}:[A-Za-z0-9_-]{22}:[A-Za-z0-9_-]+$/;
+const MISMATCH_LOG_INTERVAL_MS = 10 * 60_000;
+let lastDecryptMismatchLogMs = 0;
 
 /** تشفير حقول قاعدة البيانات الحساسة أثناء السكون (Encryption at Rest) بخوارزمية AES-256-GCM */
 function createFieldCipher(keyMaterial, { onDecryptFailure } = {}) {
   const key = Buffer.isBuffer(keyMaterial) && keyMaterial.length === 32
     ? keyMaterial
-    : deriveSubkey(keyMaterial, 'db-field-encryption-v1', 32);
+    : deriveSubkey(keyMaterial, 'db-field-aes256gcm-v1', 32);
 
-  const isEncrypted = (value) => typeof value === 'string' && value.startsWith(ENC_PREFIX);
+  const isEncrypted = (value) => typeof value === 'string' && ENC_FORMAT_RE.test(value);
+
+  function decryptEnvelope(str) {
+    const parts = str.slice(ENC_PREFIX.length).split(':');
+    if (parts.length !== 3) throw new Error('صيغة البيانات المشفرة غير صالحة');
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const data = Buffer.from(parts[2], 'base64url');
+    if (iv.length !== 12 || tag.length !== 16) throw new Error('طول IV أو AuthTag غير صالح');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  }
+
+  function isAuthenticCiphertext(str) {
+    if (!isEncrypted(str)) return false;
+    try {
+      decryptEnvelope(str);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function reportMismatch() {
-    if (!decryptMismatchLogged) {
-      decryptMismatchLogged = true;
+    const now = Date.now();
+    if (now - lastDecryptMismatchLogMs >= MISMATCH_LOG_INTERVAL_MS) {
+      lastDecryptMismatchLogMs = now;
       console.error('DATA_ENCRYPTION_KEY mismatch');
     }
     if (typeof onDecryptFailure === 'function') {
@@ -47,11 +72,10 @@ function createFieldCipher(keyMaterial, { onDecryptFailure } = {}) {
     }
   }
 
-  function encrypt(plaintext) {
+  function encryptRaw(plaintext) {
     if (plaintext === null || plaintext === undefined) return '';
     const str = String(plaintext);
     if (!str) return '';
-    if (isEncrypted(str)) return str;
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
     const enc = Buffer.concat([cipher.update(str, 'utf8'), cipher.final()]);
@@ -59,29 +83,25 @@ function createFieldCipher(keyMaterial, { onDecryptFailure } = {}) {
     return `${ENC_PREFIX}${iv.toString('base64url')}:${tag.toString('base64url')}:${enc.toString('base64url')}`;
   }
 
+  function encrypt(plaintext) {
+    if (plaintext === null || plaintext === undefined) return '';
+    const str = String(plaintext);
+    if (!str) return '';
+    if (isAuthenticCiphertext(str)) return str;
+    return encryptRaw(str);
+  }
+
   function decrypt(value, { strict = false } = {}) {
     if (value === null || value === undefined) return '';
     const str = String(value);
     if (!str) return '';
     // توافق رجعي مع القيم النصية القديمة المخزّنة قبل تفعيل التشفير
-    if (!isEncrypted(str)) return str;
-    const parts = str.slice(ENC_PREFIX.length).split(':');
-    if (parts.length !== 3) {
-      reportMismatch();
-      if (strict) throw new Error('صيغة البيانات المشفرة غير صالحة');
-      return '';
-    }
+    if (!str.startsWith(ENC_PREFIX)) return str;
     try {
-      const iv = Buffer.from(parts[0], 'base64url');
-      const tag = Buffer.from(parts[1], 'base64url');
-      const data = Buffer.from(parts[2], 'base64url');
-      if (iv.length !== 12 || tag.length !== 16) throw new Error('طول IV أو AuthTag غير صالح');
-      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+      return decryptEnvelope(str);
     } catch (err) {
       reportMismatch();
-      if (strict) throw err;
+      if (strict) throw new Error('DATA_ENCRYPTION_KEY mismatch', { cause: err });
       return '';
     }
   }
@@ -92,7 +112,7 @@ function createFieldCipher(keyMaterial, { onDecryptFailure } = {}) {
     return blindIndex(blindKey, value);
   }
 
-  return Object.freeze({ encrypt, decrypt, isEncrypted, blindIndex: computeBlindIndex });
+  return Object.freeze({ encrypt, encryptRaw, decrypt, isEncrypted, blindIndex: computeBlindIndex });
 }
 
 /** فهرس أعمى حتمي (HMAC-SHA256) يتيح البحث الدقيق عن الحقول المشفّرة مثل الرقم الضريبي دون كشف النص الصريح */

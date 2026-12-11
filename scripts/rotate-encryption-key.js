@@ -20,6 +20,7 @@ const { normalizePhoneForIndex } = require('../src/model');
 
 function rotateEncryptionKey({ dbPath, oldKey, newKey }) {
   if (!oldKey || !newKey) throw new Error('OLD_KEY and NEW_KEY are required');
+  if (String(newKey).length < 32) throw new Error('NEW_KEY must be at least 32 characters long');
   if (String(oldKey) === String(newKey)) throw new Error('OLD_KEY and NEW_KEY must be different');
   const resolved = path.resolve(dbPath);
   if (!fs.existsSync(resolved)) throw new Error(`Database file not found: ${resolved}`);
@@ -27,9 +28,10 @@ function rotateEncryptionKey({ dbPath, oldKey, newKey }) {
   const oldCipher = createFieldCipher(deriveSubkey(String(oldKey), 'db-field-aes256gcm-v1', 32));
   const newCipher = createFieldCipher(deriveSubkey(String(newKey), 'db-field-aes256gcm-v1', 32));
   const dec = (v) => (v ? oldCipher.decrypt(v, { strict: true }) : '');
-  const enc = (v) => (v ? newCipher.encrypt(v) : '');
+  const enc = (v) => (v ? (newCipher.encryptRaw ? newCipher.encryptRaw(v) : newCipher.encrypt(v)) : '');
 
   const db = new DatabaseSync(resolved);
+  db.exec('PRAGMA busy_timeout = 5000;');
   const stats = { users: 0, orders: 0, customers: 0, payouts: 0, marketplaces: 0, couriers: 0 };
 
   try {
@@ -92,19 +94,26 @@ function rotateEncryptionKey({ dbPath, oldKey, newKey }) {
       stats.orders++;
     }
 
-    // 3. customers (name, phone, phone_hash, email, address)
-    const customers = db.prepare('SELECT id, name, phone, email, address FROM customers').all();
+    // 3. customers (name, phone, phone_hash, email, address) — مع منع تكرار (user_id, phone_hash)
+    const customers = db.prepare('SELECT id, user_id, name, phone, email, address FROM customers ORDER BY id ASC').all();
     const updCust = db.prepare('UPDATE customers SET name = ?, phone = ?, phone_hash = ?, email = ?, address = ? WHERE id = ?');
+    const seenCustomerPhones = new Set();
     for (const c of customers) {
       const namePlain = dec(c.name);
       const phonePlain = dec(c.phone);
       const emailPlain = dec(c.email);
       const addrPlain = dec(c.address);
       const normPhone = normalizePhoneForIndex(phonePlain);
+      let pHash = normPhone ? newCipher.blindIndex(normPhone) : '';
+      if (pHash) {
+        const dedupKey = `${c.user_id}:${pHash}`;
+        if (seenCustomerPhones.has(dedupKey)) pHash = '';
+        else seenCustomerPhones.add(dedupKey);
+      }
       updCust.run(
         enc(namePlain),
         enc(phonePlain),
-        normPhone ? newCipher.blindIndex(normPhone) : '',
+        pHash,
         emailPlain ? enc(emailPlain) : '',
         enc(addrPlain),
         c.id
@@ -140,6 +149,7 @@ function rotateEncryptionKey({ dbPath, oldKey, newKey }) {
     }
 
     db.exec('COMMIT');
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch (_) {}
     return stats;
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch (_) {}

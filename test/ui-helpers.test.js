@@ -211,11 +211,29 @@ test('Backend API: consultations, managed service requests, AI price radar, AI s
   assert.equal(conRes.status, 200);
   assert.ok(conRes.data.request.ref_code.startsWith('OF-CON-'));
 
-  // 2. Demo login -> authenticated routes
+  // 2. Demo login -> blocked from persistent service requests
   const demo = await call('POST', '/api/auth/demo', {});
   assert.equal(demo.status, 200);
+  const demoSrv = await call('POST', '/api/services/requests', {
+    serviceKey: 'aplus_content',
+    phone: '01099887766'
+  });
+  assert.equal(demoSrv.status, 403);
+  assert.equal(demoSrv.data.code, 'DEMO_RESTRICTED');
 
-  // 3. Managed service request creation & listing
+  // 3. Registered active merchant -> managed service request creation & listing
+  const reg = await call('POST', '/api/auth/register', {
+    store: 'متجر الخدمات',
+    phone: '01099887755',
+    email: 'services-ui@test.eg',
+    password: 'StrongPassword@2026!',
+    termsAccepted: true
+  });
+  assert.equal(reg.status, 200);
+  app.app.q("UPDATE users SET status = 'active' WHERE email = ?").run('services-ui@test.eg');
+  const login = await call('POST', '/api/auth/login', { email: 'services-ui@test.eg', password: 'StrongPassword@2026!' });
+  assert.equal(login.status, 200);
+
   const srvPost = await call('POST', '/api/services/requests', {
     serviceKey: 'aplus_content',
     phone: '01099887766',

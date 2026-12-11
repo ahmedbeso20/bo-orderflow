@@ -1,10 +1,10 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { SalesProfitChart } from '@/components/SalesProfitChart';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import { useBootstrap } from '@/lib/useBootstrap';
 import { fmtEGP, fmtNum, MARKET_NAMES, ORDER_STATUS_LABELS } from '@/lib/format';
 import type { MonthRow } from '@/lib/chartData';
@@ -40,17 +40,26 @@ interface DashboardSummary {
 }
 
 export default function DashboardOverviewPage() {
-  const { data: boot } = useBootstrap();
+  const { data: boot, error: bootError, reload: reloadBoot } = useBootstrap();
   const [range, setRange] = useState<'7' | '30' | '90'>('30');
   const [source, setSource] = useState<'all' | 'connected'>('all');
   const [dash, setDash] = useState<DashboardSummary | null>(null);
+  const [dashError, setDashError] = useState('');
+
+  const loadDashboard = useCallback(async () => {
+    setDashError('');
+    try {
+      const res = await api.get<DashboardSummary>(`/api/dashboard?range=${range}&source=${source}`);
+      setDash(res);
+    } catch (err) {
+      setDashError(err instanceof ApiError ? err.message : 'تعذر تحميل ملخص لوحة التحكم حاليًا');
+    }
+  }, [range, source]);
 
   useEffect(() => {
     if (!boot?.me) return;
-    api.get<DashboardSummary>(`/api/dashboard?range=${range}&source=${source}`)
-      .then(setDash)
-      .catch(() => {});
-  }, [boot?.me, range, source]);
+    void loadDashboard();
+  }, [boot?.me, loadDashboard]);
 
   const k = dash?.kpis || {};
   const recent = dash?.recent || [];
@@ -95,7 +104,25 @@ export default function DashboardOverviewPage() {
       title="نظرة عامة على المتجر"
       subtitle={`مرحبًا ${boot?.me?.storeName || ''} · مؤشرات الأداء الموحدة بالجنيه المصري`}
       user={boot?.me}
+      error={bootError}
+      onRetry={() => void reloadBoot()}
     >
+      {dashError && (
+        <div
+          role="alert"
+          className="mb-5 rounded-xl border border-rose-500/30 bg-rose-50 dark:bg-rose-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm font-bold text-[var(--danger)]"
+        >
+          <span>{dashError}</span>
+          <button
+            type="button"
+            onClick={() => void loadDashboard()}
+            className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-700"
+          >
+            إعادة المحاولة
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
         <div className="flex items-center gap-1.5">
           {(['7', '30', '90'] as const).map((d) => (
@@ -201,6 +228,14 @@ export default function DashboardOverviewPage() {
             <Link href="/dashboard/orders" className="rounded-xl border border-[var(--border)] p-4 hover:bg-[var(--surface-alt)]">
               <div className="font-bold text-sm">🧾 الطلبات والفواتير</div>
               <div className="text-xs text-[var(--muted)] mt-1">{fmtNum(boot?.counts?.pendingOrders || 0)} قيد التجهيز</div>
+            </Link>
+            <Link href="/dashboard/pnl" className="rounded-xl border border-[var(--border)] p-4 hover:bg-[var(--surface-alt)]">
+              <div className="font-bold text-sm">📈 الربحية (P&amp;L)</div>
+              <div className="text-xs text-[var(--muted)] mt-1">قائمة الدخل FIFO والمصاريف</div>
+            </Link>
+            <Link href="/dashboard/photo-studio" className="rounded-xl border border-[var(--border)] p-4 hover:bg-[var(--surface-alt)]">
+              <div className="font-bold text-sm">📸 استوديو الصور</div>
+              <div className="text-xs text-[var(--muted)] mt-1">تجهيز صور المنتجات بالذكاء الاصطناعي</div>
             </Link>
             <Link href="/dashboard/returns" className="rounded-xl border border-[var(--border)] p-4 hover:bg-[var(--surface-alt)]">
               <div className="font-bold text-sm">↩️ المرتجعات وRTO</div>

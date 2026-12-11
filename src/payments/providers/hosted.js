@@ -59,6 +59,7 @@ module.exports = function createHosted(cfg) {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${c.apiKey}`, 'idempotency-key': ctx.payment.tx_ref },
           body: JSON.stringify(this.mapRequest(ctx)),
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000)
         });
       } catch (e) {

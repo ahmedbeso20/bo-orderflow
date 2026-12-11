@@ -1,10 +1,11 @@
 'use client';
 
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { AppShell } from '@/components/AppShell';
 import { api, ApiError } from '@/lib/api';
 import { useBootstrap } from '@/lib/useBootstrap';
-import { fmtEGP } from '@/lib/format';
+import { fmtEGP, formatAiSourceAr, safeExternalUrl } from '@/lib/format';
 
 type AiTab = 'listing' | 'advisor' | 'pricing' | 'chat';
 
@@ -39,7 +40,7 @@ interface PriceRadarResult {
 }
 
 export default function AiStudioPage() {
-  const { data: boot } = useBootstrap();
+  const { data: boot, error: bootError, reload: reloadBoot } = useBootstrap();
   const [tab, setTab] = useState<AiTab>('listing');
   const [productName, setProductName] = useState('');
   const [features, setFeatures] = useState('');
@@ -99,8 +100,31 @@ export default function AiStudioPage() {
     }
   }
 
+  const localizedSource = formatAiSourceAr(sourceTag);
+
   return (
-    <AppShell title="استوديو الذكاء الاصطناعي" subtitle="توليد وصف A+، مستشار النمو، رادار التسعير، ومساعد البائع" user={boot?.me}>
+    <AppShell
+      title="استوديو الذكاء الاصطناعي"
+      subtitle="توليد وصف A+، مستشار النمو، رادار التسعير، ومساعد البائع"
+      user={boot?.me}
+      error={bootError}
+      onRetry={() => void reloadBoot()}
+    >
+      <div className="of-card p-4 mb-6 border-[#0C5CA4]/30 bg-[#0C5CA4]/5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="font-extrabold text-sm">📸 استوديو صور المنتجات بالذكاء الاصطناعي</div>
+          <p className="text-xs text-[var(--muted)] mt-0.5">
+            جهّز صورًا متوافقة مع اشتراطات أمازون ونون بخلفية بيضاء نقية أو مشاهد احترافية واحفظها مباشرة في معرض المنتج.
+          </p>
+        </div>
+        <Link
+          href="/dashboard/photo-studio"
+          className="rounded-xl bg-[#0C5CA4] hover:bg-[#094a85] px-4 py-2 text-xs font-bold text-white shrink-0"
+        >
+          افتح استوديو الصور ◂
+        </Link>
+      </div>
+
       <div className="flex flex-wrap gap-2 mb-6">
         {[
           ['listing', '✍️ كاتب وصف A+'],
@@ -125,10 +149,11 @@ export default function AiStudioPage() {
         {(tab === 'listing' || tab === 'pricing') && (
           <div className="space-y-3">
             <div className="space-y-1">
-              <label className="text-xs font-bold block">
+              <label htmlFor="ai-product-name" className="text-xs font-bold block">
                 {tab === 'listing' ? 'اسم المنتج لتوليد وصف A+ وكلمات SEO' : 'اسم المنتج لفحص أسعاره في السوق المصري'}
               </label>
               <input
+                id="ai-product-name"
                 className="of-input"
                 placeholder="مثال: سماعة بلوتوث لاسلكية بعزل ضوضاء"
                 value={productName}
@@ -138,8 +163,9 @@ export default function AiStudioPage() {
             </div>
             {tab === 'listing' && (
               <div className="space-y-1">
-                <label className="text-xs font-bold block">أبرز المميزات (اختياري)</label>
+                <label htmlFor="ai-product-features" className="text-xs font-bold block">أبرز المميزات (اختياري)</label>
                 <input
+                  id="ai-product-features"
                   className="of-input"
                   placeholder="مثال: بطارية 30 ساعة، شحن سريع Type-C، ضمان سنة"
                   value={features}
@@ -162,8 +188,9 @@ export default function AiStudioPage() {
         )}
         {tab === 'chat' && (
           <div className="space-y-1">
-            <label className="text-xs font-bold block">سؤالك حول مبيعاتك أو مخزونك</label>
+            <label htmlFor="ai-chat-prompt" className="text-xs font-bold block">سؤالك حول مبيعاتك أو مخزونك</label>
             <textarea
+              id="ai-chat-prompt"
               rows={3}
               className="of-input"
               placeholder="مثال: كيف أقلل نسبة مرتجعات COD في المحافظات؟"
@@ -173,7 +200,7 @@ export default function AiStudioPage() {
             />
           </div>
         )}
-        {error && <p className="text-xs font-bold text-[var(--danger)]">{error}</p>}
+        {error && <p role="alert" className="text-xs font-bold text-[var(--danger)]">{error}</p>}
         <button type="submit" disabled={loading} className="rounded-xl bg-[#0C5CA4] px-6 py-2.5 text-sm font-bold text-white disabled:opacity-60">
           {loading ? 'جارٍ التحليل...' : 'تشغيل الأداة الآن'}
         </button>
@@ -181,9 +208,9 @@ export default function AiStudioPage() {
 
       {listingRes && (
         <section className="of-card p-6 space-y-5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-extrabold text-base">محتوى A+ وعناوين المنصات</h2>
-            {sourceTag && <span className="text-[11px] font-mono-num text-[var(--muted)]">{sourceTag}</span>}
+            {localizedSource && <span className="text-[11px] font-bold text-[var(--muted)]">{localizedSource}</span>}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {listingRes.amazonTitle && (
@@ -248,9 +275,9 @@ export default function AiStudioPage() {
 
       {advisorRes && (
         <section className="of-card p-6 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-extrabold text-base">{advisorRes.headline || 'تقرير مستشار النمو'}</h2>
-            {sourceTag && <span className="text-[11px] font-mono-num text-[var(--muted)]">{sourceTag}</span>}
+            {localizedSource && <span className="text-[11px] font-bold text-[var(--muted)]">{localizedSource}</span>}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {advisorRes.urgentRestockTip && (
@@ -283,9 +310,9 @@ export default function AiStudioPage() {
 
       {pricingRes && (
         <section className="of-card p-6 space-y-5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-extrabold text-base">رادار التسعير: {pricingRes.name}</h2>
-            {sourceTag && <span className="text-[11px] font-mono-num text-[var(--muted)]">{sourceTag}</span>}
+            {localizedSource && <span className="text-[11px] font-bold text-[var(--muted)]">{localizedSource}</span>}
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <div className="rounded-xl bg-[var(--surface-alt)] p-4">
@@ -321,13 +348,20 @@ export default function AiStudioPage() {
             <div className="pt-2 border-t border-[var(--border)] space-y-1 text-xs">
               <strong>مصادر البحث:</strong>
               <ul className="list-disc pr-5 space-y-1">
-                {pricingRes.sources.map((s, i) => (
-                  <li key={i}>
-                    <a href={s.uri} target="_blank" rel="noreferrer" className="text-[var(--primary)] underline">
-                      {s.title}
-                    </a>
-                  </li>
-                ))}
+                {pricingRes.sources.map((s, i) => {
+                  const href = safeExternalUrl(s.uri);
+                  return (
+                    <li key={i}>
+                      {href ? (
+                        <a href={href} target="_blank" rel="noopener noreferrer" className="text-[var(--primary)] underline">
+                          {s.title}
+                        </a>
+                      ) : (
+                        <span>{s.title}</span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -336,9 +370,9 @@ export default function AiStudioPage() {
 
       {chatAnswer && (
         <section className="of-card p-6 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="font-extrabold text-sm">رد مساعد البائع</h2>
-            {sourceTag && <span className="text-[11px] font-mono-num text-[var(--muted)]">{sourceTag}</span>}
+            {localizedSource && <span className="text-[11px] font-bold text-[var(--muted)]">{localizedSource}</span>}
           </div>
           <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed">{chatAnswer}</pre>
         </section>

@@ -10,5 +10,10 @@ data/*.db*
 data/.session-secret
 data/.dev-secrets.json
 data/.runtime-secrets.json
+data/uploads/
+data/backups/
+.tmp-test/
+web/.next/
+*.tsbuildinfo
 .playwright-cli/
 

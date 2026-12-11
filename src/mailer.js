@@ -156,7 +156,11 @@ async function sendViaSmtp(cfg, entry) {
     await cmd(null, [220]);
     let ehlo = await cmd('EHLO orderflow.eg', [250]);
 
-    if (useStartTls && /STARTTLS/i.test(ehlo.text)) {
+    if (useStartTls) {
+      if (!/STARTTLS/i.test(ehlo.text)) {
+        socket.destroy();
+        throw new Error('خادم SMTP لا يدعم التشفير عبر STARTTLS — تم رفض الإرسال غير المشفّر');
+      }
       await cmd('STARTTLS', [220]);
       socket.removeAllListeners('data');
       socket.removeAllListeners('error');
@@ -371,9 +375,10 @@ function createMailer(cfg = {}) {
   const configured = activeProvider !== 'none';
 
   const pushSent = (entry) => {
-    sent.push(entry);
+    const stored = cfg.enforcedProd ? { ...entry, token: null, url: null } : entry;
+    sent.push(stored);
     if (sent.length > 200) sent.shift();
-    return entry;
+    return stored;
   };
 
   async function send({ to, subject, text, html, token, url, type, severity, alertTitle, details }) {
@@ -421,6 +426,7 @@ function createMailer(cfg = {}) {
           method: 'POST',
           headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
           body: JSON.stringify(payload),
+          redirect: 'error',
           signal: controller.signal
         });
         const raw = typeof res.text === 'function' ? await res.text() : JSON.stringify(await res.json());
@@ -503,7 +509,7 @@ function createMailer(cfg = {}) {
     }
 
     // 5. وضع الطرفية أثناء التطوير
-    if (!cfg.production) {
+    if (!cfg.enforcedProd) {
       entry.delivered = true;
       console.log(`[mailer] To: ${entry.to} | Subject: ${entry.subject}${entry.token ? ` | Token: ${entry.token}` : ''}${entry.url ? ` | URL: ${entry.url}` : ''}`);
     } else {

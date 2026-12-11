@@ -1,35 +1,104 @@
 import type { Metadata, Viewport } from 'next';
+import { headers } from 'next/headers';
+import { Alexandria, Cairo, IBM_Plex_Mono } from 'next/font/google';
 import './globals.css';
 import { ThemeProvider } from '@/components/ThemeProvider';
+import { PwaRegistrar } from '@/components/PwaRegistrar';
 
 export const dynamic = 'force-dynamic';
 
+const cairo = Cairo({
+  subsets: ['arabic', 'latin'],
+  weight: ['400', '500', '600', '700', '800'],
+  variable: '--font-cairo',
+  display: 'swap'
+});
+
+const alexandria = Alexandria({
+  subsets: ['arabic', 'latin'],
+  weight: ['600', '700', '800'],
+  variable: '--font-alexandria',
+  display: 'swap'
+});
+
+const ibmPlexMono = IBM_Plex_Mono({
+  subsets: ['latin'],
+  weight: ['500', '600', '700'],
+  variable: '--font-ibm-plex-mono',
+  display: 'swap'
+});
+
+function resolveMetadataBase(): URL {
+  try {
+    return new URL(process.env.APP_URL || 'http://localhost:3001');
+  } catch {
+    return new URL('http://localhost:3001');
+  }
+}
+
+const DEFAULT_TITLE = 'OrderFlow — إدارة متاجر أمازون ونون وجوميا وترينديول وكنز';
+const DEFAULT_DESCRIPTION =
+  'لوحة تحكم موحّدة لإدارة متاجرك على أمازون مصر ونون وجوميا وترينديول وكنز بالجنيه المصري — مخزون موحّد، أرباح حقيقية، تحصيلات COD وفواتير وذكاء اصطناعي.';
+
 export const metadata: Metadata = {
-  title: 'OrderFlow — إدارة متاجر أمازون ونون وجوميا',
-  description: 'لوحة تحكم موحّدة لإدارة متاجرك على أمازون مصر ونون وجوميا وترينديول وكنز بالجنيه المصري — مخزون موحّد، أرباح حقيقية، تحصيلات COD وفواتير وذكاء اصطناعي.',
+  metadataBase: resolveMetadataBase(),
+  title: {
+    default: DEFAULT_TITLE,
+    template: '%s | OrderFlow'
+  },
+  description: DEFAULT_DESCRIPTION,
   manifest: '/manifest.webmanifest',
-  icons: { icon: '/icon.svg' }
+  icons: {
+    icon: '/icon.svg',
+    apple: '/icon-192.png'
+  },
+  openGraph: {
+    type: 'website',
+    locale: 'ar_EG',
+    siteName: 'OrderFlow',
+    title: DEFAULT_TITLE,
+    description: DEFAULT_DESCRIPTION
+  },
+  twitter: {
+    card: 'summary_large_image',
+    title: DEFAULT_TITLE,
+    description: DEFAULT_DESCRIPTION
+  },
+  robots: {
+    index: true,
+    follow: true
+  }
 };
 
 export const viewport: Viewport = {
-  themeColor: '#0C5CA4',
+  themeColor: '#0B57A4',
   width: 'device-width',
   initialScale: 1
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+const THEME_INIT_SCRIPT =
+  'try{var t=localStorage.getItem("orderflow_theme");var m=document.querySelector(\'meta[name="color-scheme"]\');if(t==="dark"||t==="light"){if(m)m.content=t;document.documentElement.classList.toggle("dark",t==="dark");}else{var d=window.matchMedia("(prefers-color-scheme: dark)").matches;if(m)m.content="light dark";document.documentElement.classList.toggle("dark",d);}}catch(e){}';
+
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const hdrs = await headers();
+  const nonce = hdrs.get('x-nonce') || undefined;
+
   return (
-    <html lang="ar" dir="rtl" suppressHydrationWarning>
+    <html
+      lang="ar"
+      dir="rtl"
+      suppressHydrationWarning
+      className={`${cairo.variable} ${alexandria.variable} ${ibmPlexMono.variable}`}
+    >
       <head>
-        <link rel="preconnect" href="https://fonts.googleapis.com" />
-        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
-        <link
-          href="https://fonts.googleapis.com/css2?family=Alexandria:wght@600;700;800&family=Cairo:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@500;600;700&display=swap"
-          rel="stylesheet"
-        />
+        <meta name="color-scheme" content="light dark" />
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-screen antialiased">
-        <ThemeProvider>{children}</ThemeProvider>
+        <ThemeProvider>
+          {children}
+          <PwaRegistrar />
+        </ThemeProvider>
       </body>
     </html>
   );

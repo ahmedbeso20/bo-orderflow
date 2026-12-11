@@ -238,14 +238,33 @@ test('public/js/growth-suite.js evaluateImageCompliance exposes metrics & check 
   assert.equal(offRep.metrics.borderHex, '#EFEFEF');
   assert.ok(offRep.metrics.fillRatio >= 0.40 && offRep.metrics.fillRatio <= 0.55, `Expected ~0.45 fill ratio, got ${offRep.metrics.fillRatio}`);
 
-  // Test clean fallback when GEMINI_API_KEY is empty
+  // Demo accounts must be blocked from photo-studio to prevent Gemini/disk abuse
   const app = createApp({ dbFile: ':memory:', secret: 'f'.repeat(48), trustProxy: true, geminiKey: '' });
   await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
   t.after(() => app.close());
   const base = `http://127.0.0.1:${app.server.address().port}`;
-  const c = new Client(base, '10.99.4.9');
-  assert.equal((await c.post('/api/auth/demo', {})).status, 200);
-  const fbRes = await c.post('/api/ai/photo-studio', {
+  const demoClient = new Client(base, '10.99.4.9');
+  assert.equal((await demoClient.post('/api/auth/demo', {})).status, 200);
+  const demoRes = await demoClient.post('/api/ai/photo-studio', {
+    imageDataUrl: VALID_PNG_DATA_URL,
+    preset: 'amazon_main_white'
+  });
+  assert.equal(demoRes.status, 403);
+  assert.equal(demoRes.data.code, 'DEMO_RESTRICTED');
+
+  // Registered active merchant gets clean client-studio-fallback when GEMINI_API_KEY is empty
+  const merch = new Client(base, '10.99.4.10');
+  const reg = await merch.post('/api/auth/register', {
+    store: 'متجر استوديو الاختبار',
+    phone: '01099441122',
+    email: 'studio-fb@test.eg',
+    password: 'StrongPassword@2026!',
+    termsAccepted: true
+  });
+  assert.equal(reg.status, 200);
+  app.app.q("UPDATE users SET status = 'active' WHERE email = ?").run('studio-fb@test.eg');
+  assert.equal((await merch.post('/api/auth/login', { email: 'studio-fb@test.eg', password: 'StrongPassword@2026!' })).status, 200);
+  const fbRes = await merch.post('/api/ai/photo-studio', {
     imageDataUrl: VALID_PNG_DATA_URL,
     preset: 'amazon_main_white'
   });

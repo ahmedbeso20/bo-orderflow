@@ -11,15 +11,18 @@ export interface BootstrapData {
   products: Product[];
   plan?: { id: string; name: string; limit: number | null; used?: number; cycle?: string; expiresAt?: string | null; autoRenew?: boolean };
   counts?: { lowStock: number; pendingOrders: number; unreadNotifications: number; products?: number; orders?: number };
+  maintenanceNotice?: string;
 }
 
 export function useBootstrap(requiredRole?: 'owner' | 'moderator') {
   const router = useRouter();
   const [data, setData] = useState<BootstrapData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await api.get<BootstrapData>('/api/bootstrap');
       if (!res.me) {
@@ -43,7 +46,11 @@ export function useBootstrap(requiredRole?: 'owner' | 'moderator') {
         }
         if (err.status === 401) {
           router.replace('/login');
+          return;
         }
+        setError(err.message || 'تعذر تحميل بيانات الحساب حاليًا');
+      } else {
+        setError('تعذّر الاتصال بالخادم، يرجى المحاولة مجددًا');
       }
     } finally {
       setLoading(false);
@@ -54,5 +61,5 @@ export function useBootstrap(requiredRole?: 'owner' | 'moderator') {
     void reload();
   }, [reload]);
 
-  return { data, loading, reload };
+  return { data, loading, error, reload };
 }

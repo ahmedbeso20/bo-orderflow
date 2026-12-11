@@ -2,7 +2,7 @@ import React from 'react';
 import Link from 'next/link';
 
 export const metadata = {
-  title: 'سياسة الخصوصية وحماية البيانات — OrderFlow',
+  title: 'سياسة الخصوصية وحماية البيانات',
   description: 'سياسة الخصوصية والامتثال لقانون حماية البيانات الشخصية المصري رقم 151 لسنة 2020 وسياسة Amazon SP-API DPP.'
 };
 
@@ -53,7 +53,7 @@ export default function PrivacyPage() {
           <section className="space-y-2 text-sm leading-relaxed">
             <h2 className="text-lg font-extrabold">٤. حقوقك وفق القانون ١٥١/٢٠٢٠</h2>
             <ul className="list-disc list-inside space-y-1.5 text-[var(--muted)]">
-              <li><strong>حق النقل والتصدير:</strong> يمكنك تصدير نسخة كاملة من بيانات متجرك بصيغة JSON من صفحة الإعدادات في أي وقت.</li>
+              <li><strong>حق النقل والتصدير:</strong> يمكنك تصدير نسخة كاملة من بيانات متجرك على هيئة أرشيف ZIP يحتوي على ملفات JSON من صفحة الإعدادات في أي وقت.</li>
               <li><strong>حق المحو وحذف الحساب:</strong> يمكنك حذف حسابك وجميع بيانات متجرك من صفحة الإعدادات مع الاحتفاظ القانوني بسجلات الفوترة المجهّلة فقط للامتثال الضريبي.</li>
               <li><strong>عدم بيع البيانات:</strong> لا تبيع OrderFlow ولا تشارك بيانات متجرك أو عملائك مع أي طرف ثالث لأغراض إعلانية.</li>
             </ul>

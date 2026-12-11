@@ -141,8 +141,9 @@ export default function Setup2faPage() {
               </div>
             )}
             <div className="space-y-1">
-              <label className="text-xs font-bold block">أدخل الرمز المكون من 6 أرقام من التطبيق</label>
+              <label htmlFor="setup-2fa-code" className="text-xs font-bold block">أدخل الرمز المكون من 6 أرقام من التطبيق</label>
               <input
+                id="setup-2fa-code"
                 className="of-input text-center font-mono-num tracking-widest"
                 dir="ltr"
                 maxLength={6}
@@ -152,7 +153,7 @@ export default function Setup2faPage() {
                 required
               />
             </div>
-            {error && <p className="text-xs font-bold text-[var(--danger)]">{error}</p>}
+            {error && <p role="alert" className="text-xs font-bold text-[var(--danger)]">{error}</p>}
             <button
               type="submit"
               disabled={submitting}

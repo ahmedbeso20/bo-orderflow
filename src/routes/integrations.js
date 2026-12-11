@@ -169,6 +169,19 @@ module.exports = (r, app) => {
     return { ok: true, ...out, items: connectors.listOutbox ? connectors.listOutbox(user.id, 20) : [] };
   });
 
+  r.post('/api/integrations/outbox/retry', ({ user, ip }) => {
+    noDemo(user);
+    if (!limiter.hit(`outbox-retry:${user.id}`, 15, 600_000)) {
+      throw new HttpError(429, 'طلبات إعادة محاولة المزامنة كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
+    }
+    const now = new Date().toISOString();
+    const res = q("UPDATE sync_outbox SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE user_id = ? AND status = 'failed'")
+      .run(now, now, user.id);
+    const retried = Number(res.changes || 0);
+    logAudit(user.id, 'integration.outbox_retry', 'inventory', null, { retried }, ip);
+    return { ok: true, retried, items: connectors.listOutbox ? connectors.listOutbox(user.id, 20) : [] };
+  });
+
   /** طابور مزامنة المخزون اللحظي لمنع البيع الزائد (Anti-Overselling) */
   r.get('/api/integrations/inventory-sync', ({ user }) => {
     if (!connectors.getInventorySyncOverview) {
@@ -182,6 +195,7 @@ module.exports = (r, app) => {
       return {
         ok: true,
         demo: true,
+        queued: 0,
         enqueued: 0,
         processed: { processed: 0, synced: 0, retried: 0, failed: 0 },
         message: 'الحساب التجريبي للعرض فقط — اربط حسابك الحقيقي لدفع المخزون مباشرًة للأسواق.',
@@ -192,13 +206,16 @@ module.exports = (r, app) => {
       throw new HttpError(429, 'طلبات دفع مخزون متكررة، انتظر قليلًا ثم حاول مجددًا');
     }
     const res = await connectors.pushAllApprovedInventory(user.id);
-    logAudit(user.id, 'integration.inventory_push_all', 'inventory', null, { enqueued: res.enqueued }, ip);
+    const count = Number(res.queued ?? res.enqueued ?? 0);
+    logAudit(user.id, 'integration.inventory_push_all', 'inventory', null, { queued: count, enqueued: count }, ip);
     return {
       ok: true,
       ...res,
+      queued: count,
+      enqueued: count,
       ...connectors.getInventorySyncOverview(user.id),
-      message: res.enqueued > 0
-        ? `تمت جدولة ومزامنة ${res.enqueued} عملية تحديث مخزون عبر المنصات المربوطة.`
+      message: count > 0
+        ? `تمت جدولة ومزامنة ${count} عملية تحديث مخزون عبر المنصات المربوطة.`
         : 'لا توجد منتجات مفعّلة للمزامنة التلقائية على منصات مربوطة حاليًا.'
     };
   });
@@ -222,14 +239,18 @@ module.exports = (r, app) => {
     if (!res.ok) {
       throw new HttpError(res.live === false ? 400 : 502, res.error || res.reason || 'تعذّر سحب التسويات المالية من المنصة');
     }
+    const matched = Number(res.settledOrders ?? res.matchedOrders ?? 0);
     logAudit(user.id, 'integration.finances_synced', 'marketplace', null, {
       platform,
-      matchedOrders: res.matchedOrders,
+      settledOrders: matched,
+      matchedOrders: matched,
       feeLinesInserted: res.feeLinesInserted
     }, ip);
     return {
       ...res,
-      message: `تمت مطابقة ${res.matchedOrders} طلبًا وإدراج ${res.feeLinesInserted} بند رسوم فعلي من ${platform === 'a' ? 'أمازون مصر' : platform}.`
+      settledOrders: matched,
+      matchedOrders: matched,
+      message: `تمت مطابقة ${matched} طلبًا وإدراج ${res.feeLinesInserted} بند رسوم فعلي من ${platform === 'a' ? 'أمازون مصر' : platform}.`
     };
   });
 
@@ -238,6 +259,19 @@ module.exports = (r, app) => {
   const { parseCookies } = require('../http');
   const { deriveSubkey } = require('../security');
   const oauthStateKey = deriveSubkey(app.cfg.secret, 'amazon-oauth-state-v1', 32);
+  const MAX_USED_NONCES = 5000;
+  const usedOauthNonces = new Map();
+  const pruneUsedNonces = (now) => {
+    for (const [k, exp] of usedOauthNonces) {
+      if (exp <= now) usedOauthNonces.delete(k);
+      else break;
+    }
+    while (usedOauthNonces.size > MAX_USED_NONCES) {
+      const oldest = usedOauthNonces.keys().next().value;
+      if (oldest !== undefined) usedOauthNonces.delete(oldest);
+      else break;
+    }
+  };
 
   const safeEqualStr = (a, b) => {
     const ba = Buffer.from(String(a || ''), 'utf8');
@@ -250,8 +284,10 @@ module.exports = (r, app) => {
     return `${raw}.${sig}`;
   };
   const verifyState = (cookieVal) => {
-    if (!cookieVal || !cookieVal.includes('.')) return null;
-    const [raw, sig] = cookieVal.split('.');
+    if (!cookieVal || typeof cookieVal !== 'string') return null;
+    const parts = cookieVal.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const [raw, sig] = parts;
     const expected = crypto.createHmac('sha256', oauthStateKey).update(raw).digest('base64url');
     if (!safeEqualStr(sig, expected)) return null;
     try {
@@ -261,8 +297,21 @@ module.exports = (r, app) => {
     } catch { return null; }
   };
 
+  const assertAmazonConnectAllowed = (u) => {
+    if (app.getPlatformSettings().require_email_verification === '1' && !u.email_verified_at) {
+      throw new HttpError(403, 'يرجى تأكيد بريدك الإلكتروني أولًا قبل ربط متاجر الأسواق.', { code: 'EMAIL_VERIFICATION_REQUIRED' });
+    }
+    const curInts = sanitizeIntegrations(parseJson(u.integrations, {}));
+    const plan = app.model.planOf(u);
+    const otherActive = PLATFORM_KEYS.filter((k) => k !== 'a' && curInts[k]).length;
+    if (otherActive >= plan.markets) {
+      throw new HttpError(402, `${plan.name} تتيح ربط ${plan.markets} أسواق فقط. رقّ باقتك لربط المزيد.`, { code: 'PLAN_LIMIT' });
+    }
+  };
+
   r.get('/api/integrations/amazon/oauth/start', ({ user, res }) => {
     noDemo(user);
+    assertAmazonConnectAllowed(user);
     if (!limiter.hit(`amz-oauth-start:${user.id}`, 15, 600_000)) {
       throw new HttpError(429, 'طلبات ربط أمازون كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
     }
@@ -271,7 +320,7 @@ module.exports = (r, app) => {
       throw new HttpError(503, 'لم يتم تفعيل ربط Amazon OAuth الموحّد على الخادم بعد (أضف AMAZON_SP_APP_ID و AMAZON_LWA_CLIENT_ID/SECRET). يمكنك إدخال المفاتيح يدويًا.');
     }
     const nonce = crypto.randomBytes(24).toString('base64url');
-    const signed = signState({ nonce, userId: user.id, exp: Date.now() + 600_000 });
+    const signed = signState({ nonce, userId: user.id, tokenVer: Number(user.token_ver || 0), exp: Date.now() + 600_000 });
     const secure = app.cfg.secureCookie ? '; Secure' : '';
     res.setHeader('Set-Cookie', `of_amz_state=${signed}; Path=/api/integrations/amazon/oauth; HttpOnly; SameSite=Lax; Max-Age=600${secure}`);
     const base = (app.cfg.appUrl || 'http://localhost:3000').replace(/\/+$/, '');
@@ -295,18 +344,25 @@ module.exports = (r, app) => {
     if (!stateObj || !state || !safeEqualStr(stateObj.nonce, state)) {
       throw new HttpError(400, 'رمز التحقق (OAuth State) غير صالح أو منتهي الصلاحية');
     }
-    // إذا كانت جلسة المستخدم موجودة في نفس المتصفح، يجب أن تطابق نفس الحساب الذي بدأ عملية الربط
+    pruneUsedNonces(Date.now());
+    if (usedOauthNonces.has(stateObj.nonce)) {
+      throw new HttpError(400, 'تم استخدام رمز التحقق (OAuth State) بالفعل؛ أعد بدء الربط.');
+    }
+    // اشتراط وجود جلسة نشطة مطابقة تمامًا لنفس الحساب الذي بدأ عملية الربط
     const activeUser = app.session.read(req);
-    if (activeUser && Number(activeUser.id) !== Number(stateObj.userId)) {
-      throw new HttpError(403, 'تعارض بين جلسة الحساب الحالي وطلب تفويض أمازون؛ أعد المحاولة من نفس الحساب.');
+    if (!activeUser || Number(activeUser.id) !== Number(stateObj.userId)) {
+      throw new HttpError(403, 'تعارض أو غياب جلسة الحساب الحالي مع طلب تفويض أمازون؛ سجّل الدخول وأعد المحاولة من نفس الحساب.');
     }
-    const targetUser = q("SELECT id, status, is_demo FROM users WHERE id = ? AND status = 'active' AND is_demo = 0").get(stateObj.userId);
-    if (!targetUser) {
-      throw new HttpError(403, 'الحساب غير متاح أو غير نشط لإتمام ربط أمازون');
+    const targetUser = q("SELECT * FROM users WHERE id = ? AND status = 'active' AND is_demo = 0").get(stateObj.userId);
+    if (!targetUser || Number(targetUser.token_ver || 0) !== Number(stateObj.tokenVer)) {
+      throw new HttpError(403, 'الحساب غير متاح أو تم إبطال الجلسة التي بدأت ربط أمازون');
     }
+    assertAmazonConnectAllowed(targetUser);
     if (!code || !sellerId) {
       throw new HttpError(400, 'بيانات التفويض من أمازون غير مكتملة');
     }
+    // حجز nonce للاستخدام الواحد فقط بعد التحقق من الجلسة والبيانات وقبل استبدال الرمز
+    usedOauthNonces.set(stateObj.nonce, Number(stateObj.exp) || (Date.now() + 600_000));
     const base = (app.cfg.appUrl || 'http://localhost:3000').replace(/\/+$/, '');
     const redirectUri = `${base}/api/integrations/amazon/oauth/callback`;
     const form = new URLSearchParams({
@@ -333,14 +389,12 @@ module.exports = (r, app) => {
         sellerId,
         marketplaceId: 'ARBP9OOSHTCHU',
         clientId: app.cfg.amazonClientId,
-        clientSecret: app.cfg.amazonClientSecret,
         refreshToken: tokJson.refresh_token
       },
       environment: 'production',
       enabled: true
     });
-    const uRow = q('SELECT integrations FROM users WHERE id = ?').get(stateObj.userId);
-    const curInts = sanitizeIntegrations(parseJson(uRow?.integrations, {}));
+    const curInts = sanitizeIntegrations(parseJson(targetUser.integrations, {}));
     curInts.a = 1;
     q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), stateObj.userId);
     logAudit(stateObj.userId, 'integration.amazon_oauth_connected', 'marketplace', null, { sellerId }, ip);

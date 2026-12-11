@@ -21,12 +21,13 @@ interface ReturnsResponse {
 }
 
 export default function ReturnsPage() {
-  const { data: boot } = useBootstrap();
+  const { data: boot, error: bootError, reload: reloadBoot } = useBootstrap();
   const [data, setData] = useState<ReturnsResponse | null>(null);
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [editingId, setEditingId] = useState<number | null>(null);
   const [reasonDraft, setReasonDraft] = useState('');
+  const [savingReason, setSavingReason] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -52,6 +53,7 @@ export default function ReturnsPage() {
   async function saveReason(id: number) {
     setError('');
     setNotice('');
+    setSavingReason(true);
     try {
       await api.post(`/api/returns/${id}/reason`, { reason: reasonDraft.trim() });
       setEditingId(null);
@@ -60,6 +62,8 @@ export default function ReturnsPage() {
       await loadReturns();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'تعذر حفظ السبب');
+    } finally {
+      setSavingReason(false);
     }
   }
 
@@ -72,6 +76,8 @@ export default function ReturnsPage() {
       title="تحليلات المرتجعات وRTO"
       subtitle="متابعة مرتجعات الدفع عند الاستلام، خسائر الشحن ذهابًا وإيابًا، وأسباب الرفض"
       user={boot?.me}
+      error={bootError}
+      onRetry={() => void reloadBoot()}
     >
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
         <div className="of-card p-5 space-y-1">
@@ -110,16 +116,18 @@ export default function ReturnsPage() {
       )}
 
       <div className="mb-4 max-w-md">
+        <label htmlFor="returns-search" className="text-xs font-bold block mb-1">بحث في المرتجعات</label>
         <input
+          id="returns-search"
           className="of-input"
-          placeholder="ابحث في المرتجعات بالعميل أو المحافظة أو شركة الشحن..."
+          placeholder="ابحث بالعميل أو المحافظة أو شركة الشحن..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
       </div>
 
-      {notice && <p className="mb-4 text-sm font-bold text-emerald-700 dark:text-emerald-300">{notice}</p>}
-      {error && <p className="mb-4 text-sm font-bold text-[var(--danger)]">{error}</p>}
+      {notice && <p role="status" className="mb-4 text-sm font-bold text-emerald-700 dark:text-emerald-300">{notice}</p>}
+      {error && <p role="alert" className="mb-4 text-sm font-bold text-[var(--danger)]">{error}</p>}
 
       <div className="of-card overflow-x-auto">
         <table className="w-full text-sm text-right">
@@ -160,6 +168,7 @@ export default function ReturnsPage() {
                     {editingId === o.id ? (
                       <div className="flex gap-1.5">
                         <input
+                          aria-label={`سبب المرتجع للطلب #${o.no}`}
                           className="of-input text-xs py-1.5"
                           value={reasonDraft}
                           onChange={(e) => setReasonDraft(e.target.value)}
@@ -167,10 +176,18 @@ export default function ReturnsPage() {
                         />
                         <button
                           type="button"
+                          disabled={savingReason}
                           onClick={() => void saveReason(o.id)}
-                          className="rounded-lg bg-[#0C5CA4] px-3 py-1 text-xs font-bold text-white shrink-0"
+                          className="rounded-lg bg-[#0C5CA4] px-3 py-1 text-xs font-bold text-white shrink-0 disabled:opacity-60"
                         >
-                          حفظ
+                          {savingReason ? '...' : 'حفظ'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs font-bold shrink-0"
+                        >
+                          إلغاء
                         </button>
                       </div>
                     ) : (

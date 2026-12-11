@@ -20,9 +20,20 @@ export interface UserProfile {
   setup2faRequired?: boolean;
   deletionRequestedAt?: string | null;
   isDemo?: boolean;
+  is_demo?: boolean;
   readOnly?: boolean;
+  read_only?: boolean;
   impersonatedBy?: number | null;
   permissions?: Record<string, boolean>;
+}
+
+export interface PublicStatus {
+  platformName?: string;
+  legalName?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  registrationOpen?: boolean;
+  maintenanceNotice?: string;
 }
 
 export interface SettingsData {

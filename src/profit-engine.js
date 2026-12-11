@@ -295,7 +295,7 @@ function computeOrderFinancials(o, feeRulesMap = new Map(), feeLinesByOrder = ne
     };
   }
 
-  const rule = resolveFeeRule(feeRulesMap, o.market, 'all');
+  const rule = resolveFeeRule(feeRulesMap, o.market, o.cat || o.category || 'all');
   const total = round2(Number(o.total || 0));
   const shipFee = round2(Number(o.ship_fee || 0));
   const cogs = round2(Number(o.cost_total || 0));
@@ -530,6 +530,36 @@ function computeWindowPnl(orders, feeRulesMap, feeLinesByOrder, expenses, { from
   };
 }
 
+const CAIRO_TZ = 'Africa/Cairo';
+const cairoPartsFmt = new Intl.DateTimeFormat('en-US', {
+  timeZone: CAIRO_TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23'
+});
+
+function getCairoDateParts(ms) {
+  const map = {};
+  for (const p of cairoPartsFmt.formatToParts(new Date(ms))) {
+    if (p.type !== 'literal') map[p.type] = Number(p.value);
+  }
+  return map;
+}
+
+function cairoMidnightUtcMs(year, month1, day) {
+  const guess = Date.UTC(year, month1 - 1, day, 0, 0, 0);
+  const offsetAt = (utcMs) => {
+    const p = getCairoDateParts(utcMs);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - utcMs;
+  };
+  const candidate = guess - offsetAt(guess);
+  return guess - offsetAt(candidate);
+}
+
 /**
  * حساب لوحة ربحية المتجر الكاملة (Sellerboard-Grade P&L) لفترات متعددة وجدول ربحية المنتجات
  */
@@ -540,14 +570,14 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
 
   const expenses = q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC').all(userId);
 
-  // نافذة مرجعية تغطي 120 يومًا على الأقل أو النطاق المطلوب
-  const nowDate = new Date(nowMs);
-  const startOfToday = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate());
-  const startOfYesterday = startOfToday - DAY_MS;
-  const endOfToday = startOfToday + DAY_MS;
-  const startOfLast7d = endOfToday - 7 * DAY_MS;
-  const startOfThisMonth = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
-  const startOfLastMonth = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() - 1, 1);
+  // تقسيم الفترات اليومية والشهرية بتوقيت القاهرة (Africa/Cairo) مع مراعاة التوقيت الصيفي
+  const cp = getCairoDateParts(nowMs);
+  const startOfToday = cairoMidnightUtcMs(cp.year, cp.month, cp.day);
+  const startOfYesterday = cairoMidnightUtcMs(cp.year, cp.month, cp.day - 1);
+  const endOfToday = cairoMidnightUtcMs(cp.year, cp.month, cp.day + 1);
+  const startOfLast7d = cairoMidnightUtcMs(cp.year, cp.month, cp.day - 6);
+  const startOfThisMonth = cairoMidnightUtcMs(cp.year, cp.month, 1);
+  const startOfLastMonth = cairoMidnightUtcMs(cp.year, cp.month - 1, 1);
 
   let customFromMs = null;
   let customToMs = null;
@@ -562,18 +592,52 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
   }
 
   const earliestMs = Math.min(startOfLastMonth, startOfLast7d, customFromMs ?? startOfLastMonth);
-  const orders = q(`SELECT * FROM orders
+  const earliestIso = new Date(earliestMs - DAY_MS).toISOString();
+  const rawOrders = q(`SELECT * FROM orders
     WHERE user_id = ? AND created_at >= ?
     ORDER BY created_at DESC, id DESC`)
-    .all(userId, new Date(earliestMs - DAY_MS).toISOString());
+    .all(userId, earliestIso);
 
-  const feeLinesRows = q('SELECT * FROM order_fee_lines WHERE user_id = ?').all(userId);
+  const feeLinesRows = q(`SELECT fl.* FROM order_fee_lines fl
+    INNER JOIN orders o ON o.id = fl.order_id
+    WHERE fl.user_id = ? AND o.user_id = ? AND o.created_at >= ?`).all(userId, userId, earliestIso);
   const feeLinesByOrder = new Map();
   for (const fl of feeLinesRows) {
     if (!fl.order_id) continue;
     if (!feeLinesByOrder.has(fl.order_id)) feeLinesByOrder.set(fl.order_id, []);
     feeLinesByOrder.get(fl.order_id).push(fl);
   }
+
+  const prodRows = q('SELECT id, sku, name, cat, price, cost, packaging_cost, cost_is_estimated, stock FROM products WHERE user_id = ?').all(userId);
+  const prodMap = new Map(prodRows.map((p) => [p.id, p]));
+
+  const allOrderItems = q(`SELECT oi.order_id, oi.product_id, oi.name, oi.qty, oi.price, oi.cost
+    FROM order_items oi
+    INNER JOIN orders o ON o.id = oi.order_id
+    WHERE o.user_id = ? AND o.created_at >= ?`).all(userId, earliestIso);
+  const itemsByOrder = new Map();
+  for (const it of allOrderItems) {
+    if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
+    itemsByOrder.get(it.order_id).push(it);
+  }
+
+  const orders = rawOrders.map((o) => {
+    if (o.cat) return o;
+    const items = itemsByOrder.get(o.id);
+    if (!items || !items.length) return o;
+    let bestCat = 'all';
+    let bestVal = -1;
+    for (const it of items) {
+      const cat = it.product_id ? prodMap.get(it.product_id)?.cat : '';
+      if (!cat) continue;
+      const val = Math.max(0, Number(it.price || 0) * Number(it.qty || 1));
+      if (val > bestVal) {
+        bestVal = val;
+        bestCat = cat;
+      }
+    }
+    return bestCat !== 'all' ? { ...o, cat: bestCat } : o;
+  });
 
   const periods = {
     today: computeWindowPnl(orders, feeRulesMap, feeLinesByOrder, expenses, { fromMs: startOfToday, toMs: endOfToday, market: mkt, label: 'اليوم' }),
@@ -593,8 +657,6 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
   });
 
   // جدول ربحية المنتجات خلال الفترة المختارة (activeFromMs .. activeToMs)
-  const prodRows = q('SELECT id, sku, name, cat, price, cost, packaging_cost, cost_is_estimated, stock FROM products WHERE user_id = ?').all(userId);
-  const prodMap = new Map(prodRows.map((p) => [p.id, p]));
   const perProd = new Map();
 
   const activeOrders = orders.filter((o) => {
@@ -602,7 +664,6 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
     return Number.isFinite(ts) && ts >= activeFromMs && ts < activeToMs && (mkt === 'all' || o.market === mkt) && o.status !== 4 && o.approval_status !== 'rejected';
   });
 
-  const orderItemsStmt = q('SELECT product_id, name, qty, price, cost FROM order_items WHERE order_id = ?');
   const recentOrderSummaries = [];
 
   for (const o of activeOrders) {
@@ -625,7 +686,7 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
       });
     }
 
-    const items = orderItemsStmt.all(o.id);
+    const items = itemsByOrder.get(o.id) || [];
     if (!items.length) continue;
     const totalLineVal = items.reduce((s, it) => s + Math.max(0, Number(it.price || 0) * Number(it.qty || 1)), 0) || 1;
     const orderFeesTotal = fin.marketplaceCommissions + fin.shippingAndFulfillmentFees + fin.rtoShippingLoss + fin.vat + fin.adSpend + fin.otherFees + fin.packagingCost;

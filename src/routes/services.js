@@ -9,6 +9,16 @@ const genRef = (prefix) => `${prefix}-${new Date().getFullYear()}-${crypto.rando
 module.exports = (r, app) => {
   const { q, cfg, limiter, notify } = app;
 
+  const noDemo = (u) => {
+    if (u && u.is_demo) throw new HttpError(403, 'هذه الميزة متاحة للحسابات المسجّلة فقط', { code: 'DEMO_RESTRICTED' });
+  };
+  const notifyOwners = (type, title, message, link) => {
+    try {
+      const owners = q("SELECT id FROM users WHERE role = 'owner' AND status = 'active'").all();
+      for (const owner of owners) notify(owner.id, type, title, message, link);
+    } catch (_) {}
+  };
+
   // حجز استشارة نمو أو طلب تفعيل خدمة من الصفحة العامة (بدون تسجيل دخول)
   r.post('/api/consultations', async ({ body, ip }) => {
     if (!limiter.hit(`consult:${ip}`, 10, 600_000)) {
@@ -32,6 +42,13 @@ module.exports = (r, app) => {
       VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)
     `).run(refCode, svc.key, svc.title, name, contactPhone, storeName, platforms, monthlyOrders, notes, now);
 
+    notifyOwners(
+      'info',
+      `طلب استشارة جديد: ${svc.short} (${refCode})`,
+      `من ${name}${storeName ? ` — ${storeName}` : ''} (${contactPhone})`,
+      '#/owner'
+    );
+
     return {
       ok: true,
       request: q('SELECT * FROM service_requests WHERE id = ?').get(info.lastInsertRowid)
@@ -49,6 +66,7 @@ module.exports = (r, app) => {
 
   // تقديم طلب خدمة إدارة حساب أو PPC أو A+ من داخل لوحة التحكم
   r.post('/api/services/requests', ({ user, body }) => {
+    noDemo(user);
     if (!limiter.hit(`svc:${user.id}`, 12, 600_000)) {
       throw new HttpError(429, 'طلبات كثيرة، انتظر قليلًا قبل إرسال طلب جديد');
     }

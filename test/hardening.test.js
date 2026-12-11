@@ -457,9 +457,9 @@ describe('Hardening Suite: Security, Database, Backend & Business Logic', () => 
   });
 
   it('prioritizes configured GEMINI_MODEL first with official fallback models in src/ai.js', () => {
-    const custom = resolveModelCandidates('gemini-3.1-flash-lite', { search: false });
-    assert.equal(custom[0].model, 'gemini-3.1-flash-lite');
-    assert.equal(custom.some((c) => c.model === 'gemini-4-hydrogen'), true);
+    const custom = resolveModelCandidates('gemini-2.5-flash-lite', { search: false });
+    assert.equal(custom[0].model, 'gemini-2.5-flash-lite');
+    assert.equal(custom.some((c) => c.model === 'gemini-2.5-pro'), true);
     assert.equal(new Set(custom.map((c) => c.model)).size, custom.length);
 
     const def = resolveModelCandidates('', { search: false });

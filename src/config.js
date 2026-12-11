@@ -11,6 +11,17 @@ try { process.loadEnvFile(path.join(ROOT, '.env')); } catch { /* ملف .env ا�
 
 const flag = (v, dflt) => (v === undefined || v === '' ? dflt : ['1', 'true', 'yes'].includes(String(v).toLowerCase()));
 
+const AI_STUDIO_URL_RE = /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
+const AI_STUDIO_SVC_RE = /^ais-(dev|pre)-[a-z0-9-]+$/i;
+
+function detectAiStudioHost(rawAppUrl, rawKService, { urlExplicit = false } = {}) {
+  const url = String(rawAppUrl || '').trim().replace(/\/+$/, '');
+  const svc = String(rawKService || '').trim();
+  if (AI_STUDIO_URL_RE.test(url)) return true;
+  if (urlExplicit) return false;
+  return !url && AI_STUDIO_SVC_RE.test(svc);
+}
+
 function isLocalUrl(rawUrl) {
   if (!rawUrl) return true;
   try {
@@ -35,7 +46,8 @@ function loadOrCreateSecretsFile(dataDir, filename = '.dev-secrets.json') {
       if (
         parsed &&
         typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32 &&
-        typeof parsed.dataEncryptionKey === 'string' && parsed.dataEncryptionKey.length >= 32
+        typeof parsed.dataEncryptionKey === 'string' && parsed.dataEncryptionKey.length >= 32 &&
+        parsed.sessionSecret !== parsed.dataEncryptionKey
       ) {
         return parsed;
       }
@@ -62,9 +74,9 @@ function loadOrCreateDevSecrets(dataDir) {
 
 /**
  * يجهّز إعدادات التشغيل الآمنة عند إقلاع server.js داخل الحاويات (مثل AI Studio و Cloud Run):
- * - يضمن وجود مجلد بيانات قابل للكتابة (مع بديل تلقائي في os.tmpdir() إذا كان المسار الافتراضي للقراءة فقط).
- * - يولّد مفاتيح تشغيل عشوائية مؤقتة (384-bit) تلقائيًا داخل بيئة Cloud Run / AI Studio عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY
- *   لتفادي تعطل الإقلاع، بينما يفرض الإغلاق الآمن (Fail-Closed) عند تفعيل REQUIRE_EXPLICIT_SECRETS=1 أو ALLOW_EPHEMERAL_SECRETS=0.
+ * - يضمن وجود مجلد بيانات قابل للكتابة (مع بديل تلقائي خاص بالمستخدم في os.tmpdir() بصلاحيات 0700 إذا كان المسار الافتراضي للقراءة فقط).
+ * - يولّد مفاتيح تشغيل عشوائية مؤقتة (384-bit) تلقائيًا داخل بيئة AI Studio فقط عند غياب SESSION_SECRET أو DATA_ENCRYPTION_KEY،
+ *   بينما يفرض الإغلاق الآمن (Fail-Closed) على Cloud Run العام ما لم يُضبط ALLOW_EPHEMERAL_SECRETS=1 صراحةً (ويُغلَب دائمًا بـ REQUIRE_EXPLICIT_SECRETS=1).
  */
 function resolveServerRuntimeOverrides(env = process.env) {
   const overrides = {};
@@ -75,8 +87,10 @@ function resolveServerRuntimeOverrides(env = process.env) {
     fs.mkdirSync(requestedDir, { recursive: true, mode: 0o700 });
     fs.accessSync(requestedDir, fs.constants.W_OK);
   } catch {
-    const fallbackDir = path.join(os.tmpdir(), 'orderflow-data');
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'u';
+    const fallbackDir = path.join(os.tmpdir(), `orderflow-data-${uid}`);
     fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(fallbackDir, 0o700); } catch { /* ignore */ }
     effectiveDir = fallbackDir;
     overrides.dataDir = fallbackDir;
     if (!env.DB_FILE && !env.DB_PATH) {
@@ -85,12 +99,11 @@ function resolveServerRuntimeOverrides(env = process.env) {
     console.warn(`[config] تحذير: مجلد البيانات (${requestedDir}) غير قابل للكتابة — تم التحويل تلقائيًا إلى ${fallbackDir}`);
   }
 
-  const rawAppUrl = String(env.APP_URL || '').trim();
+  const rawAppUrl = String(env.APP_URL || '').trim().replace(/\/+$/, '');
   const rawKService = String(env.K_SERVICE || '').trim();
-  const isAiStudioHost = /^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl) || /^ais-(dev|pre)-/i.test(rawKService);
-  const isCloudRun = Boolean(rawKService);
+  const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService);
   const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
-  const defaultAllowEphemeral = isAiStudioHost || isCloudRun;
+  const defaultAllowEphemeral = isAiStudioHost;
   const allowEphemeral = flag(env.ALLOW_EPHEMERAL_SECRETS, defaultAllowEphemeral) && !requireExplicit;
   const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
   const hasValidEnc = Boolean(env.DATA_ENCRYPTION_KEY && String(env.DATA_ENCRYPTION_KEY).length >= 32);
@@ -121,11 +134,8 @@ function load(o = {}) {
 
   const rawAppUrl = String(o.appUrl !== undefined ? o.appUrl : (e.APP_URL || '')).trim().replace(/\/+$/, '');
   const rawKService = String(o.kService !== undefined ? o.kService : (e.K_SERVICE || '')).trim();
-  const isAiStudioHost = o.appUrl !== undefined
-    ? /^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl)
-    : (/^https:\/\/ais-(dev|pre)-/i.test(rawAppUrl) || /^ais-(dev|pre)-/i.test(rawKService));
-  const explicitStrictProd = o.production === true || o.nodeEnv === 'production';
-  const isAiStudioPreview = isAiStudioHost && !explicitStrictProd;
+  const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService, { urlExplicit: o.appUrl !== undefined });
+  const isAiStudioPreview = isAiStudioHost && !production;
   const allowInsecureDev = flag(o.allowInsecureDev ?? e.ALLOW_INSECURE_DEV, false);
   const allowDevDefaultOwner = flag(o.allowDevDefaultOwner ?? e.ALLOW_DEV_DEFAULT_OWNER, isAiStudioPreview);
 
@@ -134,7 +144,7 @@ function load(o = {}) {
   const deployed = Boolean((production && !isAiStudioPreview) || nonLocalAppUrl || hasDeployedKService);
   const enforcedProd = deployed && !allowInsecureDev;
 
-  const allowIframe = flag(o.allowIframe ?? e.ALLOW_IFRAME, isAiStudioPreview);
+  const allowIframe = flag(o.allowIframe ?? e.ALLOW_IFRAME, isAiStudioHost);
   const hasExplicitDataDir = Boolean(o.dataDir || e.DATA_DIR);
   const dataDir = path.resolve(o.dataDir || e.DATA_DIR || path.join(ROOT, 'data'));
   const dbFile = o.dbFile || e.DB_FILE || e.DB_PATH || path.join(dataDir, 'omniarab.db');
@@ -154,6 +164,9 @@ function load(o = {}) {
     }
     if (!rawDataEncKey || String(rawDataEncKey).length < 32) {
       throw new Error('[security] لا يمكن تشغيل الخادم في بيئة الإنتاج/النشر: متغير DATA_ENCRYPTION_KEY غير مضبوط أو أقل من 32 حرفًا.');
+    }
+    if (String(rawSessionSecret) === String(rawDataEncKey)) {
+      throw new Error('[security] لا يمكن تشغيل الخادم في بيئة الإنتاج/النشر: يجب أن يكون DATA_ENCRYPTION_KEY مختلفًا عن SESSION_SECRET.');
     }
   }
 
@@ -183,12 +196,12 @@ function load(o = {}) {
     }
   }
 
-  const ownerEmail = String(
-    o.ownerEmail ?? e.OWNER_EMAIL ?? e.ADMIN_EMAIL ?? (useDefaultDevOwner ? 'owner@orderflow.eg' : '')
-  ).trim().toLowerCase();
-  const ownerPhone = String(
-    o.ownerPhone ?? o.adminPhone ?? e.OWNER_PHONE ?? e.ADMIN_PHONE ?? (useDefaultDevOwner ? '01099990000' : '')
-  ).trim();
+  const explicitOwnerEmailRaw = String(o.ownerEmail ?? e.OWNER_EMAIL ?? e.ADMIN_EMAIL ?? '').trim();
+  const explicitOwnerPhoneRaw = String(o.ownerPhone ?? o.adminPhone ?? e.OWNER_PHONE ?? e.ADMIN_PHONE ?? '').trim();
+  const hasExplicitOwnerEmail = Boolean(explicitOwnerEmailRaw);
+  const hasExplicitOwnerPhone = Boolean(explicitOwnerPhoneRaw);
+  const ownerEmail = (explicitOwnerEmailRaw || (useDefaultDevOwner ? 'owner@orderflow.eg' : '')).toLowerCase();
+  const ownerPhone = explicitOwnerPhoneRaw || (useDefaultDevOwner ? '01099990000' : '');
 
   // حساب مشرف افتراضي لبيئة المعاينة فقط (أو عبر MODERATOR_* صراحةً) — لا يُنشأ في الإنتاج أو اختبارات :memory:
   const useDefaultDevModerator = useDefaultDevOwner && dbFile !== ':memory:' && explicitOwnerPass === undefined;
@@ -253,6 +266,7 @@ function load(o = {}) {
     secureCookie: flag(o.secureCookie ?? e.COOKIE_SECURE, isHttps),
     hsts: enforcedProd,
     allowIframe,
+    isAiStudioHost,
     trustProxy,
     trustProxyHops,
     geminiKey: o.geminiKey ?? e.GEMINI_API_KEY ?? '',
@@ -261,6 +275,8 @@ function load(o = {}) {
     ownerName: String(o.ownerName ?? e.OWNER_NAME ?? 'مالك منصة OrderFlow').trim(),
     ownerEmail,
     ownerPhone,
+    hasExplicitOwnerEmail,
+    hasExplicitOwnerPhone,
     ownerPassword,
     ownerForceReset: flag(o.ownerForceReset ?? e.OWNER_FORCE_RESET, false),
     moderatorName,

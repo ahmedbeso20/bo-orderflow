@@ -42,7 +42,8 @@ function verifyKashierWebhookSignature({ payload, signature, apiKey }) {
   if (!Array.isArray(data.signatureKeys)) return false;
   const keySet = new Set(data.signatureKeys.map((k) => String(k || '').trim()));
   const hasOrderKey = keySet.has('merchantOrderId') || keySet.has('orderId');
-  if (!keySet.has('amount') || !keySet.has('currency') || !keySet.has('status') || !hasOrderKey) {
+  const hasStatusKey = keySet.has('status') || keySet.has('paymentStatus');
+  if (!keySet.has('amount') || !keySet.has('currency') || !hasOrderKey || !hasStatusKey) {
     return false;
   }
   const expected = buildSignature(data, data.signatureKeys, apiKey);
@@ -144,7 +145,11 @@ module.exports = function createKashier(cfg) {
         throw new HttpError(401, 'توقيع خطاف كاشير غير صالح');
       }
       const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
-      const rawStatus = String(data.status || data.paymentStatus || '').toUpperCase();
+      const keySet = new Set(data.signatureKeys.map((k) => String(k || '').trim()));
+      const signedOrderId = keySet.has('merchantOrderId') ? data.merchantOrderId : data.orderId;
+      const signedStatus = keySet.has('status') ? data.status : data.paymentStatus;
+      const txRef = String(signedOrderId ?? '').trim();
+      const rawStatus = String(signedStatus ?? '').trim().toUpperCase();
       const status = PAID_STATUS.has(rawStatus)
         ? 'paid'
         : FAILED_STATUS.has(rawStatus)
@@ -152,13 +157,17 @@ module.exports = function createKashier(cfg) {
           : CANCELLED_STATUS.has(rawStatus)
             ? 'cancelled'
             : 'ignore';
+      const explicitEventId = String(data.transactionId || data.kashierOrderId || '').trim();
+      const eventId = explicitEventId || crypto.createHash('sha256')
+        .update(`kashier:${txRef}:${rawStatus}:${data.amount}:${data.currency}`)
+        .digest('hex');
       return {
-        eventId: String(data.transactionId || data.kashierOrderId || payload.event || ''),
-        txRef: String(data.merchantOrderId || data.orderId || ''),
+        eventId,
+        txRef,
         providerRef: String(data.kashierOrderId || data.transactionId || ''),
         status,
         amount: Number(data.amount),
-        currency: String(data.currency || 'EGP').toUpperCase()
+        currency: String(data.currency || '').trim().toUpperCase()
       };
     },
 
@@ -171,7 +180,9 @@ module.exports = function createKashier(cfg) {
       const url = `${base}/v2/orders/${encodeURIComponent(txRef)}?merchantId=${encodeURIComponent(merchantId)}`;
       const res = await fetchFn(url, {
         method: 'GET',
-        headers: { Authorization: apiKey, Accept: 'application/json' }
+        headers: { Authorization: apiKey, Accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000)
       });
       if (!res || !res.ok) return null;
       const body = await res.json().catch(() => null);
@@ -191,7 +202,7 @@ module.exports = function createKashier(cfg) {
         providerRef: String(data.kashierOrderId || data.transactionId || txRef),
         eventId: `reconcile:${txRef}:${rawStatus}`,
         amount: Number(data.amount ?? data.totalAuthorizedAmount),
-        currency: String(data.currency || 'EGP').toUpperCase()
+        currency: String(data.currency || '').trim().toUpperCase()
       };
     }
   };

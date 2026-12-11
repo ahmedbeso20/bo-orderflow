@@ -1,4 +1,6 @@
 'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
 const crypto = require('node:crypto');
 const {
   hashPassword, verifyPassword, needsPasswordRehash, verifyTotpCode,
@@ -19,6 +21,41 @@ module.exports = (r, app) => {
   const dummyHash = hashPassword(crypto.randomBytes(12).toString('hex'));
   const otpKey = deriveSubkey(cfg.secret, 'phone-otp-hmac-v1', 32);
 
+  const cleanupUploadFilesForUsers = (userIds) => {
+    const ids = (Array.isArray(userIds) ? userIds : [userIds]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length) return;
+    if (typeof app.deleteUserUploadFiles === 'function') {
+      try { app.deleteUserUploadFiles(ids); return; } catch (_) {}
+    }
+    try {
+      const uploadsDir = path.resolve(cfg.uploadsDir);
+      const phs = ids.map(() => '?').join(',');
+      const rows = q(`SELECT filename FROM user_uploads WHERE user_id IN (${phs})`).all(...ids);
+      for (const row of rows) {
+        const name = String(row.filename || '');
+        if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) continue;
+        const full = path.resolve(uploadsDir, name);
+        if (full.startsWith(uploadsDir + path.sep)) {
+          try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  };
+
+  const notifyOwners = (type, title, message, link) => {
+    try {
+      const owners = q("SELECT id FROM users WHERE role = 'owner' AND status = 'active'").all();
+      for (const owner of owners) notify(owner.id, type, title, message, link);
+    } catch (_) {}
+  };
+
+  const clearOauthStateCookie = (res) => {
+    const existing = res.getHeader('Set-Cookie');
+    const secure = cfg.secureCookie ? '; Secure' : '';
+    const clearOauth = `of_amz_state=; Path=/api/integrations/amazon/oauth; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+    res.setHeader('Set-Cookie', Array.isArray(existing) ? [...existing, clearOauth] : [existing, clearOauth].filter(Boolean));
+  };
+
   const issueOneTimeToken = (userId, type, ttlMs, target = '') => {
     const rawToken = crypto.randomBytes(24).toString('hex');
     const tokenHash = sha256(rawToken);
@@ -37,7 +74,8 @@ module.exports = (r, app) => {
       throw bad('الرمز غير صالح أو منتهي الصلاحية');
     }
     if (typeof validateFn === 'function') validateFn(row);
-    q('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso(), row.id);
+    const upd = q('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), row.id);
+    if (upd.changes !== 1) throw bad('الرمز غير صالح أو منتهي الصلاحية');
     return row;
   };
 
@@ -77,7 +115,7 @@ module.exports = (r, app) => {
     return { code, expiresAt };
   };
 
-  const verifyPhoneOtp = (phoneNum, rawCode, expectedUserId = null) => {
+  const verifyPhoneOtp = (phoneNum, rawCode, expectedUserId = null, validateFn = null) => {
     const codeStr = latin(clean(rawCode)).replace(/\s+/g, '');
     if (!/^\d{6}$/.test(codeStr)) throw new HttpError(401, 'رمز التحقق يجب أن يتكون من ٦ أرقام');
     const row = expectedUserId
@@ -113,7 +151,9 @@ module.exports = (r, app) => {
       }
       throw new HttpError(401, 'رمز التحقق غير صحيح');
     }
-    q('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso(), row.id);
+    if (typeof validateFn === 'function') validateFn(row);
+    const upd = q('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), row.id);
+    if (upd.changes !== 1) throw new HttpError(401, 'رمز التحقق غير صالح أو منتهي الصلاحية');
     return row;
   };
 
@@ -134,23 +174,23 @@ module.exports = (r, app) => {
     const secret = cipher.decrypt(u.totp_secret_enc);
     const step = verifyTotpCode(secret, rawInput);
     if (step) {
-      const lastStep = Number(u.totp_last_step || 0);
-      if (step <= lastStep) {
+      const upd = q('UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?').run(step, u.id, step);
+      if (upd.changes !== 1) {
         try { logAudit(u.id, 'security.2fa_replay', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
         throw new HttpError(401, 'تم استخدام رمز المصادقة الثنائية هذا بالفعل؛ انتظر الرمز التالي.', { code: 'REPLAY_2FA' });
       }
-      q('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, u.id);
       limiter.reset(`2fa-user:${u.id}`);
       return { ok: true, usedRecovery: false };
     }
 
-    // التحقق من أكواد الاسترداد ذات الاستخدام الواحد
+    // التحقق من أكواد الاسترداد ذات الاستخدام الواحد (تحديث ذرّي لمنع إعادة التشغيل المتزامنة)
     const normalizedRecovery = normalizeRecoveryCode(rawInput);
     if (normalizedRecovery.length >= 8) {
       const recoveryRows = q('SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').all(u.id);
       for (const rec of recoveryRows) {
         if (await verifyPassword(normalizedRecovery, rec.code_hash)) {
-          q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ?').run(nowIso(), rec.id);
+          const upd = q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), rec.id);
+          if (upd.changes !== 1) continue;
           limiter.reset(`2fa-user:${u.id}`);
           try { logAudit(u.id, 'security.2fa_recovery_used', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
           return { ok: true, usedRecovery: true };
@@ -424,7 +464,8 @@ module.exports = (r, app) => {
     try { ident = byMail ? email(raw) : phone(raw); } catch { ident = null; }
     let devToken = undefined;
     let devOtp = undefined;
-    let method = byMail ? 'email' : 'sms';
+    // إبقاء method ثابتًا بناءً على صيغة الإدخال فقط لمنع تعداد أرقام الموبايل أو كشف وجود بريد مرتبط
+    const method = (Boolean(body.viaSms) || !byMail) ? 'sms' : 'email';
 
     if (body.viaSms && (!sms || !sms.configured)) {
       throw new HttpError(400, 'خدمة استعادة كلمة المرور عبر SMS غير مفعّلة حاليًا؛ يرجى استخدام البريد الإلكتروني.');
@@ -433,12 +474,21 @@ module.exports = (r, app) => {
     if (ident) {
       const u = q(`SELECT * FROM users WHERE ${byMail ? 'email' : 'phone'} = ? AND is_demo = 0`).get(ident);
       // نمنع استعادة كلمة المرور العامة لحسابات المالك والمشرفين (دون كشف وجود الحساب)
-      if (u && u.status === 'active' && u.role === 'client') {
+      if (u && u.status === 'active' && u.role === 'client' && limiter.hit(`forgot-id:${u.id}`, 5, 3600_000)) {
         const useSms = Boolean(body.viaSms) || (!byMail && !u.email);
+        const trySendOtp = async () => {
+          try {
+            const out = await issuePhoneOtp(u.id, u.phone, 'رمز استعادة كلمة مرورك في OrderFlow');
+            if (!cfg.enforcedProd) devOtp = out.code;
+          } catch (err) {
+            if (err && (err.extra?.code === 'OTP_COOLDOWN' || err.extra?.code === 'OTP_DAILY_LIMIT')) {
+              return; // ابتلاع خطأ التهدئة ضمن الرد العام لمنع تعداد الحسابات
+            }
+            throw err;
+          }
+        };
         if (useSms && u.phone && sms && sms.configured) {
-          const out = await issuePhoneOtp(u.id, u.phone, 'رمز استعادة كلمة مرورك في OrderFlow');
-          method = 'sms';
-          if (!cfg.enforcedProd) devOtp = out.code;
+          await trySendOtp();
         } else if (u.email) {
           const { token } = issueOneTimeToken(u.id, 'reset_password', 30 * 60_000, u.email);
           await mailer.send({
@@ -449,12 +499,9 @@ module.exports = (r, app) => {
             url: app.appUrlPath(`/reset-password?token=${token}`),
             text: `رمز إعادة تعيين كلمة المرور لحسابك في OrderFlow (صالح لمدة ٣٠ دقيقة): ${token}`
           });
-          method = 'email';
           if (!cfg.enforcedProd) devToken = token;
         } else if (u.phone && sms && sms.configured) {
-          const out = await issuePhoneOtp(u.id, u.phone, 'رمز استعادة كلمة مرورك في OrderFlow');
-          method = 'sms';
-          if (!cfg.enforcedProd) devOtp = out.code;
+          await trySendOtp();
         }
       }
     }
@@ -462,7 +509,7 @@ module.exports = (r, app) => {
       ok: true,
       method,
       message: method === 'sms'
-        ? 'إذا كان رقم الموبايل مسجّلًا ونشطًا لدينا، فقد أرسلنا رمز تحقق مكوّن من ٦ أرقام عبر SMS.'
+        ? 'إذا كان رقم الموبايل مسجّلًا ونشطًا لدينا، فقد أرسلنا تعليمات أو رمز استعادة كلمة المرور.'
         : 'إذا كان الحساب مسجّلًا ونشطًا لدينا، فقد أرسلنا رمز ورابط إعادة تعيين كلمة المرور.',
       ...(devToken ? { devToken } : {}),
       ...(devOtp ? { devOtp } : {})
@@ -472,10 +519,13 @@ module.exports = (r, app) => {
   // استعادة كلمة المرور عبر رمز البريد الإلكتروني
   r.post('/api/auth/reset-password', async ({ body, res, ip }) => {
     if (!limiter.hit(`reset-ip:${ip}`, 15, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
-    const tokenRow = consumeOneTimeToken(body.token, 'reset_password');
-    const u = q('SELECT * FROM users WHERE id = ?').get(tokenRow.user_id);
-    if (!u || u.status !== 'active' || u.role !== 'client') throw new HttpError(403, 'الحساب غير متاح');
-    const nextPw = password(body.password, u.phone);
+    let u;
+    let nextPw;
+    consumeOneTimeToken(body.token, 'reset_password', (row) => {
+      u = q('SELECT * FROM users WHERE id = ?').get(row.user_id);
+      if (!u || u.status !== 'active' || u.role !== 'client') throw new HttpError(403, 'الحساب غير متاح');
+      nextPw = password(body.password, u.phone);
+    });
     const hash = await hashPassword(nextPw);
     q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, u.id);
     const fresh = q('SELECT * FROM users WHERE id = ?').get(u.id);
@@ -500,10 +550,13 @@ module.exports = (r, app) => {
   r.post('/api/auth/reset-password/otp', async ({ body, res, ip }) => {
     if (!limiter.hit(`reset-otp-ip:${ip}`, 15, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
     const ph = phone(body.phone);
-    const otpRow = verifyPhoneOtp(ph, body.code || body.otp);
-    const u = q('SELECT * FROM users WHERE id = ? AND is_demo = 0').get(otpRow.user_id);
-    if (!u || u.status !== 'active' || u.role !== 'client') throw new HttpError(403, 'الحساب غير متاح');
-    const nextPw = password(body.password, u.phone);
+    let u;
+    let nextPw;
+    verifyPhoneOtp(ph, body.code || body.otp, null, (row) => {
+      u = q('SELECT * FROM users WHERE id = ? AND is_demo = 0').get(row.user_id);
+      if (!u || u.status !== 'active' || u.role !== 'client') throw new HttpError(403, 'الحساب غير متاح');
+      nextPw = password(body.password, u.phone);
+    });
     const hash = await hashPassword(nextPw);
     const now = nowIso();
     q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1, phone_verified_at = COALESCE(phone_verified_at, ?) WHERE id = ?')
@@ -526,7 +579,10 @@ module.exports = (r, app) => {
     return { ok: true, me: model.meOf(fresh), redirectTo: getLoginRedirect(fresh) };
   }, { auth: false });
 
-  r.post('/api/auth/verify-email', ({ body }) => {
+  r.post('/api/auth/verify-email', ({ body, ip }) => {
+    if (!limiter.hit(`verify-email:${ip}`, 30, 900_000)) {
+      throw new HttpError(429, 'محاولات كثيرة، حاول لاحقًا', { code: 'RATE_LIMITED' });
+    }
     const tokenRow = consumeOneTimeToken(body.token, 'verify_email', (row) => {
       const u = q('SELECT id, email FROM users WHERE id = ?').get(row.user_id);
       if (!row.target || !u || !u.email || u.email.toLowerCase() !== row.target.toLowerCase()) {
@@ -537,6 +593,19 @@ module.exports = (r, app) => {
     q('UPDATE users SET email_verified_at = ? WHERE id = ?').run(now, tokenRow.user_id);
     notify(tokenRow.user_id, 'ok', 'تم توثيق بريدك الإلكتروني بنجاح ✓', 'شكراً لتأكيد بريدك الإلكتروني الرسمي على منصة OrderFlow.', '#/set');
     return { ok: true, verified: true, emailVerifiedAt: now };
+  }, { auth: false });
+
+  // حالة المنصة العامة غير الحساسة (للصفحات العامة وبانر الصيانة)
+  r.get('/api/public/status', () => {
+    const plat = getPlatformSettings();
+    return {
+      maintenanceNotice: plat.maintenance_notice || '',
+      registrationOpen: plat.registration_open !== '0',
+      supportEmail: plat.support_email || '',
+      supportPhone: plat.support_phone || '',
+      legalName: plat.platform_legal_name || '',
+      taxIdConfigured: Boolean(cfg.platformTaxId)
+    };
   }, { auth: false });
 
   // إعادة إرسال رابط توثيق البريد الإلكتروني (٣ مرات في الساعة كحد أقصى)
@@ -568,6 +637,7 @@ module.exports = (r, app) => {
     const message = text(body.message, 'الرسالة', { min: 5, max: 2000 });
     const info = q('INSERT INTO support_tickets (user_id, name, contact, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(user ? user.id : null, name, contact, subject, message, 'open', nowIso());
+    notifyOwners('info', `رسالة تواصل جديدة: ${subject}`, `من ${name} (${contact}): ${message.slice(0, 180)}`, '#/owner');
     await mailer.send({
       to: getPlatformSettings().support_email || 'support@orderflow.eg',
       subject: `[تواصل معنا] ${subject} — ${name}`,
@@ -584,7 +654,12 @@ module.exports = (r, app) => {
     const demoCount = q('SELECT COUNT(*) n FROM users WHERE is_demo = 1').get().n;
     if (demoCount >= cfg.maxDemos) {
       try {
-        q('DELETE FROM users WHERE is_demo = 1 AND id IN (SELECT id FROM users WHERE is_demo = 1 ORDER BY created_at ASC LIMIT 10)').run();
+        const evictIds = q('SELECT id FROM users WHERE is_demo = 1 ORDER BY created_at ASC LIMIT 10').all().map((row) => row.id);
+        if (evictIds.length) {
+          cleanupUploadFilesForUsers(evictIds);
+          const phs = evictIds.map(() => '?').join(',');
+          q(`DELETE FROM users WHERE is_demo = 1 AND id IN (${phs})`).run(...evictIds);
+        }
       } catch (_) {}
     }
     const id = tx(() => {
@@ -607,10 +682,7 @@ module.exports = (r, app) => {
     }
     session.clear(res);
     if (String(req.headers.cookie || '').includes('of_amz_state=')) {
-      const existing = res.getHeader('Set-Cookie');
-      const secure = cfg.secureCookie ? '; Secure' : '';
-      const clearOauth = `of_amz_state=; Path=/api/integrations/amazon/oauth; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
-      res.setHeader('Set-Cookie', Array.isArray(existing) ? [...existing, clearOauth] : [existing, clearOauth].filter(Boolean));
+      clearOauthStateCookie(res);
     }
     return { ok: true };
   }, { auth: false });
@@ -621,6 +693,7 @@ module.exports = (r, app) => {
       logAudit(user.id, 'security.logout_all', 'user', user.id, { role: user.role }, ip);
     }
     session.clear(res);
+    clearOauthStateCookie(res);
     return { ok: true };
   });
 

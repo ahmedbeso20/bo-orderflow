@@ -1,5 +1,7 @@
 'use strict';
 // واجهة المالك الوحيد (/api/owner/*): محمية بالكامل بـ requireOwner (404 لغير المالك)، وتدير المشرفين (بحد أقصى 3) والعملاء وإعدادات المنصة وسجل المراقبة
+const crypto = require('node:crypto');
+const path = require('node:path');
 const { hashPassword } = require('../auth');
 const {
   ROLES,
@@ -15,21 +17,29 @@ const { PLANS } = require('../domain');
 const { gemini } = require('../ai');
 
 const DAY_MS = 86400_000;
+const isNonDeliveryMailProvider = (p) => !p || p === 'none' || p === 'console' || p === 'memory';
+const sanitizeBackupRow = (b) => {
+  if (!b || typeof b !== 'object') return b;
+  const name = path.basename(String(b.filename || b.file || ''));
+  return { ...b, filename: name, file: name };
+};
 
 module.exports = (r, app) => {
-  const { q, tx, cfg, cipher, session, mailer, notify, logAudit, logPiiAccess, model, getPlatformSettings, setPlatformSetting } = app;
+  const { q, tx, cfg, cipher, limiter, session, mailer, notify, logAudit, logPiiAccess, model, getPlatformSettings, setPlatformSetting } = app;
   const dec = (v) => (cipher ? cipher.decrypt(v) : String(v || ''));
 
   const systemStatusOf = () => {
-    const backups = app.listBackups ? app.listBackups() : [];
+    const backups = app.listBackups ? app.listBackups().map(sanitizeBackupRow) : [];
     const lastBackup = backups[0] || null;
     const plat = getPlatformSettings();
     const unackSecurityEvents = q('SELECT COUNT(*) n FROM security_events WHERE acknowledged_at IS NULL').get().n;
     const s3Configured = Boolean(cfg.backupS3Endpoint && cfg.backupS3Bucket && cfg.backupS3AccessKey && cfg.backupS3Secret);
+    const mailProvider = mailer && mailer.activeProvider ? mailer.activeProvider : 'none';
+    const mailConfigured = Boolean(mailer && mailer.configured && !isNonDeliveryMailProvider(mailProvider));
     return {
       production: Boolean(cfg.enforcedProd),
-      mailConfigured: Boolean(mailer && mailer.configured),
-      mailProvider: mailer ? mailer.activeProvider : 'memory',
+      mailConfigured,
+      mailProvider,
       smsConfigured: Boolean(app.sms && app.sms.configured),
       smsProvider: app.sms ? app.sms.provider : 'none',
       paymentProvider: cfg.payments.provider || null,
@@ -40,7 +50,7 @@ module.exports = (r, app) => {
       s3Configured,
       backupEncryptionConfigured: Boolean(cfg.backupEncryptionKey && cfg.backupEncryptionKey.length >= 32),
       lastBackupAt: lastBackup ? lastBackup.createdAt : (plat.last_backup_at || null),
-      lastBackupFile: lastBackup ? (lastBackup.filename || lastBackup.file) : (plat.last_backup_file || null),
+      lastBackupFile: lastBackup ? lastBackup.filename : (plat.last_backup_file ? path.basename(String(plat.last_backup_file)) : null),
       lastBackupEncrypted: lastBackup ? Boolean(lastBackup.encrypted) : (plat.last_backup_encrypted === '1'),
       lastBackupUploadStatus: plat.last_backup_upload_status || (app.lastBackupUpload ? app.lastBackupUpload.status : (s3Configured ? 'pending' : 'local_only')),
       lastBackupUploadedAt: plat.last_backup_uploaded_at || (app.lastBackupUpload ? app.lastBackupUpload.uploadedAt : null) || null,
@@ -219,7 +229,7 @@ module.exports = (r, app) => {
     const fullName = text(body.fullName || body.name, 'اسم المشرف', { min: 2, max: 80 });
     const mail = email(body.email);
     if (!mail) throw bad('البريد الإلكتروني للمشرف مطلوب');
-    const ph = body.phone ? phone(body.phone) : `0109900${String(Date.now()).slice(-4)}`;
+    const ph = body.phone ? phone(body.phone) : `0109900${String(crypto.randomInt(1000, 10000))}`;
     const pw = password(body.password, ph, { minLength: 12 });
     const perms = normalizePermissions(body.permissions);
 
@@ -227,9 +237,20 @@ module.exports = (r, app) => {
     if (q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
 
     const hash = await hashPassword(pw);
-    const id = Number(q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, permissions, plan, created_at)
-      VALUES (?, ?, ?, ?, ?, 'moderator', 'active', ?, 'business', ?)`)
-      .run(ph, mail, hash, fullName, fullName, JSON.stringify(perms), nowIso()).lastInsertRowid);
+    const id = tx(() => {
+      const currentCount = q("SELECT COUNT(*) n FROM users WHERE role = 'moderator'").get().n;
+      assertModeratorLimit(currentCount, MAX_MODERATORS);
+      if (q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
+      if (q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
+      try {
+        return Number(q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, permissions, plan, created_at)
+          VALUES (?, ?, ?, ?, ?, 'moderator', 'active', ?, 'business', ?)`)
+          .run(ph, mail, hash, fullName, fullName, JSON.stringify(perms), nowIso()).lastInsertRowid);
+      } catch (e) {
+        if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'البريد الإلكتروني أو رقم الموبايل مستخدم بالفعل في حساب آخر');
+        throw e;
+      }
+    });
 
     logAudit(user.id, 'moderator.create', 'moderator', id, { fullName, email: mail, permissions: perms }, ip);
     return { ok: true, moderator: moderatorRowOf(findModeratorStrict(id)) };
@@ -279,6 +300,22 @@ module.exports = (r, app) => {
     q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, mod.id);
     logAudit(user.id, 'moderator.change_password', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
     return { ok: true, message: 'تم تحديث كلمة مرور المشرف وإبطال جلساته السابقة فورًا' };
+  }, { owner: true });
+
+  // إعادة تعيين المصادقة الثنائية لمشرف مقفل + إبطال جلساته لإلزامه بإعادة الإعداد عند الدخول التالي
+  r.post('/api/owner/moderators/:id/reset-2fa', ({ user, params, ip }) => {
+    const mod = findModeratorStrict(params.id);
+    tx(() => {
+      q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0, token_ver = token_ver + 1 WHERE id = ? AND role = 'moderator'")
+        .run(mod.id);
+      q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(mod.id);
+    });
+    logAudit(user.id, 'moderator.reset_2fa', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
+    return {
+      ok: true,
+      moderator: moderatorRowOf(findModeratorStrict(mod.id)),
+      message: 'تم إعادة تعيين المصادقة الثنائية للمشرف وإبطال جلساته الحالية؛ سيُطلب منه إعدادها مجددًا عند تسجيل الدخول.'
+    };
   }, { owner: true });
 
   // إيقاف مؤقت (مع الإبطال الفوري للجلسة) أو إعادة تفعيل المشرف
@@ -466,7 +503,7 @@ module.exports = (r, app) => {
   // 4. إعدادات المنصة العامة والنسخ الاحتياطي (حصريًا للمالك)
   r.get('/api/owner/settings', () => ({
     settings: getPlatformSettings(),
-    backups: app.listBackups ? app.listBackups() : [],
+    backups: app.listBackups ? app.listBackups().map(sanitizeBackupRow) : [],
     systemStatus: systemStatusOf()
   }), { owner: true });
 
@@ -511,7 +548,7 @@ module.exports = (r, app) => {
     });
     logAudit(user.id, 'platform.mail_test', 'mail', null, { to, provider: result.provider, delivered: result.delivered }, ip);
     return {
-      ok: Boolean(result.delivered || result.provider === 'memory'),
+      ok: Boolean(result.delivered || isNonDeliveryMailProvider(result.provider)),
       provider: result.provider,
       configured: mailer.configured,
       delivered: Boolean(result.delivered),
@@ -524,7 +561,7 @@ module.exports = (r, app) => {
     const plat = getPlatformSettings();
     const s3Configured = Boolean(cfg.backupS3Endpoint && cfg.backupS3Bucket && cfg.backupS3AccessKey && cfg.backupS3Secret);
     return {
-      backups: app.listBackups ? app.listBackups() : [],
+      backups: app.listBackups ? app.listBackups().map(sanitizeBackupRow) : [],
       keepCount: app.cfg.backupKeepCount || 7,
       s3Configured,
       backupEncryptionConfigured: Boolean(cfg.backupEncryptionKey && cfg.backupEncryptionKey.length >= 32),
@@ -537,9 +574,12 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   r.post('/api/owner/backup', ({ user, ip }) => {
-    const backup = app.createBackup();
-    const backups = app.listBackups();
-    logAudit(user.id, 'platform.backup_create', 'database', null, { file: backup.file, size: backup.size, encrypted: Boolean(backup.encrypted) }, ip);
+    if (limiter && !limiter.hit(`backup:${user.id}`, 10, 600_000)) {
+      throw new HttpError(429, 'طلبات النسخ الاحتياطي متكررة، انتظر ١٠ دقائق ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
+    }
+    const backup = sanitizeBackupRow(app.createBackup());
+    const backups = app.listBackups().map(sanitizeBackupRow);
+    logAudit(user.id, 'platform.backup_create', 'database', null, { file: backup.filename, size: backup.size, encrypted: Boolean(backup.encrypted) }, ip);
     return { ok: true, backup, backups, systemStatus: systemStatusOf() };
   }, { owner: true });
 
@@ -786,6 +826,62 @@ module.exports = (r, app) => {
     return { ok: true, payment: model.paymentOf(fresh) };
   }, { owner: true });
 
+  r.post('/api/owner/payments/:id/review', ({ user, params, body, ip }) => {
+    const id = integer(params.id, 'معرّف العملية', { min: 1 });
+    const decision = oneOf(body?.decision, ['approve', 'reject'], 'قرار المراجعة');
+    const note = text(body?.note || '', 'ملاحظة المراجعة', { max: 300, optional: true });
+    const now = nowIso();
+    const prevRow = tx(() => {
+      const row = q('SELECT * FROM plan_payments WHERE id = ?').get(id);
+      if (!row) throw new HttpError(404, 'عملية الدفع غير موجودة');
+      if (row.status !== 'pending' && row.status !== 'review') {
+        throw new HttpError(409, 'يمكن مراجعة العمليات المعلّقة أو قيد المراجعة فقط.');
+      }
+      if (decision === 'approve') {
+        const targetUser = q('SELECT * FROM users WHERE id = ?').get(row.user_id);
+        if (!targetUser) throw new HttpError(404, 'صاحب العملية غير موجود');
+        const days = row.cycle === 'yearly' ? 365 : 30;
+        const current = targetUser.plan === row.plan && targetUser.plan_expires_at ? Date.parse(targetUser.plan_expires_at) : 0;
+        const start = Math.max(Date.now(), current || 0);
+        const startIso = new Date(start).toISOString();
+        const endIso = new Date(start + days * DAY_MS).toISOString();
+        const nextReceiptNo = row.receipt_no || Number(q('SELECT COALESCE(MAX(receipt_no), 0) + 1 AS n FROM plan_payments').get().n);
+        const upd = q("UPDATE plan_payments SET status = 'paid', receipt_no = ?, period_start = ?, period_end = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'review')")
+          .run(nextReceiptNo, startIso, endIso, now, row.id);
+        if (upd.changes !== 1) throw new HttpError(409, 'تمت معالجة عملية الدفع بالفعل.');
+        q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ?, default_pay_method = ?, auto_renew = 0 WHERE id = ?')
+          .run(row.plan, row.cycle, endIso, row.method, row.user_id);
+      } else {
+        const upd = q("UPDATE plan_payments SET status = 'failed', updated_at = ? WHERE id = ? AND status IN ('pending', 'review')")
+          .run(now, row.id);
+        if (upd.changes !== 1) throw new HttpError(409, 'تمت معالجة عملية الدفع بالفعل.');
+        if (row.coupon) {
+          q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(row.coupon);
+        }
+      }
+      return row;
+    });
+
+    logAudit(user.id, decision === 'approve' ? 'payment.review_approve' : 'payment.review_reject', 'payment', prevRow.id, {
+      txRef: prevRow.tx_ref,
+      amount: prevRow.amount,
+      currency: prevRow.currency || 'EGP',
+      userId: prevRow.user_id,
+      previousStatus: prevRow.status,
+      decision,
+      note
+    }, ip);
+    notify(
+      prevRow.user_id,
+      decision === 'approve' ? 'ok' : 'warning',
+      decision === 'approve' ? `تمت الموافقة على عملية الدفع #${prevRow.tx_ref} وتفعيل الباقة ✓` : `لم يتم اعتماد عملية الدفع #${prevRow.tx_ref}`,
+      note || (decision === 'approve' ? 'تمت مراجعة الدفع وتفعيل اشتراكك بنجاح.' : 'يرجى مراجعة فريق الدعم أو إعادة المحاولة.'),
+      '#/pay'
+    );
+    const fresh = q('SELECT p.*, u.store_name, u.phone AS user_phone FROM plan_payments p JOIN users u ON u.id = p.user_id WHERE p.id = ?').get(prevRow.id);
+    return { ok: true, decision, payment: model.paymentOf(fresh) };
+  }, { owner: true });
+
   r.get('/api/owner/coupons', () => ({
     coupons: q('SELECT * FROM coupons ORDER BY id DESC').all().map(model.couponOf)
   }), { owner: true });
@@ -796,12 +892,14 @@ module.exports = (r, app) => {
     const type = oneOf(body.type || 'pct', ['pct', 'fixed'], 'نوع الخصم');
     const value = money(body.value !== undefined ? body.value : body.pct, 'قيمة الخصم', { min: 1, max: type === 'pct' ? 100 : 100_000 });
     const desc = text(body.desc || '', 'وصف الكوبون', { max: 140, optional: true }) || (type === 'pct' ? `خصم ${value}٪` : `خصم ${value} ج.م`);
+    const oncePerUser = body.oncePerUser ? 1 : 0;
     const active = body.active === undefined ? 1 : (body.active ? 1 : 0);
     const maxUses = body.maxUses == null || body.maxUses === '' ? null : integer(body.maxUses, 'الحد الأقصى', { min: 1, max: 1_000_000 });
+    const expiresAt = body.expiresAt ? String(body.expiresAt).trim() : null;
     let id;
     try {
-      id = Number(q('INSERT INTO coupons (code, type, value, desc, once_per_user, active, max_uses, created_at) VALUES (?,?,?,?,0,?,?,?)')
-        .run(code, type, value, desc, active, maxUses, nowIso()).lastInsertRowid);
+      id = Number(q('INSERT INTO coupons (code, type, value, desc, once_per_user, active, max_uses, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, nowIso()).lastInsertRowid);
     } catch (e) {
       if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
       throw e;
@@ -813,15 +911,24 @@ module.exports = (r, app) => {
   r.put('/api/owner/coupons/:id', ({ user, params, body, ip }) => {
     const cur = q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
     if (!cur) throw new HttpError(404, 'الكوبون غير موجود');
+    const code = body.code !== undefined ? latin(text(body.code, 'كود الكوبون', { min: 2, max: 30 })).toUpperCase().replace(/\s+/g, '') : cur.code;
+    if (!/^[A-Z0-9_-]{2,30}$/.test(code)) throw bad('كود الكوبون يجب أن يتكون من حروف إنجليزية وأرقام فقط');
     const type = body.type !== undefined ? oneOf(body.type, ['pct', 'fixed'], 'نوع الخصم') : cur.type;
     const rawVal = body.value !== undefined ? body.value : body.pct;
     const value = rawVal !== undefined ? money(rawVal, 'قيمة الخصم', { min: 1, max: type === 'pct' ? 100 : 100_000 }) : cur.value;
     const desc = body.desc !== undefined ? text(body.desc, 'وصف الكوبون', { max: 140, optional: true }) : cur.desc;
+    const oncePerUser = body.oncePerUser !== undefined ? (body.oncePerUser ? 1 : 0) : cur.once_per_user;
     const active = body.active !== undefined ? (body.active ? 1 : 0) : cur.active;
     const maxUses = body.maxUses !== undefined ? (body.maxUses === '' || body.maxUses == null ? null : integer(body.maxUses, 'الحد الأقصى', { min: 1, max: 1_000_000 })) : cur.max_uses;
-    q('UPDATE coupons SET type = ?, value = ?, desc = ?, active = ?, max_uses = ? WHERE id = ?')
-      .run(type, value, desc, active, maxUses, cur.id);
-    logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code: cur.code, type, value, active: Boolean(active) }, ip);
+    const expiresAt = body.expiresAt !== undefined ? (body.expiresAt ? String(body.expiresAt).trim() : null) : cur.expires_at;
+    try {
+      q('UPDATE coupons SET code = ?, type = ?, value = ?, desc = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
+        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, cur.id);
+    } catch (e) {
+      if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
+      throw e;
+    }
+    logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code, type, value, active: Boolean(active), oncePerUser: Boolean(oncePerUser), expiresAt }, ip);
     return { ok: true, coupon: model.couponOf(q('SELECT * FROM coupons WHERE id = ?').get(cur.id)) };
   }, { owner: true });
 
@@ -880,7 +987,7 @@ module.exports = (r, app) => {
     return { tickets, counts };
   }, { owner: true });
 
-  r.post('/api/owner/tickets/:id/reply', ({ user, params, body, ip }) => {
+  r.post('/api/owner/tickets/:id/reply', async ({ user, params, body, ip }) => {
     const id = integer(params.id, 'رقم التذكرة', { min: 1 });
     const ticket = q('SELECT * FROM support_tickets WHERE id = ?').get(id);
     if (!ticket) throw new HttpError(404, 'تذكرة الدعم غير موجودة');
@@ -900,6 +1007,15 @@ module.exports = (r, app) => {
         reply.slice(0, 300),
         '#/help'
       );
+    } else if (ticket.contact && mailer && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(ticket.contact).trim())) {
+      try {
+        await mailer.send({
+          to: String(ticket.contact).trim(),
+          subject: `رد على رسالتك: ${ticket.subject} (#${ticket.id}) — OrderFlow`,
+          type: 'contact',
+          text: `مرحبًا ${ticket.name || ''}،\n\n${reply}\n\n— فريق دعم OrderFlow`
+        });
+      } catch (_) {}
     }
     const fresh = q(`SELECT t.*, u.store_name, rep.full_name AS replier_name
       FROM support_tickets t
@@ -1088,7 +1204,7 @@ module.exports = (r, app) => {
         system: 'أجب بإيجاز شديد.'
       });
       logAudit(user.id, 'platform.ai_test', 'ai', null, { ok: true, model: cfg.geminiModel }, ip);
-      return { ok: true, configured: true, model: cfg.geminiModel, reply: String(reply || '').slice(0, 120) };
+      return { ok: true, configured: true, model: cfg.geminiModel, reply: String(reply?.text ?? '').slice(0, 120) };
     } catch (e) {
       logAudit(user.id, 'platform.ai_test', 'ai', null, { ok: false, model: cfg.geminiModel, error: e.message }, ip);
       return { ok: false, configured: true, model: cfg.geminiModel, error: e.message || 'تعذر الاتصال بنموذج الذكاء الاصطناعي' };

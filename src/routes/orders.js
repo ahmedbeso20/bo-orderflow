@@ -59,8 +59,10 @@ module.exports = (r, app) => {
   r.get('/api/orders', ({ user, query, ip }) => {
     const where = ['user_id = ?'];
     const args = [user.id];
-    const status = Number(query.status);
-    if (Number.isInteger(status) && status >= 0 && status <= 4) { where.push('status = ?'); args.push(status); }
+    if (query.status !== undefined && String(query.status).trim() !== '') {
+      const status = Number(query.status);
+      if (Number.isInteger(status) && status >= 0 && status <= 4) { where.push('status = ?'); args.push(status); }
+    }
     if (query.approval && ['pending', 'approved', 'rejected'].includes(query.approval)) {
       where.push('approval_status = ?');
       args.push(query.approval);
@@ -277,6 +279,7 @@ module.exports = (r, app) => {
 
   r.post('/api/returns/:id/reason', ({ user, params, body }) => {
     const o = find(user.id, params.id);
+    if (o.status !== 3) throw new HttpError(409, 'يمكن تسجيل سبب المرتجع للطلبات المرتجعة فقط.');
     const reason = text(body.reason, 'سبب المرتجع', { min: 2, max: 200 });
     q('UPDATE orders SET return_reason = ? WHERE id = ?').run(reason, o.id);
     return { order: model.orderOf(find(user.id, o.id)) };
@@ -510,5 +513,63 @@ module.exports = (r, app) => {
       });
     }
     sendText(res, 200, invoicePage(o, items, store), { 'Content-Type': 'text/html; charset=utf-8' });
+  });
+
+  let orderHasNotesCol = null;
+  const hasOrderNotesColumn = () => {
+    if (orderHasNotesCol === null) {
+      try {
+        orderHasNotesCol = q('PRAGMA table_info(orders)').all().some((c) => c.name === 'notes');
+      } catch {
+        orderHasNotesCol = false;
+      }
+    }
+    return orderHasNotesCol;
+  };
+
+  r.get('/api/orders/:id', ({ user, params, ip }) => {
+    const o = find(user.id, params.id);
+    if (logPiiAccess) {
+      logPiiAccess({
+        actorId: user._impersonatedBy || user.id,
+        ownerUserId: user.id,
+        action: user._impersonatedBy ? 'impersonate_view_order' : 'order_detail',
+        targetType: 'order',
+        targetId: o.id,
+        count: 1,
+        ip
+      });
+    }
+    return { order: model.orderOf(o) };
+  });
+
+  r.put('/api/orders/:id', ({ user, params, body }) => {
+    const o = find(user.id, params.id);
+    if (o.status !== 0) {
+      throw new HttpError(409, `لا يمكن تعديل بيانات الطلب في مرحلة "${STATUS_LABEL[o.status]}"؛ يُسمح بالتعديل للطلبات قيد التجهيز فقط.`);
+    }
+    const patch = {};
+    if (body.address !== undefined) {
+      patch.address = model.enc(text(body.address, 'العنوان', { max: 200, optional: true }));
+    }
+    if (body.gov !== undefined) {
+      patch.gov = text(body.gov, 'المحافظة', { min: 2, max: 40 });
+    }
+    if (body.courier !== undefined) {
+      const courier = oneOf(body.courier, Object.keys(COURIERS), 'شركة الشحن');
+      patch.courier = courier;
+      patch.ship_fee = COURIERS[courier].fee;
+    }
+    if (body.notes !== undefined) {
+      const cleanNotes = text(body.notes, 'ملاحظات الطلب', { max: 500, optional: true });
+      if (hasOrderNotesColumn()) {
+        patch.notes = cleanNotes;
+      }
+    }
+    const keys = Object.keys(patch);
+    if (!keys.length) throw bad('لا توجد تغييرات للحفظ');
+    q(`UPDATE orders SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ? AND user_id = ?`)
+      .run(...keys.map((k) => patch[k]), o.id, user.id);
+    return { ok: true, order: model.orderOf(find(user.id, o.id)) };
   });
 };

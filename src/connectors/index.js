@@ -5,8 +5,8 @@ const https = require('node:https');
 const net = require('node:net');
 const zlib = require('node:zlib');
 const { HttpError, bad, round2, nowIso, parseJson } = require('../util');
-const { MARKETS } = require('../domain');
-const { consumeFifoCost, parseAmazonFinancialEvents } = require('../profit-engine');
+const { MARKETS, PLANS } = require('../domain');
+const { consumeFifoCost, restoreFifoBatches, parseAmazonFinancialEvents } = require('../profit-engine');
 
 const INVENTORY_BACKOFF_SECONDS = [15, 60, 300, 900];
 
@@ -154,48 +154,112 @@ function parseTsv(rawText) {
 }
 
 /**
- * فحص عناوين IPv4/IPv6 الخاصة أو المحلية أو المحجوزة (لمنع SSRF و DNS Rebinding)
+ * تحويل التاريخ الوارد من المنصات بأمان إلى صيغة ISO (يعود إلى الوقت الحالي عند القيم غير الصالحة)
+ */
+function safeIsoDate(raw) {
+  if (!raw) return nowIso();
+  const val = typeof raw === 'string' && /^\d{11,13}$/.test(raw.trim()) ? Number(raw.trim()) : raw;
+  const d = new Date(val);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : nowIso();
+}
+
+function isPrivateOrReservedIpv4(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 224
+  );
+}
+
+function expandIpv6ToHextets(ip) {
+  let working = ip;
+  if (working.includes('.')) {
+    const lastColon = working.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4Part = working.slice(lastColon + 1);
+    if (net.isIP(v4Part) !== 4) return null;
+    const octets = v4Part.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const totalGiven = left.length + right.length;
+  if (halves.length === 1 && totalGiven !== 8) return null;
+  if (halves.length === 2 && totalGiven >= 8) return null;
+  const missing = halves.length === 2 ? 8 - totalGiven : 0;
+  const parts = [...left, ...new Array(missing).fill('0'), ...right];
+  if (parts.length !== 8) return null;
+  const hextets = [];
+  for (const part of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    hextets.push(parseInt(part, 16));
+  }
+  return hextets;
+}
+
+/**
+ * فحص عناوين IPv4/IPv6 الخاصة أو المحلية أو المحجوزة (لمنع SSRF و DNS Rebinding — يفشل مغلقًا لأي صيغة غير صالحة)
  */
 function isPrivateOrReservedIp(rawIp) {
-  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  let ip = String(rawIp || '').trim().toLowerCase();
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1).trim();
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx).trim();
   if (!ip) return true;
   const ipVersion = net.isIP(ip);
+  if (ipVersion === 0) return true;
   if (ipVersion === 4) {
-    const [a, b] = ip.split('.').map(Number);
-    if (
-      a === 0 || a === 10 || a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 192 && b === 0) ||
-      (a === 198 && (b === 18 || b === 19)) ||
-      a >= 224
-    ) {
-      return true;
-    }
-    return false;
+    return isPrivateOrReservedIpv4(ip);
   }
   if (ipVersion === 6) {
-    if (ip === '::1' || ip === '::' || ip === '0:0:0:0:0:0:0:1' || ip === '0:0:0:0:0:0:0:0') return true;
-    if (ip.startsWith('::ffff:')) {
-      const mapped = ip.slice(7);
-      if (net.isIP(mapped) === 4) return isPrivateOrReservedIp(mapped);
-      const hexParts = mapped.split(':');
-      if (hexParts.length === 2) {
-        const hi = parseInt(hexParts[0], 16);
-        const lo = parseInt(hexParts[1], 16);
-        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-          const v4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-          return isPrivateOrReservedIp(v4);
-        }
-      }
-      return true;
+    const h = expandIpv6ToHextets(ip);
+    if (!h) return true;
+    const first96Zero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+    // ::/128، ::1/128، وعناوين IPv4-compatible المهجورة (::a.b.c.d / ::/96)
+    if (first96Zero) return true;
+    // عناوين IPv4-mapped (::ffff:0:0/96) بأي تمثيل موسّع أو سداسي عشر
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+      const v4 = `${(h[6] >> 8) & 255}.${h[6] & 255}.${(h[7] >> 8) & 255}.${h[7] & 255}`;
+      return isPrivateOrReservedIpv4(v4);
     }
-    if (/^(fc|fd|fe8|fe9|fea|feb|ff)/i.test(ip) || ip.startsWith('100::')) return true;
+    // IPv4-translated (::ffff:0:0:0/96)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) return true;
+    // Discard-Only (100::/64)
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) return true;
+    if (h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0x0001) return true;
+    // Teredo (2001:0000::/32)، Benchmarking (2001:0002::/48)، Documentation (2001:db8::/32)
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true;
+    if (h[0] === 0x2001 && h[1] === 0x0002 && h[2] === 0x0000) return true;
+    if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+    // 6to4 (2002::/16)
+    if (h[0] === 0x2002) return true;
+    // Unique local (fc00::/7)، Link-local (fe80::/10)، Site-local (fec0::/10)، Multicast (ff00::/8)
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    if ((h[0] & 0xffc0) === 0xfe80) return true;
+    if ((h[0] & 0xffc0) === 0xfec0) return true;
+    if ((h[0] & 0xff00) === 0xff00) return true;
     return false;
   }
-  return false;
+  return true;
 }
 
 /**
@@ -216,11 +280,19 @@ function assertSafeExternalUrl(raw, label = 'رابط الـ API') {
   if (u.username || u.password) {
     throw bad(`${label}: لا يُسمح بتضمين بيانات مصادقة داخل الرابط`);
   }
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) {
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost')
+  ) {
     throw bad(`${label}: غير مسموح بالاتصال بعناوين محلية أو داخلية`);
   }
-  if (net.isIP(host) && isPrivateOrReservedIp(host)) {
+  const ipHost = host.includes('%') ? host.slice(0, host.indexOf('%')) : host;
+  if (net.isIP(ipHost) && isPrivateOrReservedIp(host)) {
     throw bad(`${label}: غير مسموح بالاتصال بعناوين IP خاصة أو محلية`);
   }
   return u.toString().replace(/\/+$/, '');
@@ -246,7 +318,7 @@ async function resolveAndVerifyPublicAddress(raw, label = 'رابط الـ API',
   const normalized = assertSafeExternalUrl(raw, label);
   if (!normalized) return { url: '', address: '', family: 0 };
   const u = new URL(normalized);
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   const ipVer = net.isIP(host);
   if (ipVer) return { url: normalized, address: host, family: ipVer };
 
@@ -286,11 +358,117 @@ const MAX_JSON_RESPONSE_BYTES = 10 * 1024 * 1024; // 10MB
 const MAX_RAW_DOWNLOAD_BYTES = 15 * 1024 * 1024;  // 15MB compressed/raw
 const MAX_GUNZIP_OUTPUT_BYTES = 25 * 1024 * 1024; // 25MB max gunzip output (anti-gzip-bomb)
 const NATIVE_FETCH = globalThis.fetch;
+const GUARDED_META = Symbol('orderflow.guardedFetchMeta');
+
+function isNativeFetchFn(fn) {
+  if (!fn) return true;
+  const base = fn[GUARDED_META] ? fn[GUARDED_META].rawFetch : fn;
+  return !base || base === NATIVE_FETCH;
+}
+
+function getFetchDnsLookup(fn, explicitLookup) {
+  if (typeof explicitLookup === 'function') return explicitLookup;
+  const attached = fn && fn[GUARDED_META] ? fn[GUARDED_META].dnsLookup : null;
+  return typeof attached === 'function' ? attached : null;
+}
+
+function getRawFetchFn(fn) {
+  if (!fn) return NATIVE_FETCH;
+  return (fn[GUARDED_META] ? fn[GUARDED_META].rawFetch : fn) || NATIVE_FETCH;
+}
+
+/**
+ * إنشاء غلاف fetch يحفظ مرجع الدالة الأصلية و dnsLookup حتى تستمر callJson/callRaw
+ * في توجيه الطلبات الأصلية عبر pinnedHttpsRequest مع تثبيت الـ IP.
+ */
+function createGuardedFetch(rawFetch, dnsLookup = null, label = 'رابط الـ API') {
+  const underlying = rawFetch || NATIVE_FETCH;
+  const lookupFn = typeof dnsLookup === 'function' ? dnsLookup : null;
+  if (!lookupFn && underlying === NATIVE_FETCH) return NATIVE_FETCH;
+  const wrapped = async (url, init = {}) => {
+    const resolved = lookupFn || underlying === NATIVE_FETCH
+      ? await resolveAndVerifyPublicAddress(url, label, { lookupFn })
+      : null;
+    if (underlying === NATIVE_FETCH) {
+      const res = await pinnedHttpsRequest(url, init, resolved);
+      return {
+        ok: res.ok,
+        status: res.status,
+        headers: res.headers,
+        text: async () => res.buffer.toString('utf8'),
+        json: async () => JSON.parse(res.buffer.toString('utf8')),
+        arrayBuffer: async () => res.buffer.buffer.slice(res.buffer.byteOffset, res.buffer.byteOffset + res.buffer.byteLength)
+      };
+    }
+    return underlying(url, init);
+  };
+  wrapped[GUARDED_META] = { rawFetch: underlying, dnsLookup: lookupFn, label };
+  return wrapped;
+}
+
+/**
+ * قراءة استجابة fetch مع فرض حد أقصى للحجم بالبث التدفقّي (getReader) لتجنب استهلاك الذاكرة غير المحدود
+ */
+async function readResponseBuffer(res, maxBytes, tooLargeMsg, { preferTextFallback = false } = {}) {
+  const contentLen = Number(getHeader(res?.headers, 'content-length'));
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    if (res?.body && typeof res.body.cancel === 'function') {
+      try { await res.body.cancel(); } catch (_) {}
+    }
+    throw new HttpError(502, tooLargeMsg);
+  }
+  if (res?.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value === undefined || value === null) continue;
+        const chunk = Buffer.isBuffer(value)
+          ? value
+          : (typeof value === 'string'
+            ? Buffer.from(value, 'utf8')
+            : Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        total += chunk.length;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          throw new HttpError(502, tooLargeMsg);
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+    return Buffer.concat(chunks, total);
+  }
+  let buf;
+  if (!preferTextFallback && typeof res?.arrayBuffer === 'function') {
+    buf = Buffer.from(await res.arrayBuffer());
+  } else if (typeof res?.text === 'function') {
+    buf = Buffer.from(await res.text(), 'utf8');
+  } else if (typeof res?.arrayBuffer === 'function') {
+    buf = Buffer.from(await res.arrayBuffer());
+  } else if (typeof res?.json === 'function') {
+    buf = Buffer.from(JSON.stringify(await res.json()), 'utf8');
+  } else {
+    buf = Buffer.alloc(0);
+  }
+  if (buf.length > maxBytes) {
+    throw new HttpError(502, tooLargeMsg);
+  }
+  return buf;
+}
 
 /**
  * تنفيذ طلب HTTPS مثبّت على عنوان IP الموثَّق مسبقًا (يغلق فجوة DNS Rebinding TOCTOU نهائيًا + يمنع 3xx + يقيّد حجم الرد)
  */
-function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
+async function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
+  let targetResolved = resolved;
+  if ((!targetResolved || !targetResolved.address) && typeof opts.dnsLookup === 'function') {
+    targetResolved = await resolveAndVerifyPublicAddress(urlStr, opts.label || 'رابط الـ API', { lookupFn: opts.dnsLookup });
+  }
   const u = new URL(urlStr);
   const timeoutMs = opts.timeoutMs || REQUEST_TIMEOUT_MS;
   const maxBytes = opts.maxBytes || MAX_JSON_RESPONSE_BYTES;
@@ -304,10 +482,10 @@ function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
   }
 
   return new Promise((resolve, reject) => {
-    const cleanHost = u.hostname.replace(/^\[|\]$/g, '');
+    const cleanHost = u.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     const reqOpts = {
       protocol: u.protocol,
-      hostname: u.hostname,
+      hostname: cleanHost,
       port: u.port ? Number(u.port) : 443,
       path: `${u.pathname}${u.search}`,
       method: opts.method || 'GET',
@@ -315,12 +493,12 @@ function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
       ...(net.isIP(cleanHost) ? {} : { servername: cleanHost }),
       rejectUnauthorized: true
     };
-    if (resolved && resolved.address) {
+    if (targetResolved && targetResolved.address) {
       reqOpts.lookup = (_host, lookupOpts, cb) => {
         const callback = typeof lookupOpts === 'function' ? lookupOpts : cb;
         const all = typeof lookupOpts === 'object' && lookupOpts && lookupOpts.all;
-        if (all) return callback(null, [{ address: resolved.address, family: resolved.family || 4 }]);
-        return callback(null, resolved.address, resolved.family || 4);
+        if (all) return callback(null, [{ address: targetResolved.address, family: targetResolved.family || 4 }]);
+        return callback(null, targetResolved.address, targetResolved.family || 4);
       };
     }
 
@@ -337,6 +515,11 @@ function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
       if (status >= 300 && status < 400) {
         res.resume();
         return done(reject, new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)'));
+      }
+      const contentLen = Number(res.headers?.['content-length']);
+      if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+        req.destroy();
+        return done(reject, new HttpError(502, 'تجاوز حجم استجابة سيرفر المنصة الحد الآمن المسموح به'));
       }
       const chunks = [];
       let total = 0;
@@ -372,6 +555,48 @@ function pinnedHttpsRequest(urlStr, opts = {}, resolved = null) {
   });
 }
 
+const CONNECTOR_ALLOWED_DOMAINS = Object.freeze({
+  n: Object.freeze(['noon.partners', 'noon.com']),
+  j: Object.freeze(['jumia.com', 'jumia.com.eg'])
+});
+
+function matchesAllowedDomain(hostname, allowedDomains) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  return allowedDomains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+function normalizeBaseForCompare(raw) {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  try {
+    return new URL(s).toString().replace(/\/+$/, '');
+  } catch {
+    return s.toLowerCase();
+  }
+}
+
+/**
+ * فحص رابط البوابة (baseUrl): يطبّق حماية SSRF وفي بيئة الإنتاج المشدّدة يفرض المنفذ 443 وقائمة نطاقات المزوّد المعتمدة
+ */
+function validateConnectorBaseUrl(rawUrl, label = 'رابط الـ API', opts = {}) {
+  const normalized = assertSafeExternalUrl(rawUrl, label);
+  if (!normalized) return '';
+  const enforcedProd = Boolean(opts?.enforcedProd ?? opts?.cfg?.enforcedProd);
+  const allowCustom = Boolean(opts?.allowCustomConnectorBaseUrl ?? opts?.cfg?.allowCustomConnectorBaseUrl)
+    || process.env.ALLOW_CUSTOM_CONNECTOR_BASE_URL === '1';
+  if (enforcedProd && !allowCustom) {
+    const u = new URL(normalized);
+    if (u.port && u.port !== '443') {
+      throw bad(`${label}: يُسمح بالمنفذ القياسي 443 فقط لروابط HTTPS في بيئة الإنتاج`);
+    }
+    const allowedDomains = opts?.allowedDomains;
+    if (Array.isArray(allowedDomains) && allowedDomains.length && !matchesAllowedDomain(u.hostname, allowedDomains)) {
+      throw bad(`${label}: نطاق الرابط غير مدرج ضمن النطاقات الرسمية المعتمدة (${allowedDomains.map((d) => `*.${d}`).join('، ')})`);
+    }
+  }
+  return normalized;
+}
+
 function maskSecret(val) {
   const s = String(val || '').trim();
   if (!s) return '';
@@ -394,12 +619,13 @@ function maskCredentials(platform, rawCreds = {}) {
   return out;
 }
 
-function validateAndMergeCredentials(platform, inputCreds = {}, existingCreds = {}) {
+function validateAndMergeCredentials(platform, inputCreds = {}, existingCreds = {}, opts = {}) {
   const schema = PLATFORM_SCHEMAS[platform];
   if (!schema) throw bad('منصة غير مدعومة');
   if (!inputCreds || typeof inputCreds !== 'object' || Array.isArray(inputCreds)) {
     throw bad('بيانات الربط غير صالحة');
   }
+  const existing = existingCreds && typeof existingCreds === 'object' ? existingCreds : {};
 
   // دعم لصق ملف JSON الخاص بحساب الخدمة في نون مباشرة داخل حقل privateKey
   const normalizedInput = { ...inputCreds };
@@ -414,13 +640,57 @@ function validateAndMergeCredentials(platform, inputCreds = {}, existingCreds = 
     } catch { /* نتركها كما هي */ }
   }
 
+  const allowedDomains = CONNECTOR_ALLOWED_DOMAINS[platform] || null;
+  const baseField = schema.fields.find((f) => f.name === 'baseUrl');
+  const prevBase = normalizeBaseForCompare(existing.baseUrl);
+  let nextBase = '';
+  if (baseField) {
+    const rawNextBase = normalizedInput.baseUrl !== undefined && normalizedInput.baseUrl !== null
+      ? String(normalizedInput.baseUrl).trim()
+      : '';
+    const candidateBase = rawNextBase || baseField.defaultValue || '';
+    if (candidateBase.length > 8000) {
+      throw bad(`${baseField.label}: القيمة طويلة جدًا`);
+    }
+    nextBase = candidateBase
+      ? normalizeBaseForCompare(validateConnectorBaseUrl(candidateBase, baseField.label, { allowedDomains, ...opts }))
+      : '';
+  }
+  const knownDefaultBases = new Set(
+    [schema.defaultBaseUrl, schema.sandboxBaseUrl, baseField?.defaultValue]
+      .map(normalizeBaseForCompare)
+      .filter(Boolean)
+  );
+  const hasExistingSecret = schema.fields.some((f) => f.secret && String(existing[f.name] || '').trim());
+  const baseUrlChanged = Boolean(
+    baseField &&
+    hasExistingSecret &&
+    ((prevBase && nextBase !== prevBase) || (!prevBase && nextBase && !knownDefaultBases.has(nextBase)))
+  );
+
+  const serverAmzClientId = platform === 'a' ? String(opts?.cfg?.amazonClientId || '').trim() : '';
+  const serverAmzClientSecret = platform === 'a' ? String(opts?.cfg?.amazonClientSecret || '').trim() : '';
+  const effectiveAmzClientId = String(normalizedInput.clientId ?? existing.clientId ?? '').trim();
+  const hasServerAmzFallback = (fieldName) => (
+    platform === 'a' && Boolean(serverAmzClientId && serverAmzClientSecret) && (
+      (fieldName === 'clientId' && !effectiveAmzClientId) ||
+      (fieldName === 'clientSecret' && (!effectiveAmzClientId || effectiveAmzClientId === serverAmzClientId))
+    )
+  );
+
   const merged = {};
   for (const f of schema.fields) {
     let val = normalizedInput[f.name] !== undefined && normalizedInput[f.name] !== null
       ? String(normalizedInput[f.name]).trim()
       : '';
-    if (!val && f.secret && existingCreds[f.name]) {
-      val = String(existingCreds[f.name]).trim();
+    if (f.secret) {
+      if (baseUrlChanged) {
+        if (!val && f.required && existing[f.name]) {
+          throw new HttpError(400, `لا يمكن إعادة استخدام "${f.label}" المحفوظ عند تغيير رابط الـ API؛ يرجى إعادة إدخال مفاتيح المصادقة صراحةً.`);
+        }
+      } else if (!val && existing[f.name]) {
+        val = String(existing[f.name]).trim();
+      }
     }
     if (!val && f.defaultValue) {
       val = f.defaultValue;
@@ -429,9 +699,9 @@ function validateAndMergeCredentials(platform, inputCreds = {}, existingCreds = 
       throw bad(`${f.label}: القيمة طويلة جدًا`);
     }
     if (f.isUrl && val) {
-      val = assertSafeExternalUrl(val, f.label);
+      val = validateConnectorBaseUrl(val, f.label, { allowedDomains, ...opts });
     }
-    if (f.required && !val) {
+    if (f.required && !val && !hasServerAmzFallback(f.name)) {
       throw bad(`حقل "${f.label}" مطلوب لإتمام الربط مع ${schema.name}`);
     }
     merged[f.name] = val;
@@ -481,10 +751,14 @@ function getSetCookies(headers) {
  * استدعاء JSON آمن مع حماية SSRF + DNS Pinning (منع DNS Rebinding TOCTOU) ومنع إعادة التوجيه وحد أقصى لحجم الرد
  */
 async function callJson(fetchFn, url, opts = {}) {
-  assertSafeExternalUrl(url, opts.label || 'رابط الـ API');
+  const label = opts.label || fetchFn?.[GUARDED_META]?.label || 'رابط الـ API';
+  assertSafeExternalUrl(url, label);
+  const useNativePinned = isNativeFetchFn(fetchFn);
+  const effectiveLookup = getFetchDnsLookup(fetchFn, opts.dnsLookup);
+  const underlyingFetch = getRawFetchFn(fetchFn);
   let resolved = null;
-  if (opts.dnsLookup || opts.verifyDns === true || fetchFn === NATIVE_FETCH) {
-    resolved = await resolveAndVerifyPublicAddress(url, opts.label || 'رابط الـ API', { lookupFn: opts.dnsLookup });
+  if (effectiveLookup || opts.verifyDns === true || useNativePinned) {
+    resolved = await resolveAndVerifyPublicAddress(url, label, { lookupFn: effectiveLookup });
   }
 
   const maxBytes = opts.maxBytes || MAX_JSON_RESPONSE_BYTES;
@@ -492,14 +766,14 @@ async function callJson(fetchFn, url, opts = {}) {
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs || REQUEST_TIMEOUT_MS);
   try {
     let ok, status, textBody, headers;
-    if (fetchFn === NATIVE_FETCH && resolved && resolved.address) {
-      const res = await pinnedHttpsRequest(url, { ...opts, maxBytes }, resolved);
+    if (useNativePinned && resolved && resolved.address) {
+      const res = await pinnedHttpsRequest(url, { ...opts, dnsLookup: effectiveLookup, label, maxBytes }, resolved);
       ok = res.ok;
       status = res.status;
       textBody = res.buffer.toString('utf8');
       headers = res.headers;
     } else {
-      const res = await fetchFn(url, {
+      const res = await underlyingFetch(url, {
         method: opts.method || 'GET',
         headers: opts.headers || {},
         body: opts.body,
@@ -509,12 +783,8 @@ async function callJson(fetchFn, url, opts = {}) {
       if (res && Number(res.status) >= 300 && Number(res.status) < 400) {
         throw new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)');
       }
-      textBody = typeof res.text === 'function'
-        ? await res.text()
-        : JSON.stringify(await res.json());
-      if (Buffer.byteLength(textBody, 'utf8') > maxBytes) {
-        throw new HttpError(502, 'تجاوز حجم استجابة سيرفر المنصة الحد الآمن المسموح به');
-      }
+      const buf = await readResponseBuffer(res, maxBytes, 'تجاوز حجم استجابة سيرفر المنصة الحد الآمن المسموح به', { preferTextFallback: true });
+      textBody = buf.toString('utf8');
       ok = Boolean(res.ok);
       status = Number(res.status || 0);
       headers = res.headers || {};
@@ -540,10 +810,14 @@ async function callJson(fetchFn, url, opts = {}) {
  * تنزيل مستند نصي/مضغوط (مثل تقارير Amazon SP-API TSV/GZIP) مع حماية SSRF/DNS Pinning وحد حجم ضد قنابل الضغط (Gzip Bomb)
  */
 async function callRaw(fetchFn, url, opts = {}) {
-  assertSafeExternalUrl(url, opts.label || 'رابط المستند');
+  const label = opts.label || fetchFn?.[GUARDED_META]?.label || 'رابط المستند';
+  assertSafeExternalUrl(url, label);
+  const useNativePinned = isNativeFetchFn(fetchFn);
+  const effectiveLookup = getFetchDnsLookup(fetchFn, opts.dnsLookup);
+  const underlyingFetch = getRawFetchFn(fetchFn);
   let resolved = null;
-  if (opts.dnsLookup || opts.verifyDns === true || fetchFn === NATIVE_FETCH) {
-    resolved = await resolveAndVerifyPublicAddress(url, opts.label || 'رابط المستند', { lookupFn: opts.dnsLookup });
+  if (effectiveLookup || opts.verifyDns === true || useNativePinned) {
+    resolved = await resolveAndVerifyPublicAddress(url, label, { lookupFn: effectiveLookup });
   }
   const maxRawBytes = opts.maxBytes || MAX_RAW_DOWNLOAD_BYTES;
   const maxGunzipBytes = opts.maxOutputLength || MAX_GUNZIP_OUTPUT_BYTES;
@@ -551,14 +825,14 @@ async function callRaw(fetchFn, url, opts = {}) {
   const timer = setTimeout(() => controller.abort(), opts.timeoutMs || REQUEST_TIMEOUT_MS);
   try {
     let ok, status, buf, headers;
-    if (fetchFn === NATIVE_FETCH && resolved && resolved.address) {
-      const res = await pinnedHttpsRequest(url, { ...opts, maxBytes: maxRawBytes }, resolved);
+    if (useNativePinned && resolved && resolved.address) {
+      const res = await pinnedHttpsRequest(url, { ...opts, dnsLookup: effectiveLookup, label, maxBytes: maxRawBytes }, resolved);
       ok = res.ok;
       status = res.status;
       buf = res.buffer;
       headers = res.headers;
     } else {
-      const res = await fetchFn(url, {
+      const res = await underlyingFetch(url, {
         method: opts.method || 'GET',
         headers: opts.headers || {},
         redirect: 'error',
@@ -567,16 +841,7 @@ async function callRaw(fetchFn, url, opts = {}) {
       if (res && Number(res.status) >= 300 && Number(res.status) < 400) {
         throw new HttpError(400, 'تم رفض إعادة التوجيه التلقائية لأسباب أمنية (حماية SSRF)');
       }
-      if (typeof res.arrayBuffer === 'function') {
-        buf = Buffer.from(await res.arrayBuffer());
-      } else if (typeof res.text === 'function') {
-        buf = Buffer.from(await res.text(), 'utf8');
-      } else {
-        buf = Buffer.alloc(0);
-      }
-      if (buf.length > maxRawBytes) {
-        throw new HttpError(502, 'تجاوز حجم ملف التقرير الحد الآمن المسموح به');
-      }
+      buf = await readResponseBuffer(res, maxRawBytes, 'تجاوز حجم ملف التقرير الحد الآمن المسموح به');
       ok = Boolean(res.ok);
       status = Number(res.status || 0);
       headers = res.headers || {};
@@ -608,7 +873,7 @@ async function callRaw(fetchFn, url, opts = {}) {
  * إعادة المحاولة الذكية (Exponential Backoff + Jitter) لتعامل سليم مع 429 / QuotaExceeded / 5xx
  * يحترم ترويسة Retry-After و x-amzn-RateLimit-Limit عند توفرها.
  */
-async function callWithRetry(fn, { maxRetries = 5, baseDelayMs = 60, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+async function callWithRetry(fn, { maxRetries = 5, baseDelayMs = 60, maxRetryAfterMs = 30_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   let lastRes = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const res = await fn(attempt);
@@ -621,13 +886,19 @@ async function callWithRetry(fn, { maxRetries = 5, baseDelayMs = 60, sleep = (ms
     if (!retryable || attempt === maxRetries) return res;
 
     let delayMs = baseDelayMs * (2 ** attempt) + Math.floor(Math.random() * baseDelayMs);
-    const retryAfter = Number(getHeader(res.headers, 'retry-after'));
+    const rawRetryAfter = getHeader(res.headers, 'retry-after').trim();
+    const retryAfter = rawRetryAfter ? Number(rawRetryAfter) : NaN;
     if (Number.isFinite(retryAfter) && retryAfter > 0) {
-      delayMs = Math.min(5000, Math.max(delayMs, retryAfter * 100));
+      delayMs = Math.min(maxRetryAfterMs, Math.max(delayMs, Math.round(retryAfter * 1000)));
+    } else if (rawRetryAfter && Number.isNaN(retryAfter)) {
+      const retryDateMs = Date.parse(rawRetryAfter);
+      if (Number.isFinite(retryDateMs) && retryDateMs > Date.now()) {
+        delayMs = Math.min(maxRetryAfterMs, Math.max(delayMs, retryDateMs - Date.now()));
+      }
     } else {
       const rateLimit = Number(getHeader(res.headers, 'x-amzn-ratelimit-limit'));
       if (Number.isFinite(rateLimit) && rateLimit > 0 && rateLimit < 1) {
-        delayMs = Math.min(3000, Math.max(delayMs, Math.round(100 / rateLimit)));
+        delayMs = Math.min(maxRetryAfterMs, Math.max(delayMs, Math.round(1000 / rateLimit)));
       }
     }
     await sleep(delayMs);
@@ -685,6 +956,8 @@ function connectorHttpError(platformLabel, res, actionLabel = 'الاتصال') 
    الموصّلات الحقيقية للمنصات الخمس (Amazon · Noon · Jumia · Trendyol · Kenzz)
    ========================================================================== */
 
+const defaultJumiaRefreshLocks = new Map();
+
 const ADAPTERS = {
   /**
    * 1. Amazon Egypt — Selling Partner API (SP-API EU)
@@ -695,7 +968,13 @@ const ADAPTERS = {
    */
   a: {
     async getAccessToken(creds, fetchFn, ctx = {}) {
-      const cacheKey = `amz:${ctx.userId || 0}:${creds.sellerId || ''}:${creds.clientId || ''}`;
+      const rawCid = String(creds.clientId || '').trim();
+      const serverCid = String(ctx.amazonClientId || '').trim();
+      const serverCsec = String(ctx.amazonClientSecret || '').trim();
+      const clientId = rawCid || serverCid;
+      const clientSecret = String(creds.clientSecret || '').trim()
+        || ((!rawCid || !serverCid || rawCid === serverCid) ? serverCsec : '');
+      const cacheKey = `amz:${ctx.userId || 0}:${creds.sellerId || ''}:${clientId}`;
       const cached = ctx.tokenCache && ctx.tokenCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now() + 60_000) {
         return cached.token;
@@ -703,8 +982,8 @@ const ADAPTERS = {
       const form = new URLSearchParams({
         grant_type: 'refresh_token',
         refresh_token: creds.refreshToken,
-        client_id: creds.clientId,
-        client_secret: creds.clientSecret
+        client_id: clientId,
+        client_secret: clientSecret
       });
       const res = await callWithRetry(() => callJson(fetchFn, 'https://api.amazon.com/auth/o2/token', {
         method: 'POST',
@@ -969,28 +1248,7 @@ const ADAPTERS = {
       return { products, orders };
     },
 
-    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
-      const token = await this.getAccessToken(creds, fetchFn, ctx);
-      const base = env === 'sandbox' ? PLATFORM_SCHEMAS.a.sandboxBaseUrl : PLATFORM_SCHEMAS.a.defaultBaseUrl;
-      const mpId = creds.marketplaceId || 'ARBP9OOSHTCHU';
-      const url = `${base}/listings/2021-08-01/items/${encodeURIComponent(creds.sellerId)}/${encodeURIComponent(sku)}?marketplaceIds=${encodeURIComponent(mpId)}`;
-      const res = await callWithRetry(() => callJson(fetchFn, url, {
-        method: 'PATCH',
-        headers: { 'x-amz-access-token': token, 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({
-          productType: 'PRODUCT',
-          patches: [{
-            op: 'replace',
-            path: '/attributes/fulfillment_availability',
-            value: [{ fulfillment_channel_code: 'DEFAULT', quantity: Math.max(0, Math.round(Number(qty) || 0)) }]
-          }]
-        })
-      }), ctx.retryOpts);
-      if (!res.ok) throw connectorHttpError('Amazon SP-API', res, 'تحديث مخزون');
-      return { ok: true, sku, qty };
-    },
-
-    async pushInventory(creds, env, item, fetchFn, ctx = {}) {
+    async sendStockUpdate(creds, env, item, fetchFn, ctx = {}) {
       const sku = String(item?.sku || '').trim();
       const quantity = Math.max(0, Math.floor(Number(item?.quantity ?? 0) || 0));
       const token = await this.getAccessToken(creds, fetchFn, ctx);
@@ -998,7 +1256,7 @@ const ADAPTERS = {
       const sellerId = item?.sellerId || creds.sellerId;
       const mpId = item?.marketplaceId || creds.marketplaceId || 'ARBP9OOSHTCHU';
       const url = `${base}/listings/2021-08-01/items/${encodeURIComponent(sellerId)}/${encodeURIComponent(sku)}?marketplaceIds=${encodeURIComponent(mpId)}`;
-      const res = await callJson(fetchFn, url, {
+      const send = () => callJson(fetchFn, url, {
         method: 'PATCH',
         headers: { 'x-amz-access-token': token, 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({
@@ -1010,6 +1268,17 @@ const ADAPTERS = {
           }]
         })
       });
+      return { sku, quantity, res: ctx.withRetry ? await callWithRetry(send, ctx.retryOpts) : await send() };
+    },
+
+    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
+      const { res } = await this.sendStockUpdate(creds, env, { sku, quantity: qty }, fetchFn, { ...ctx, withRetry: true });
+      if (!res.ok) throw connectorHttpError('Amazon SP-API', res, 'تحديث مخزون');
+      return { ok: true, sku, qty };
+    },
+
+    async pushInventory(creds, env, item, fetchFn, ctx = {}) {
+      const { sku, quantity, res } = await this.sendStockUpdate(creds, env, item, fetchFn, ctx);
       if (!res.ok) throw pushInventoryHttpError('Amazon SP-API', res, 'دفع المخزون');
       return { ok: true, sku, quantity };
     },
@@ -1055,7 +1324,11 @@ const ADAPTERS = {
    */
   n: {
     async getAuthHeaders(creds, fetchFn, ctx = {}, { forceRefresh = false } = {}) {
-      const base = assertSafeExternalUrl(creds.baseUrl || PLATFORM_SCHEMAS.n.defaultBaseUrl, 'رابط نون API');
+      const base = validateConnectorBaseUrl(
+        creds.baseUrl || PLATFORM_SCHEMAS.n.defaultBaseUrl,
+        'رابط نون API',
+        { allowedDomains: CONNECTOR_ALLOWED_DOMAINS.n, cfg: ctx.cfg }
+      );
       const cacheKey = `noon:${ctx.userId || 0}:${creds.projectCode || ''}:${creds.keyId || ''}`;
       if (!forceRefresh && ctx.tokenCache) {
         const cached = ctx.tokenCache.get(cacheKey);
@@ -1216,26 +1489,26 @@ const ADAPTERS = {
       return { products, orders };
     },
 
-    async pushStock(creds, _env, sku, qty, fetchFn, ctx = {}) {
-      const { base, headers } = await this.getAuthHeaders(creds, fetchFn, ctx);
-      const res = await callWithRetry(() => callJson(fetchFn, `${base}/stock/v1/stock-update`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ items: [{ partner_sku: sku, quantity: Math.max(0, Math.round(Number(qty) || 0)) }] })
-      }), ctx.retryOpts);
-      if (!res.ok) throw connectorHttpError('Noon Partners', res, 'تحديث مخزون');
-      return { ok: true, sku, qty };
-    },
-
-    async pushInventory(creds, _env, item, fetchFn, ctx = {}) {
+    async sendStockUpdate(creds, _env, item, fetchFn, ctx = {}) {
       const sku = String(item?.sku || '').trim();
       const quantity = Math.max(0, Math.floor(Number(item?.quantity ?? 0) || 0));
       const { base, headers } = await this.getAuthHeaders(creds, fetchFn, ctx);
-      const res = await callJson(fetchFn, `${base}/partner/v1/inventory`, {
+      const send = () => callJson(fetchFn, `${base}/partner/v1/inventory`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ partner_sku: sku, quantity })
       });
+      return { sku, quantity, res: ctx.withRetry ? await callWithRetry(send, ctx.retryOpts) : await send() };
+    },
+
+    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
+      const { res } = await this.sendStockUpdate(creds, env, { sku, quantity: qty }, fetchFn, { ...ctx, withRetry: true });
+      if (!res.ok) throw connectorHttpError('Noon Partners', res, 'تحديث مخزون');
+      return { ok: true, sku, qty };
+    },
+
+    async pushInventory(creds, env, item, fetchFn, ctx = {}) {
+      const { sku, quantity, res } = await this.sendStockUpdate(creds, env, item, fetchFn, ctx);
       if (!res.ok) throw pushInventoryHttpError('Noon Partners', res, 'دفع المخزون');
       return { ok: true, sku, quantity };
     }
@@ -1250,53 +1523,73 @@ const ADAPTERS = {
    */
   j: {
     async getAuthHeaders(creds, env, fetchFn, ctx = {}) {
-      const base = assertSafeExternalUrl(
+      const base = validateConnectorBaseUrl(
         creds.baseUrl || (env === 'sandbox' ? PLATFORM_SCHEMAS.j.sandboxBaseUrl : PLATFORM_SCHEMAS.j.defaultBaseUrl),
-        'رابط جوميا API'
+        'رابط جوميا API',
+        { allowedDomains: CONNECTOR_ALLOWED_DOMAINS.j, cfg: ctx.cfg }
       );
       const cacheKey = `jumia:${ctx.userId || 0}:${creds.clientId || ''}:${env}`;
-      const cached = ctx.tokenCache && ctx.tokenCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now() + 60_000) {
-        const headers = { authorization: `Bearer ${cached.token}`, accept: 'application/json' };
+      const buildHeaders = (accessToken) => {
+        const headers = { authorization: `Bearer ${accessToken}`, accept: 'application/json' };
         if (creds.shopId) headers['x-shop-id'] = creds.shopId;
         return { base, headers };
-      }
-
-      const form = new URLSearchParams({
-        grant_type: 'refresh_token',
-        client_id: creds.clientId,
-        refresh_token: creds.apiKey
-      });
-      const tokRes = await callWithRetry(() => callJson(fetchFn, `${base}/token`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-        body: form.toString()
-      }), ctx.retryOpts);
-
-      if (!tokRes.ok || !tokRes.data?.access_token) {
-        throw connectorHttpError('Jumia Vendor Center OAuth', tokRes, 'مصادقة');
-      }
-
-      // تدوير وحفظ الـ Refresh Token الجديد فورًا (إلزامي في Jumia Self-Authorization)
-      const rotatedRefresh = String(tokRes.data.refresh_token || '').trim();
-      if (rotatedRefresh && rotatedRefresh !== creds.apiKey) {
-        creds.apiKey = rotatedRefresh;
-        if (typeof ctx.onCredentialsUpdated === 'function') {
-          ctx.onCredentialsUpdated({ ...creds, apiKey: rotatedRefresh });
-        }
-      }
-
-      const accessToken = tokRes.data.access_token;
-      const ttlSec = Math.max(120, Number(tokRes.data.expires_in) || 1800);
-      if (ctx.tokenCache) {
-        ctx.tokenCache.set(cacheKey, { token: accessToken, expiresAt: Date.now() + ttlSec * 1000 });
-      }
-      const headers = {
-        authorization: `Bearer ${accessToken}`,
-        accept: 'application/json'
       };
-      if (creds.shopId) headers['x-shop-id'] = creds.shopId;
-      return { base, headers };
+      const cached = ctx.tokenCache && ctx.tokenCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now() + 60_000) {
+        if (cached.refreshToken) creds.apiKey = cached.refreshToken;
+        return buildHeaders(cached.token);
+      }
+
+      const refreshLocks = ctx.refreshLocks instanceof Map ? ctx.refreshLocks : defaultJumiaRefreshLocks;
+      let inflight = refreshLocks.get(cacheKey);
+      if (!inflight) {
+        inflight = (async () => {
+          const form = new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: creds.clientId,
+            refresh_token: creds.apiKey
+          });
+          const tokRes = await callWithRetry(() => callJson(fetchFn, `${base}/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+            body: form.toString()
+          }), ctx.retryOpts);
+
+          if (!tokRes.ok || !tokRes.data?.access_token) {
+            throw connectorHttpError('Jumia Vendor Center OAuth', tokRes, 'مصادقة');
+          }
+
+          // تدوير وحفظ الـ Refresh Token الجديد فورًا (إلزامي في Jumia Self-Authorization)
+          const rotatedRefresh = String(tokRes.data.refresh_token || '').trim();
+          if (rotatedRefresh && rotatedRefresh !== creds.apiKey) {
+            creds.apiKey = rotatedRefresh;
+            if (typeof ctx.onCredentialsUpdated === 'function') {
+              ctx.onCredentialsUpdated({ ...creds, apiKey: rotatedRefresh });
+            }
+          }
+
+          const accessToken = tokRes.data.access_token;
+          const ttlSec = Math.max(120, Number(tokRes.data.expires_in) || 1800);
+          const entry = {
+            token: accessToken,
+            expiresAt: Date.now() + ttlSec * 1000,
+            refreshToken: rotatedRefresh || creds.apiKey
+          };
+          if (ctx.tokenCache) {
+            ctx.tokenCache.set(cacheKey, entry);
+          }
+          return entry;
+        })().finally(() => {
+          if (refreshLocks.get(cacheKey) === inflight) {
+            refreshLocks.delete(cacheKey);
+          }
+        });
+        refreshLocks.set(cacheKey, inflight);
+      }
+
+      const entry = await inflight;
+      if (entry.refreshToken) creds.apiKey = entry.refreshToken;
+      return buildHeaders(entry.token);
     },
 
     async test(creds, env, fetchFn, ctx = {}) {
@@ -1479,26 +1772,26 @@ const ADAPTERS = {
       return { products, orders };
     },
 
-    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
+    async sendStockUpdate(creds, env, item, fetchFn, ctx = {}) {
+      const sku = String(item?.sku || '').trim();
+      const quantity = Math.max(0, Math.floor(Number(item?.quantity ?? 0) || 0));
       const { base, headers } = await this.getAuthHeaders(creds, env, fetchFn, ctx);
-      const res = await callWithRetry(() => callJson(fetchFn, `${base}/catalog/stock`, {
+      const send = () => callJson(fetchFn, `${base}/catalog/stock`, {
         method: 'PUT',
         headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ products: [{ sellerSku: sku, stock: Math.max(0, Math.round(Number(qty) || 0)) }] })
-      }), ctx.retryOpts);
+        body: JSON.stringify({ products: [{ sellerSku: sku, stock: quantity }] })
+      });
+      return { sku, quantity, res: ctx.withRetry ? await callWithRetry(send, ctx.retryOpts) : await send() };
+    },
+
+    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
+      const { res } = await this.sendStockUpdate(creds, env, { sku, quantity: qty }, fetchFn, { ...ctx, withRetry: true });
       if (!res.ok) throw connectorHttpError('Jumia Vendor Center', res, 'تحديث مخزون');
       return { ok: true, sku, qty };
     },
 
     async pushInventory(creds, env, item, fetchFn, ctx = {}) {
-      const sku = String(item?.sku || '').trim();
-      const quantity = Math.max(0, Math.floor(Number(item?.quantity ?? 0) || 0));
-      const { base, headers } = await this.getAuthHeaders(creds, env, fetchFn, ctx);
-      const res = await callJson(fetchFn, `${base}/feeds/products/stock`, {
-        method: 'PUT',
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ sellerSku: sku, quantity })
-      });
+      const { sku, quantity, res } = await this.sendStockUpdate(creds, env, item, fetchFn, ctx);
       if (!res.ok) throw pushInventoryHttpError('Jumia Vendor Center', res, 'دفع المخزون');
       return { ok: true, sku, quantity };
     }
@@ -1655,35 +1948,34 @@ const ADAPTERS = {
           returnReason: claimReason || (status === 3 ? 'مرتجع ترينديول' : ''),
           items: itemsText,
           orderItems,
-          createdAt: o.orderDate ? new Date(o.orderDate).toISOString() : nowIso()
+          createdAt: safeIsoDate(o.orderDate)
         };
       }).filter((o) => o.externalRef);
 
       return { products, orders };
     },
 
-    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
-      const base = env === 'sandbox' ? PLATFORM_SCHEMAS.t.sandboxBaseUrl : PLATFORM_SCHEMAS.t.defaultBaseUrl;
-      const sid = encodeURIComponent(creds.supplierId);
-      const res = await callWithRetry(() => callJson(fetchFn, `${base}/integration/inventory/sellers/${sid}/products/price-and-inventory`, {
-        method: 'POST',
-        headers: { ...this.headers(creds), 'content-type': 'application/json' },
-        body: JSON.stringify({ items: [{ barcode: sku, quantity: Math.max(0, Math.round(Number(qty) || 0)) }] })
-      }), ctx.retryOpts);
-      if (!res.ok) throw connectorHttpError('Trendyol', res, 'تحديث مخزون');
-      return { ok: true, sku, qty };
-    },
-
-    async pushInventory(creds, env, item, fetchFn) {
+    async sendStockUpdate(creds, env, item, fetchFn, ctx = {}) {
       const sku = String(item?.sku || '').trim();
       const quantity = Math.max(0, Math.floor(Number(item?.quantity ?? 0) || 0));
       const base = env === 'sandbox' ? PLATFORM_SCHEMAS.t.sandboxBaseUrl : PLATFORM_SCHEMAS.t.defaultBaseUrl;
       const sid = encodeURIComponent(creds.supplierId);
-      const res = await callJson(fetchFn, `${base}/integration/inventory/sellers/${sid}/products/price-and-inventory`, {
+      const send = () => callJson(fetchFn, `${base}/integration/inventory/sellers/${sid}/products/price-and-inventory`, {
         method: 'POST',
         headers: { ...this.headers(creds), 'content-type': 'application/json' },
         body: JSON.stringify({ items: [{ barcode: sku, quantity }] })
       });
+      return { sku, quantity, res: ctx.withRetry ? await callWithRetry(send, ctx.retryOpts) : await send() };
+    },
+
+    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
+      const { res } = await this.sendStockUpdate(creds, env, { sku, quantity: qty }, fetchFn, { ...ctx, withRetry: true });
+      if (!res.ok) throw connectorHttpError('Trendyol', res, 'تحديث مخزون');
+      return { ok: true, sku, qty };
+    },
+
+    async pushInventory(creds, env, item, fetchFn, ctx = {}) {
+      const { sku, quantity, res } = await this.sendStockUpdate(creds, env, item, fetchFn, ctx);
       if (!res.ok) throw pushInventoryHttpError('Trendyol', res, 'دفع المخزون');
       return { ok: true, sku, quantity };
     }
@@ -1706,9 +1998,10 @@ const ADAPTERS = {
     },
 
     async test(creds, env, fetchFn, ctx = {}) {
-      const base = assertSafeExternalUrl(
+      const base = validateConnectorBaseUrl(
         creds.baseUrl || (env === 'sandbox' ? PLATFORM_SCHEMAS.k.sandboxBaseUrl : PLATFORM_SCHEMAS.k.defaultBaseUrl),
-        'رابط كنز API'
+        'رابط كنز API',
+        { cfg: ctx.cfg }
       );
       const res = await callWithRetry(() => callJson(fetchFn, `${base}/merchant/profile`, { headers: this.headers(creds) }), ctx.retryOpts);
       if (!res.ok) {
@@ -1722,9 +2015,10 @@ const ADAPTERS = {
     },
 
     async sync(creds, env, fetchFn, ctx = {}) {
-      const base = assertSafeExternalUrl(
+      const base = validateConnectorBaseUrl(
         creds.baseUrl || (env === 'sandbox' ? PLATFORM_SCHEMAS.k.sandboxBaseUrl : PLATFORM_SCHEMAS.k.defaultBaseUrl),
-        'رابط كنز API'
+        'رابط كنز API',
+        { cfg: ctx.cfg }
       );
       const headers = this.headers(creds);
 
@@ -1815,32 +2109,30 @@ const ADAPTERS = {
       return { products, orders };
     },
 
-    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
-      const base = assertSafeExternalUrl(
-        creds.baseUrl || (env === 'sandbox' ? PLATFORM_SCHEMAS.k.sandboxBaseUrl : PLATFORM_SCHEMAS.k.defaultBaseUrl),
-        'رابط كنز API'
-      );
-      const res = await callWithRetry(() => callJson(fetchFn, `${base}/products/${encodeURIComponent(sku)}/stock`, {
-        method: 'PATCH',
-        headers: { ...this.headers(creds), 'content-type': 'application/json' },
-        body: JSON.stringify({ sku, stock: Math.max(0, Math.round(Number(qty) || 0)) })
-      }), ctx.retryOpts);
-      if (!res.ok) throw connectorHttpError('Kenzz', res, 'تحديث مخزون');
-      return { ok: true, sku, qty };
-    },
-
-    async pushInventory(creds, env, item, fetchFn) {
+    async sendStockUpdate(creds, env, item, fetchFn, ctx = {}) {
       const sku = String(item?.sku || '').trim();
       const quantity = Math.max(0, Math.floor(Number(item?.quantity ?? 0) || 0));
-      const base = assertSafeExternalUrl(
+      const base = validateConnectorBaseUrl(
         creds.baseUrl || (env === 'sandbox' ? PLATFORM_SCHEMAS.k.sandboxBaseUrl : PLATFORM_SCHEMAS.k.defaultBaseUrl),
-        'رابط كنز API'
+        'رابط كنز API',
+        { cfg: ctx.cfg }
       );
-      const res = await callJson(fetchFn, `${base}/products/${encodeURIComponent(sku)}/inventory`, {
+      const send = () => callJson(fetchFn, `${base}/products/${encodeURIComponent(sku)}/inventory`, {
         method: 'PUT',
         headers: { ...this.headers(creds), 'content-type': 'application/json' },
         body: JSON.stringify({ sku, stock: quantity })
       });
+      return { sku, quantity, res: ctx.withRetry ? await callWithRetry(send, ctx.retryOpts) : await send() };
+    },
+
+    async pushStock(creds, env, sku, qty, fetchFn, ctx = {}) {
+      const { res } = await this.sendStockUpdate(creds, env, { sku, quantity: qty }, fetchFn, { ...ctx, withRetry: true });
+      if (!res.ok) throw connectorHttpError('Kenzz', res, 'تحديث مخزون');
+      return { ok: true, sku, qty };
+    },
+
+    async pushInventory(creds, env, item, fetchFn, ctx = {}) {
+      const { sku, quantity, res } = await this.sendStockUpdate(creds, env, item, fetchFn, ctx);
       if (!res.ok) throw pushInventoryHttpError('Kenzz', res, 'دفع المخزون');
       return { ok: true, sku, quantity };
     }
@@ -1854,29 +2146,55 @@ function createConnectors(app) {
   const { q, tx, cfg, cipher, notify, model } = app;
   const activeLocks = new Set();
   const tokenCache = new Map();
+  const jumiaRefreshLocks = new Map();
   const authFailCounts = new Map();
   let autoSyncRunning = false;
   let inventoryQueueRunning = false;
   let closed = false;
 
-  const safeFetch = (url, init = {}) => cfg.fetch(url, init);
-  const guardedFetch = cfg.dnsLookup
-    ? async (url, init = {}) => {
-      await assertSafeExternalUrlWithDns(url, 'رابط الـ API', { lookupFn: cfg.dnsLookup });
-      return safeFetch(url, init);
-    }
-    : cfg.fetch;
+  const guardedFetch = createGuardedFetch(cfg.fetch, cfg.dnsLookup, 'رابط الـ API');
+  const retryOpts = {
+    baseDelayMs: cfg.retryBaseMs ?? cfg.connectorRetryBaseMs ?? 40,
+    ...(cfg.maxRetryAfterMs !== undefined ? { maxRetryAfterMs: cfg.maxRetryAfterMs } : {})
+  };
 
-  const retryOpts = { baseDelayMs: cfg.connectorRetryBaseMs ?? 40 };
+  function buildAdapterCtx(userId, platform, extra = {}) {
+    return {
+      userId,
+      cfg,
+      tokenCache,
+      refreshLocks: jumiaRefreshLocks,
+      amazonClientId: cfg?.amazonClientId || '',
+      amazonClientSecret: cfg?.amazonClientSecret || '',
+      retryOpts,
+      onCredentialsUpdated: (nextCreds) => persistUpdatedCreds(userId, platform, nextCreds),
+      ...extra
+    };
+  }
 
-  function decryptRowCreds(row) {
+  function decryptRawRowCreds(row) {
     if (!row || !row.creds_enc) return {};
     try {
       const plain = cipher.decrypt(row.creds_enc);
-      return parseJson(plain, {});
+      const parsed = parseJson(plain, {});
+      return parsed && typeof parsed === 'object' ? parsed : {};
     } catch {
       return {};
     }
+  }
+
+  function resolveRowCreds(row, platform = row?.platform) {
+    const creds = decryptRawRowCreds(row);
+    if (platform === 'a') {
+      const serverCid = String(cfg?.amazonClientId || '').trim();
+      const serverCsec = String(cfg?.amazonClientSecret || '').trim();
+      const rawCid = String(creds.clientId || '').trim();
+      if (!rawCid && serverCid) creds.clientId = serverCid;
+      if (!String(creds.clientSecret || '').trim() && serverCsec && (!rawCid || !serverCid || rawCid === serverCid)) {
+        creds.clientSecret = serverCsec;
+      }
+    }
+    return creds;
   }
 
   /** حفظ تحديث تلقائي لمفاتيح الاتصال (مثل تدوير Jumia Refresh Token أو اكتشاف Shop ID) مشفّرًا بـ AES-256-GCM */
@@ -1886,6 +2204,15 @@ function createConnectors(app) {
       q('UPDATE marketplace_connections SET creds_enc = ?, updated_at = ? WHERE user_id = ? AND platform = ?')
         .run(enc, nowIso(), userId, platform);
     } catch (_) { /* لا نوقف المزامنة عند خطأ حفظ عارض */ }
+  }
+
+  function clearUserTokenState(userId) {
+    for (const k of tokenCache.keys()) {
+      if (k.includes(`:${userId}:`)) tokenCache.delete(k);
+    }
+    for (const k of jumiaRefreshLocks.keys()) {
+      if (k.includes(`:${userId}:`)) jumiaRefreshLocks.delete(k);
+    }
   }
 
   function formatRow(platform, row) {
@@ -1906,9 +2233,16 @@ function createConnectors(app) {
         stats: {}
       };
     }
-    const rawCreds = decryptRowCreds(row);
+    const rawCreds = decryptRawRowCreds(row);
+    const resolvedCreds = resolveRowCreds(row, platform);
     const masked = maskCredentials(platform, rawCreds);
-    const hasRequired = schema.fields.filter((f) => f.required).every((f) => Boolean(rawCreds[f.name]));
+    if (platform === 'a') {
+      if (!rawCreds.clientId && resolvedCreds.clientId) masked.clientId = resolvedCreds.clientId;
+      if (!rawCreds.clientSecret && resolvedCreds.clientSecret) {
+        masked.clientSecret = { configured: true, masked: '••••' };
+      }
+    }
+    const hasRequired = schema.fields.filter((f) => f.required).every((f) => Boolean(resolvedCreds[f.name]));
     return {
       platform,
       name: schema.name,
@@ -1956,16 +2290,14 @@ function createConnectors(app) {
     if (!PLATFORM_KEYS.includes(platform)) throw bad('منصة غير مدعومة');
     const env = environment === 'sandbox' ? 'sandbox' : 'production';
     const existingRow = getRow(userId, platform);
-    const existingCreds = decryptRowCreds(existingRow);
-    const merged = validateAndMergeCredentials(platform, credentials, existingCreds);
+    const existingCreds = decryptRawRowCreds(existingRow);
+    const merged = validateAndMergeCredentials(platform, credentials, existingCreds, { cfg });
     const enc = cipher.encrypt(JSON.stringify(merged));
     const now = nowIso();
     const endpointUrl = merged.baseUrl || (env === 'sandbox' ? PLATFORM_SCHEMAS[platform].sandboxBaseUrl : PLATFORM_SCHEMAS[platform].defaultBaseUrl);
 
     // مسح أي توكن مخزن مؤقتًا لهذا المستخدم والمنصة بعد تحديث المفاتيح
-    for (const k of tokenCache.keys()) {
-      if (k.includes(`:${userId}:`)) tokenCache.delete(k);
-    }
+    clearUserTokenState(userId);
 
     if (existingRow) {
       q(`UPDATE marketplace_connections
@@ -1984,9 +2316,7 @@ function createConnectors(app) {
   function deleteConnection(userId, platform) {
     if (!PLATFORM_KEYS.includes(platform)) throw bad('منصة غير مدعومة');
     q('DELETE FROM marketplace_connections WHERE user_id = ? AND platform = ?').run(userId, platform);
-    for (const k of tokenCache.keys()) {
-      if (k.includes(`:${userId}:`)) tokenCache.delete(k);
-    }
+    clearUserTokenState(userId);
     return formatRow(platform, null);
   }
 
@@ -2013,16 +2343,11 @@ function createConnectors(app) {
     if (!row || !row.creds_enc) {
       throw bad(`أضف بيانات API الخاصة بمنصة ${MARKETS[platform]?.name || platform} أولًا قبل اختبار الاتصال.`);
     }
-    const creds = decryptRowCreds(row);
+    const creds = resolveRowCreds(row, platform);
     const adapter = ADAPTERS[platform];
     const now = nowIso();
     try {
-      const res = await adapter.test(creds, row.environment || 'production', guardedFetch, {
-        userId,
-        tokenCache,
-        retryOpts,
-        onCredentialsUpdated: (nextCreds) => persistUpdatedCreds(userId, platform, nextCreds)
-      });
+      const res = await adapter.test(creds, row.environment || 'production', guardedFetch, buildAdapterCtx(userId, platform));
       authFailCounts.delete(`${userId}:${platform}`);
       q(`UPDATE marketplace_connections
          SET status = 'connected', last_tested_at = ?, last_error = '', updated_at = ?
@@ -2053,7 +2378,7 @@ function createConnectors(app) {
       return { live: false, platform, skipped: true, reason: 'لم يتم إدخال مفتاح API بعد' };
     }
     activeLocks.add(lockKey);
-    const creds = decryptRowCreds(row);
+    const creds = resolveRowCreds(row, platform);
     const adapter = ADAPTERS[platform];
     const startedAt = nowIso();
     const sourceName = PLATFORM_SOURCE[platform] || platform;
@@ -2061,22 +2386,26 @@ function createConnectors(app) {
     const runId = Number(q('INSERT INTO connector_sync_runs (user_id, platform, started_at) VALUES (?, ?, ?)').run(userId, platform, startedAt).lastInsertRowid);
 
     try {
-      const pulled = await adapter.sync(creds, row.environment || 'production', guardedFetch, {
-        userId,
+      const pulled = await adapter.sync(creds, row.environment || 'production', guardedFetch, buildAdapterCtx(userId, platform, {
         lastSyncAt: row.last_sync_at || null,
-        amazonPiiEnabled: Boolean(cfg.amazonPiiEnabled),
-        tokenCache,
-        retryOpts,
-        onCredentialsUpdated: (nextCreds) => persistUpdatedCreds(userId, platform, nextCreds)
-      });
+        amazonPiiEnabled: Boolean(cfg.amazonPiiEnabled)
+      }));
       authFailCounts.delete(lockKey);
       const now = nowIso();
       const summary = tx(() => {
         let importedProducts = 0;
         let updatedProducts = 0;
+        let skippedProductsOverLimit = 0;
         let importedOrders = 0;
         let updatedOrders = 0;
         let skippedOrders = 0;
+
+        const userRow = q('SELECT order_seq, plan FROM users WHERE id = ?').get(userId);
+        const userPlan = PLANS[userRow?.plan] || PLANS.free;
+        const maxProducts = userPlan && typeof userPlan.products === 'number' ? userPlan.products : null;
+        let currentProductCount = maxProducts !== null
+          ? Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(userId)?.n || 0)
+          : 0;
 
         // 1) تحديث/إضافة المنتجات أولًا مع الحفاظ الكامل على تكلفة الشراء اليدوية التي أدخلها التاجر
         const syncedProductIds = new Set();
@@ -2104,6 +2433,10 @@ function createConnectors(app) {
             syncedProductIds.add(prodId);
             updatedProducts++;
           } else {
+            if (maxProducts !== null && currentProductCount >= maxProducts) {
+              skippedProductsOverLimit++;
+              continue;
+            }
             const costIsEst = incomingCost > 0 ? 0 : 1;
             const insProd = q(`INSERT INTO products (user_id, name, sku, cat, markets, price, cost, cost_is_estimated, stock, approval_status, source, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)`)
@@ -2111,6 +2444,7 @@ function createConnectors(app) {
             prodId = Number(insProd.lastInsertRowid);
             syncedProductIds.add(prodId);
             importedProducts++;
+            currentProductCount++;
           }
           q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
              VALUES (?, ?, ?, ?, ?, 'idle', ?)
@@ -2133,7 +2467,6 @@ function createConnectors(app) {
         }
 
         // 2) تحديث/إضافة الطلبات + ربط العملاء (CRM) + ربط order_items + استهلاك FIFO COGS + خصم المخزون
-        const userRow = q('SELECT order_seq FROM users WHERE id = ?').get(userId);
         let nextSeq = Number(userRow?.order_seq || 1000);
         for (const o of pulled.orders || []) {
           const extRef = String(o.externalRef || '').slice(0, 80);
@@ -2144,7 +2477,7 @@ function createConnectors(app) {
           const incomingTrack = safeTrackingUrl(o.trackingUrl);
           const incomingReturnReason = String(o.returnReason || '').trim().slice(0, 200);
 
-          const exists = q('SELECT id, status, total, delivered_at, cancelled_at, return_reason, awb_number, tracking_url FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
+          const exists = q('SELECT id, status, total, delivered_at, cancelled_at, return_reason, awb_number, tracking_url, fulfillment_channel, approval_status FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
             .get(userId, platform, extRef);
           if (exists) {
             const nextDeliveredAt = nextStatus === 2 && !exists.delivered_at ? now : exists.delivered_at;
@@ -2160,11 +2493,39 @@ function createConnectors(app) {
               || (incomingTotal > 0 && Math.abs(nextTotal - Number(exists.total || 0)) >= 0.01);
 
             if (changed) {
-              q(`UPDATE orders
-                 SET status = ?, total = ?, delivered_at = ?, cancelled_at = ?, return_reason = ?, awb_number = ?, tracking_url = ?
-                 WHERE id = ?`)
-                .run(nextStatus, nextTotal, nextDeliveredAt, nextCancelledAt, nextReturnReason, nextAwb, nextTrack, exists.id);
-              updatedOrders++;
+              const prevStatus = Number(exists.status);
+              const transitioningToReturnOrCancel = (nextStatus === 3 || nextStatus === 4) && (prevStatus === 0 || prevStatus === 1);
+              if (transitioningToReturnOrCancel) {
+                const upd = q(`UPDATE orders
+                   SET status = ?, total = ?, delivered_at = ?, cancelled_at = ?, return_reason = ?, awb_number = ?, tracking_url = ?
+                   WHERE id = ? AND user_id = ? AND status IN (0, 1)`)
+                  .run(nextStatus, nextTotal, nextDeliveredAt, nextCancelledAt, nextReturnReason, nextAwb, nextTrack, exists.id, userId);
+                if (upd.changes === 1) {
+                  updatedOrders++;
+                  const isMktFulfilled = /^(AFN|FBN|FBJ)$/i.test(String(exists.fulfillment_channel || o.fulfillmentChannel || '').trim());
+                  if (exists.approval_status !== 'rejected') {
+                    restoreFifoBatches(q, { userId, orderId: exists.id });
+                    if (!isMktFulfilled) {
+                      for (const it of q('SELECT product_id, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(exists.id)) {
+                        const pid = Number(it.product_id);
+                        if (!syncedProductIds.has(pid)) {
+                          q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                            .run(Math.max(0, Number(it.qty) || 0), now, pid, userId);
+                          stockAffectedProductIds.add(pid);
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  skippedOrders++;
+                }
+              } else {
+                q(`UPDATE orders
+                   SET status = ?, total = ?, delivered_at = ?, cancelled_at = ?, return_reason = ?, awb_number = ?, tracking_url = ?
+                   WHERE id = ? AND user_id = ?`)
+                  .run(nextStatus, nextTotal, nextDeliveredAt, nextCancelledAt, nextReturnReason, nextAwb, nextTrack, exists.id, userId);
+                updatedOrders++;
+              }
             } else {
               skippedOrders++;
             }
@@ -2267,7 +2628,18 @@ function createConnectors(app) {
         }
         q('UPDATE users SET order_seq = ?, last_sync_at = ? WHERE id = ?').run(nextSeq, now, userId);
 
-        const stats = { importedProducts, updatedProducts, importedOrders, updatedOrders, skippedOrders, lastRunAt: now };
+        const stats = {
+          importedProducts,
+          updatedProducts,
+          skippedProductsOverLimit,
+          importedOrders,
+          updatedOrders,
+          skippedOrders,
+          lastRunAt: now,
+          ...(skippedProductsOverLimit > 0
+            ? { warning: `تم تخطي ${skippedProductsOverLimit} منتج جديد لتجاوز الحد الأقصى لباقة ${userPlan.name} (${maxProducts} منتج).` }
+            : {})
+        };
         q(`UPDATE marketplace_connections
            SET status = 'connected', last_sync_at = ?, last_tested_at = COALESCE(last_tested_at, ?), last_error = '', stats_json = ?, updated_at = ?
            WHERE user_id = ? AND platform = ?`)
@@ -2363,10 +2735,11 @@ function createConnectors(app) {
    * جدولة دفع تحديثات المخزون ثنائي الاتجاه إلى جميع الأسواق المتصلة للمنتج عبر طابور SQLite (sync_outbox)
    */
   function enqueueStockPush(userId, product) {
-    if (!product || !product.sku) return 0;
+    if (closed || !product || !product.sku) return 0;
     const marketsStr = String(product.markets || '');
     const activeConns = q(`SELECT platform FROM marketplace_connections
       WHERE user_id = ? AND enabled = 1 AND creds_enc <> '' AND status IN ('connected', 'configured')`).all(userId);
+    const publishedStock = Math.max(0, Math.floor(Number(product.stock || 0)) - Math.max(0, Math.floor(Number(product.safety_stock || 0))));
     const now = nowIso();
     let queued = 0;
     for (const c of activeConns) {
@@ -2374,11 +2747,11 @@ function createConnectors(app) {
       const existing = q("SELECT id FROM sync_outbox WHERE user_id = ? AND platform = ? AND sku = ? AND status = 'pending'").get(userId, c.platform, product.sku);
       if (existing) {
         q('UPDATE sync_outbox SET qty = ?, product_id = ?, next_retry_at = ?, updated_at = ? WHERE id = ?')
-          .run(Math.max(0, Number(product.stock) || 0), product.id || null, now, now, existing.id);
+          .run(publishedStock, product.id || null, now, now, existing.id);
       } else {
         q(`INSERT INTO sync_outbox (user_id, platform, product_id, sku, qty, status, attempts, next_retry_at, last_error, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, '', ?, ?)`)
-          .run(userId, c.platform, product.id || null, product.sku, Math.max(0, Number(product.stock) || 0), now, now, now);
+          .run(userId, c.platform, product.id || null, product.sku, publishedStock, now, now, now);
       }
       queued++;
     }
@@ -2397,15 +2770,39 @@ function createConnectors(app) {
       const now = nowIso();
       const maxJobs = Math.min(100, Math.max(1, Number(limit) || 20));
       const jobs = userId != null
-        ? q(`SELECT * FROM sync_outbox
-             WHERE user_id = ? AND status = 'pending' AND next_retry_at <= ?
-             ORDER BY id ASC LIMIT ?`).all(Number(userId), now, maxJobs)
-        : q(`SELECT * FROM sync_outbox
-             WHERE status = 'pending' AND next_retry_at <= ?
-             ORDER BY id ASC LIMIT ?`).all(now, maxJobs);
+        ? q(`SELECT so.* FROM sync_outbox so
+             JOIN users u ON u.id = so.user_id
+             WHERE so.user_id = ? AND so.status = 'pending' AND so.next_retry_at <= ?
+               AND u.status = 'active' AND u.is_demo = 0
+             ORDER BY so.id ASC LIMIT ?`).all(Number(userId), now, maxJobs)
+        : q(`SELECT so.* FROM sync_outbox so
+             JOIN users u ON u.id = so.user_id
+             WHERE so.status = 'pending' AND so.next_retry_at <= ?
+               AND u.status = 'active' AND u.is_demo = 0
+             ORDER BY so.id ASC LIMIT ?`).all(now, maxJobs);
       for (const job of jobs) {
+        if (closed) break;
         processed++;
-        const row = q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ?').get(job.user_id, job.platform);
+        const jobUpdatedAt = String(job.updated_at || '');
+        const coveredByInvQueue = job.product_id != null
+          ? q(`SELECT id FROM inventory_sync_queue
+               WHERE user_id = ? AND product_id = ? AND platform = ?
+                 AND (status IN ('pending', 'processing')
+                   OR (status = 'done' AND updated_at > ?)
+                   OR (status = 'done' AND updated_at = ? AND desired_stock = ?))
+               LIMIT 1`).get(job.user_id, job.product_id, job.platform, jobUpdatedAt, jobUpdatedAt, Number(job.qty || 0))
+          : q(`SELECT id FROM inventory_sync_queue
+               WHERE user_id = ? AND channel_sku = ? AND platform = ?
+                 AND (status IN ('pending', 'processing')
+                   OR (status = 'done' AND updated_at > ?)
+                   OR (status = 'done' AND updated_at = ? AND desired_stock = ?))
+               LIMIT 1`).get(job.user_id, job.sku, job.platform, jobUpdatedAt, jobUpdatedAt, Number(job.qty || 0));
+        if (coveredByInvQueue) {
+          q("UPDATE sync_outbox SET status = 'done', last_error = '', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
+          succeeded++;
+          continue;
+        }
+        const row = q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ? AND enabled = 1').get(job.user_id, job.platform);
         const adapter = ADAPTERS[job.platform];
         if (!row || !row.creds_enc || !adapter || typeof adapter.pushStock !== 'function') {
           q("UPDATE sync_outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
@@ -2414,13 +2811,12 @@ function createConnectors(app) {
           continue;
         }
         try {
-          const creds = decryptRowCreds(row);
-          await adapter.pushStock(creds, row.environment || 'production', job.sku, job.qty, guardedFetch, {
-            userId: job.user_id,
-            tokenCache,
-            retryOpts,
-            onCredentialsUpdated: (updated) => persistUpdatedCreds(job.user_id, job.platform, updated)
-          });
+          const creds = resolveRowCreds(row, job.platform);
+          const linkRow = job.product_id != null
+            ? q('SELECT channel_sku FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?').get(job.user_id, job.product_id, job.platform)
+            : null;
+          const targetSku = String(linkRow?.channel_sku || job.sku || '').trim();
+          await adapter.pushStock(creds, row.environment || 'production', targetSku, job.qty, guardedFetch, buildAdapterCtx(job.user_id, job.platform));
           q("UPDATE sync_outbox SET status = 'done', last_error = '', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
           succeeded++;
         } catch (err) {
@@ -2613,16 +3009,27 @@ function createConnectors(app) {
     let retrying = 0;
     try {
       const now = nowIso();
-      const jobs = q(`SELECT * FROM inventory_sync_queue
-        WHERE status = 'pending' AND next_retry_at <= ?
-        ORDER BY id ASC LIMIT ?`).all(now, Math.min(100, Math.max(1, Number(limit) || 25)));
+      const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
+      q(`UPDATE inventory_sync_queue
+         SET status = 'pending', next_retry_at = ?, updated_at = ?
+         WHERE status = 'processing' AND updated_at < ?`)
+        .run(now, now, staleBefore);
+
+      const jobs = q(`SELECT isq.* FROM inventory_sync_queue isq
+        JOIN users u ON u.id = isq.user_id
+        WHERE isq.status = 'pending' AND isq.next_retry_at <= ?
+          AND u.status = 'active' AND u.is_demo = 0
+        ORDER BY isq.id ASC LIMIT ?`).all(now, Math.min(100, Math.max(1, Number(limit) || 25)));
 
       for (const job of jobs) {
         if (closed) break;
+        const tsNow = nowIso();
+        const claim = q("UPDATE inventory_sync_queue SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'")
+          .run(tsNow, job.id);
+        if (claim.changes !== 1) continue;
         processed++;
         const row = q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ? AND enabled = 1').get(job.user_id, job.platform);
         const adapter = ADAPTERS[job.platform];
-        const tsNow = nowIso();
 
         if (!row || !row.creds_enc || !adapter || typeof adapter.pushInventory !== 'function') {
           const msg = 'لا يوجد اتصال API نشط لهذه المنصة';
@@ -2634,10 +3041,8 @@ function createConnectors(app) {
           continue;
         }
 
-        q("UPDATE inventory_sync_queue SET status = 'processing', updated_at = ? WHERE id = ?").run(tsNow, job.id);
-
         try {
-          const creds = decryptRowCreds(row);
+          const creds = resolveRowCreds(row, job.platform);
           const linkRow = q('SELECT external_id FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?')
             .get(job.user_id, job.product_id, job.platform);
           await adapter.pushInventory(
@@ -2651,12 +3056,9 @@ function createConnectors(app) {
               externalId: linkRow?.external_id || ''
             },
             guardedFetch,
-            {
-              userId: job.user_id,
-              tokenCache,
-              retryOpts: { ...retryOpts, maxRetries: 0 },
-              onCredentialsUpdated: (updated) => persistUpdatedCreds(job.user_id, job.platform, updated)
-            }
+            buildAdapterCtx(job.user_id, job.platform, {
+              retryOpts: { ...retryOpts, maxRetries: 0 }
+            })
           );
 
           const doneAt = nowIso();
@@ -2776,13 +3178,8 @@ function createConnectors(app) {
     if (!adapter || typeof adapter.syncFinances !== 'function') {
       throw bad('سحب التسويات المالية التلقائي عبر API متاح حاليًا لأمازون مصر؛ يمكنك رفع ملف تسويات نون وجوميا عبر استيراد CSV.');
     }
-    const creds = decryptRowCreds(row);
-    const pulled = await adapter.syncFinances(creds, row.environment || 'production', sinceIso, guardedFetch, {
-      userId,
-      tokenCache,
-      retryOpts,
-      onCredentialsUpdated: (updated) => persistUpdatedCreds(userId, platform, updated)
-    });
+    const creds = resolveRowCreds(row, platform);
+    const pulled = await adapter.syncFinances(creds, row.environment || 'production', sinceIso, guardedFetch, buildAdapterCtx(userId, platform));
 
     const now = nowIso();
     const summary = tx(() => {
@@ -2871,13 +3268,16 @@ module.exports = {
   normalizeMarketplaceStatus,
   parseTsv,
   getSetCookies,
+  safeIsoDate,
   isPrivateOrReservedIp,
   isPrivateIp: isPrivateOrReservedIp,
   assertSafeExternalUrl,
+  validateConnectorBaseUrl,
   assertSafeExternalUrlWithDns,
   assertSafeResolvedUrl: assertSafeExternalUrlWithDns,
   resolveAndVerifyPublicAddress,
   safeTrackingUrl,
+  createGuardedFetch,
   pinnedHttpsRequest,
   callJson,
   callRaw,

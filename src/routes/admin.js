@@ -2,6 +2,7 @@
 // واجهة الإدارة (/api/admin/*): محمية بالكامل بـ requireAdmin، وكل إجراء يُوثَّق في جدول audit_log
 const { HttpError, bad, text, money, integer, oneOf, latin, round2, nowIso } = require('../util');
 const { PLANS } = require('../domain');
+const { consumeFifoCost, restoreFifoBatches } = require('../profit-engine');
 
 const DAY_MS = 86400_000;
 
@@ -344,14 +345,24 @@ module.exports = (r, app) => {
       q('UPDATE orders SET approval_status = ?, reject_reason = ? WHERE id = ?')
         .run(decision, reason, o.id);
 
-      // إذا رُفض الطلب وكان قد خُصم من المخزون، نُعيد الكميات للمنتجات
+      // إذا رُفض الطلب وكان قد خُصم من المخزون، نُعيد الكميات ودُفعات FIFO للمنتجات
       if (decision === 'rejected' && prevApproval !== 'rejected' && o.status !== 3 && o.status !== 4) {
         for (const it of q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id)) {
           q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
         }
+        try { restoreFifoBatches(q, { userId: o.user_id, orderId: o.id }); } catch (_) {}
       } else if (decision === 'approved' && prevApproval === 'rejected' && o.status !== 3 && o.status !== 4) {
-        for (const it of q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id)) {
+        const ordItems = q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id);
+        let costTotal = 0;
+        for (const it of ordItems) {
           q('UPDATE products SET stock = MAX(0, stock - ?), updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
+          try {
+            const fifo = consumeFifoCost(q, { userId: o.user_id, productId: it.product_id, qty: it.qty, orderId: o.id });
+            costTotal += fifo.totalCost;
+          } catch (_) {}
+        }
+        if (ordItems.length > 0 && costTotal > 0) {
+          q('UPDATE orders SET cost_total = ? WHERE id = ?').run(round2(costTotal), o.id);
         }
       }
 
@@ -466,6 +477,7 @@ module.exports = (r, app) => {
     const cur = q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
     if (!cur) throw new HttpError(404, 'الكوبون غير موجود');
     const code = body.code !== undefined ? latin(text(body.code, 'كود الكوبون', { min: 2, max: 30 })).toUpperCase().replace(/\s+/g, '') : cur.code;
+    if (!/^[A-Z0-9_-]{2,30}$/.test(code)) throw bad('كود الكوبون يجب أن يتكون من حروف إنجليزية وأرقام فقط');
     const type = body.type !== undefined ? oneOf(body.type, ['pct', 'fixed'], 'نوع الخصم') : cur.type;
     const rawVal = body.value !== undefined ? body.value : body.pct;
     const value = rawVal !== undefined ? money(rawVal, 'قيمة الخصم', { min: 1, max: type === 'pct' ? 100 : 100_000 }) : cur.value;
@@ -475,8 +487,13 @@ module.exports = (r, app) => {
     const maxUses = body.maxUses !== undefined ? (body.maxUses === '' || body.maxUses == null ? null : integer(body.maxUses, 'الحد الأقصى', { min: 1, max: 1_000_000 })) : cur.max_uses;
     const expiresAt = body.expiresAt !== undefined ? (body.expiresAt ? String(body.expiresAt).trim() : null) : cur.expires_at;
 
-    q('UPDATE coupons SET code = ?, type = ?, value = ?, desc = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
-      .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, cur.id);
+    try {
+      q('UPDATE coupons SET code = ?, type = ?, value = ?, desc = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
+        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, cur.id);
+    } catch (e) {
+      if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
+      throw e;
+    }
     logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code, type, value, active: Boolean(active) }, ip);
     return { ok: true, coupon: model.couponOf(q('SELECT * FROM coupons WHERE id = ?').get(cur.id)) };
   }, { admin: true });
