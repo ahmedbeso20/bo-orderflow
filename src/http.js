@@ -120,24 +120,27 @@ function createLimiter({ maxEntries = 50_000 } = {}) {
   };
 }
 
-/** محدّد معدّل طلبات دائم محفوظ في SQLite (للمفاتيح الأمنية الحساسة) */
+/** محدّد معدّل طلبات دائم محفوظ في قاعدة البيانات (SQLite أو PostgreSQL) للمفاتيح الأمنية الحساسة */
 function createSqliteLimiter(q, { maxRows = 100_000 } = {}) {
-  const purge = (now = Date.now()) => q('DELETE FROM rate_limits WHERE reset_at <= ?').run(now).changes || 0;
+  const purge = async (now = Date.now()) => {
+    const res = await q('DELETE FROM rate_limits WHERE reset_at <= ?').run(now);
+    return res?.changes || 0;
+  };
   return {
-    hit(key, max, windowMs) {
+    async hit(key, max, windowMs) {
       const now = Date.now();
       const k = String(key);
-      const exists = q('SELECT 1 FROM rate_limits WHERE key = ?').get(k);
+      const exists = await q('SELECT 1 FROM rate_limits WHERE key = ?').get(k);
       if (!exists) {
-        let total = Number(q('SELECT COUNT(*) AS c FROM rate_limits').get()?.c || 0);
+        let total = Number((await q('SELECT COUNT(*) AS c FROM rate_limits').get())?.c || 0);
         if (total >= maxRows) {
-          purge(now);
-          total = Number(q('SELECT COUNT(*) AS c FROM rate_limits').get()?.c || 0);
+          await purge(now);
+          total = Number((await q('SELECT COUNT(*) AS c FROM rate_limits').get())?.c || 0);
           if (total >= maxRows) return false;
         }
       }
       const nextReset = now + windowMs;
-      const row = q(`
+      const row = await q(`
         INSERT INTO rate_limits (key, n, reset_at)
         VALUES (?, 1, ?)
         ON CONFLICT(key) DO UPDATE SET
@@ -147,13 +150,13 @@ function createSqliteLimiter(q, { maxRows = 100_000 } = {}) {
       `).get(k, nextReset, now, now, nextReset);
       return (row ? Number(row.n) : 1) <= max;
     },
-    size() {
-      return Number(q('SELECT COUNT(*) AS c FROM rate_limits WHERE reset_at > ?').get(Date.now())?.c || 0);
+    async size() {
+      return Number((await q('SELECT COUNT(*) AS c FROM rate_limits WHERE reset_at > ?').get(Date.now()))?.c || 0);
     },
-    reset(key) {
-      q('DELETE FROM rate_limits WHERE key = ?').run(String(key));
+    async reset(key) {
+      await q('DELETE FROM rate_limits WHERE key = ?').run(String(key));
     },
-    purge() {
+    async purge() {
       return purge(Date.now());
     },
     stop() {}

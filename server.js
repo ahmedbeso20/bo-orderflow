@@ -22,10 +22,19 @@ app.server.on('error', (err) => {
   process.exit(1);
 });
 
-app.server.listen(port, host, () => {
-  console.log(`OrderFlow يعمل على http://${host}:${port}`);
-  if (!geminiKey) console.log('تنبيه: GEMINI_API_KEY غير مضبوط — ستعمل ميزات الذكاء الاصطناعي بقوالب جاهزة.');
-});
+Promise.resolve(app.ready)
+  .then(() => {
+    app.server.listen(port, host, () => {
+      const dbLabel = app.cfg.databaseUrl ? 'PostgreSQL (Supabase)' : `SQLite (${app.cfg.dbFile})`;
+      const storageLabel = app.app?.storage?.enabled ? 'Supabase Storage' : 'Local Disk';
+      console.log(`OrderFlow يعمل على http://${host}:${port} | DB: ${dbLabel} | Storage: ${storageLabel}`);
+      if (!geminiKey) console.log('تنبيه: GEMINI_API_KEY غير مضبوط — ستعمل ميزات الذكاء الاصطناعي بقوالب جاهزة.');
+    });
+  })
+  .catch((err) => {
+    console.error('[server] تعذر تهيئة قاعدة البيانات أو التطبيق:', err);
+    process.exit(1);
+  });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => app.close().then(() => process.exit(0)));

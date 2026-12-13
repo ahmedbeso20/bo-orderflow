@@ -1564,7 +1564,7 @@ const ADAPTERS = {
           if (rotatedRefresh && rotatedRefresh !== creds.apiKey) {
             creds.apiKey = rotatedRefresh;
             if (typeof ctx.onCredentialsUpdated === 'function') {
-              ctx.onCredentialsUpdated({ ...creds, apiKey: rotatedRefresh });
+              await ctx.onCredentialsUpdated({ ...creds, apiKey: rotatedRefresh });
             }
           }
 
@@ -1602,7 +1602,7 @@ const ADAPTERS = {
       const discoveredShopId = !creds.shopId && shops[0]?.id ? String(shops[0].id) : creds.shopId;
       if (!creds.shopId && discoveredShopId && typeof ctx.onCredentialsUpdated === 'function') {
         creds.shopId = discoveredShopId;
-        ctx.onCredentialsUpdated({ ...creds, shopId: discoveredShopId });
+        await ctx.onCredentialsUpdated({ ...creds, shopId: discoveredShopId });
       }
       return {
         ok: true,
@@ -2198,10 +2198,10 @@ function createConnectors(app) {
   }
 
   /** حفظ تحديث تلقائي لمفاتيح الاتصال (مثل تدوير Jumia Refresh Token أو اكتشاف Shop ID) مشفّرًا بـ AES-256-GCM */
-  function persistUpdatedCreds(userId, platform, nextCreds) {
+  async function persistUpdatedCreds(userId, platform, nextCreds) {
     try {
       const enc = cipher.encrypt(JSON.stringify(nextCreds));
-      q('UPDATE marketplace_connections SET creds_enc = ?, updated_at = ? WHERE user_id = ? AND platform = ?')
+      await q('UPDATE marketplace_connections SET creds_enc = ?, updated_at = ? WHERE user_id = ? AND platform = ?')
         .run(enc, nowIso(), userId, platform);
     } catch (_) { /* لا نوقف المزامنة عند خطأ حفظ عارض */ }
   }
@@ -2259,37 +2259,37 @@ function createConnectors(app) {
     };
   }
 
-  function listForUser(userId) {
-    const rows = q('SELECT * FROM marketplace_connections WHERE user_id = ?').all(userId);
+  async function listForUser(userId) {
+    const rows = await q('SELECT * FROM marketplace_connections WHERE user_id = ?').all(userId);
     const byPlatform = new Map(rows.map((r) => [r.platform, r]));
     return PLATFORM_KEYS.map((p) => formatRow(p, byPlatform.get(p)));
   }
 
-  function listSyncRuns(userId, limit = 10) {
-    return q(`SELECT id, platform, started_at, finished_at, orders_new, orders_updated, error
+  async function listSyncRuns(userId, limit = 10) {
+    const rows = await q(`SELECT id, platform, started_at, finished_at, orders_new, orders_updated, error
       FROM connector_sync_runs WHERE user_id = ? ORDER BY id DESC LIMIT ?`)
-      .all(userId, Math.min(50, Math.max(1, Number(limit) || 10)))
-      .map((r) => ({
-        id: r.id,
-        platform: r.platform,
-        platformName: MARKETS[r.platform]?.name || r.platform,
-        startedAt: r.started_at,
-        finishedAt: r.finished_at,
-        ordersNew: r.orders_new,
-        ordersUpdated: r.orders_updated,
-        error: r.error || ''
-      }));
+      .all(userId, Math.min(50, Math.max(1, Number(limit) || 10)));
+    return rows.map((r) => ({
+      id: r.id,
+      platform: r.platform,
+      platformName: MARKETS[r.platform]?.name || r.platform,
+      startedAt: r.started_at,
+      finishedAt: r.finished_at,
+      ordersNew: r.orders_new,
+      ordersUpdated: r.orders_updated,
+      error: r.error || ''
+    }));
   }
 
-  function getRow(userId, platform) {
+  async function getRow(userId, platform) {
     if (!PLATFORM_KEYS.includes(platform)) throw bad('منصة غير مدعومة');
-    return q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ?').get(userId, platform);
+    return await q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ?').get(userId, platform);
   }
 
-  function saveConnection(userId, platform, { credentials, environment = 'production', enabled = true }) {
+  async function saveConnection(userId, platform, { credentials, environment = 'production', enabled = true }) {
     if (!PLATFORM_KEYS.includes(platform)) throw bad('منصة غير مدعومة');
     const env = environment === 'sandbox' ? 'sandbox' : 'production';
-    const existingRow = getRow(userId, platform);
+    const existingRow = await getRow(userId, platform);
     const existingCreds = decryptRawRowCreds(existingRow);
     const merged = validateAndMergeCredentials(platform, credentials, existingCreds, { cfg });
     const enc = cipher.encrypt(JSON.stringify(merged));
@@ -2300,27 +2300,27 @@ function createConnectors(app) {
     clearUserTokenState(userId);
 
     if (existingRow) {
-      q(`UPDATE marketplace_connections
+      await q(`UPDATE marketplace_connections
          SET enabled = ?, environment = ?, creds_enc = ?, endpoint_url = ?, status = 'configured', last_error = '', updated_at = ?
          WHERE user_id = ? AND platform = ?`)
         .run(enabled ? 1 : 0, env, enc, endpointUrl, now, userId, platform);
     } else {
-      q(`INSERT INTO marketplace_connections
+      await q(`INSERT INTO marketplace_connections
          (user_id, platform, enabled, environment, creds_enc, endpoint_url, status, last_error, stats_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'configured', '', '{}', ?, ?)`)
         .run(userId, platform, enabled ? 1 : 0, env, enc, endpointUrl, now, now);
     }
-    return formatRow(platform, getRow(userId, platform));
+    return formatRow(platform, await getRow(userId, platform));
   }
 
-  function deleteConnection(userId, platform) {
+  async function deleteConnection(userId, platform) {
     if (!PLATFORM_KEYS.includes(platform)) throw bad('منصة غير مدعومة');
-    q('DELETE FROM marketplace_connections WHERE user_id = ? AND platform = ?').run(userId, platform);
+    await q('DELETE FROM marketplace_connections WHERE user_id = ? AND platform = ?').run(userId, platform);
     clearUserTokenState(userId);
     return formatRow(platform, null);
   }
 
-  function recordAuthFailure(userId, platform, err) {
+  async function recordAuthFailure(userId, platform, err) {
     const key = `${userId}:${platform}`;
     if (!err || !err.authFailure) {
       authFailCounts.delete(key);
@@ -2330,16 +2330,18 @@ function createConnectors(app) {
     authFailCounts.set(key, next);
     if (next >= 3 && typeof app.sendSecurityAlert === 'function') {
       authFailCounts.set(key, 0);
-      app.sendSecurityAlert({
-        severity: 'medium',
-        title: `فشل متكرر في مصادقة موصّل ${MARKETS[platform]?.name || platform}`,
-        details: { userId, platform, status: err.upstreamStatus || 401 }
-      }).catch(() => {});
+      try {
+        await app.sendSecurityAlert({
+          severity: 'medium',
+          title: `فشل متكرر في مصادقة موصّل ${MARKETS[platform]?.name || platform}`,
+          details: { userId, platform, status: err.upstreamStatus || 401 }
+        });
+      } catch (_) {}
     }
   }
 
   async function testConnection(userId, platform) {
-    const row = getRow(userId, platform);
+    const row = await getRow(userId, platform);
     if (!row || !row.creds_enc) {
       throw bad(`أضف بيانات API الخاصة بمنصة ${MARKETS[platform]?.name || platform} أولًا قبل اختبار الاتصال.`);
     }
@@ -2349,19 +2351,19 @@ function createConnectors(app) {
     try {
       const res = await adapter.test(creds, row.environment || 'production', guardedFetch, buildAdapterCtx(userId, platform));
       authFailCounts.delete(`${userId}:${platform}`);
-      q(`UPDATE marketplace_connections
+      await q(`UPDATE marketplace_connections
          SET status = 'connected', last_tested_at = ?, last_error = '', updated_at = ?
          WHERE user_id = ? AND platform = ?`)
         .run(now, now, userId, platform);
-      return { ok: true, message: res.message, meta: res.meta || {}, connection: formatRow(platform, getRow(userId, platform)) };
+      return { ok: true, message: res.message, meta: res.meta || {}, connection: formatRow(platform, await getRow(userId, platform)) };
     } catch (err) {
-      recordAuthFailure(userId, platform, err);
+      await recordAuthFailure(userId, platform, err);
       const errMsg = String(err?.message || 'فشل الاتصال بالمنصة').slice(0, 300);
-      q(`UPDATE marketplace_connections
+      await q(`UPDATE marketplace_connections
          SET status = 'error', last_tested_at = ?, last_error = ?, updated_at = ?
          WHERE user_id = ? AND platform = ?`)
         .run(now, errMsg, now, userId, platform);
-      return { ok: false, message: errMsg, connection: formatRow(platform, getRow(userId, platform)) };
+      return { ok: false, message: errMsg, connection: formatRow(platform, await getRow(userId, platform)) };
     }
   }
 
@@ -2373,7 +2375,7 @@ function createConnectors(app) {
     if (activeLocks.has(lockKey)) {
       return { live: true, ok: false, skipped: true, platform, reason: 'عملية مزامنة جارية بالفعل لهذه المنصة' };
     }
-    const row = getRow(userId, platform);
+    const row = await getRow(userId, platform);
     if (!row || !row.creds_enc) {
       return { live: false, platform, skipped: true, reason: 'لم يتم إدخال مفتاح API بعد' };
     }
@@ -2383,7 +2385,8 @@ function createConnectors(app) {
     const startedAt = nowIso();
     const sourceName = PLATFORM_SOURCE[platform] || platform;
     const defaultCourier = DEFAULT_PLATFORM_COURIER[platform] || 'بوسطة';
-    const runId = Number(q('INSERT INTO connector_sync_runs (user_id, platform, started_at) VALUES (?, ?, ?)').run(userId, platform, startedAt).lastInsertRowid);
+    const runInfo = await q('INSERT INTO connector_sync_runs (user_id, platform, started_at) VALUES (?, ?, ?)').run(userId, platform, startedAt);
+    const runId = Number(runInfo.lastInsertRowid);
 
     try {
       const pulled = await adapter.sync(creds, row.environment || 'production', guardedFetch, buildAdapterCtx(userId, platform, {
@@ -2392,7 +2395,7 @@ function createConnectors(app) {
       }));
       authFailCounts.delete(lockKey);
       const now = nowIso();
-      const summary = tx(() => {
+      const summary = await tx(async () => {
         let importedProducts = 0;
         let updatedProducts = 0;
         let skippedProductsOverLimit = 0;
@@ -2400,11 +2403,11 @@ function createConnectors(app) {
         let updatedOrders = 0;
         let skippedOrders = 0;
 
-        const userRow = q('SELECT order_seq, plan FROM users WHERE id = ?').get(userId);
+        const userRow = await q('SELECT order_seq, plan FROM users WHERE id = ?').get(userId);
         const userPlan = PLANS[userRow?.plan] || PLANS.free;
         const maxProducts = userPlan && typeof userPlan.products === 'number' ? userPlan.products : null;
         let currentProductCount = maxProducts !== null
-          ? Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(userId)?.n || 0)
+          ? Number((await q('SELECT COUNT(*) AS n FROM products WHERE user_id = ?').get(userId))?.n || 0)
           : 0;
 
         // 1) تحديث/إضافة المنتجات أولًا مع الحفاظ الكامل على تكلفة الشراء اليدوية التي أدخلها التاجر
@@ -2416,9 +2419,9 @@ function createConnectors(app) {
           const incomingPrice = Number(p.price) > 0 ? round2(Number(p.price)) : 0;
           const incomingCost = Number(p.cost) > 0 ? round2(Number(p.cost)) : 0;
           const incomingStock = Math.max(0, Math.round(Number(p.stock) || 0));
-          const linkMatch = q('SELECT product_id FROM product_channel_links WHERE user_id = ? AND platform = ? AND LOWER(channel_sku) = LOWER(?)').get(userId, platform, sku);
-          const existing = (linkMatch && q('SELECT id, price, cost, cost_is_estimated, markets, stock FROM products WHERE id = ? AND user_id = ?').get(linkMatch.product_id, userId))
-            || q('SELECT id, price, cost, cost_is_estimated, markets, stock FROM products WHERE user_id = ? AND sku = ?').get(userId, sku);
+          const linkMatch = await q('SELECT product_id FROM product_channel_links WHERE user_id = ? AND platform = ? AND LOWER(channel_sku) = LOWER(?)').get(userId, platform, sku);
+          const existing = (linkMatch && await q('SELECT id, price, cost, cost_is_estimated, markets, stock FROM products WHERE id = ? AND user_id = ?').get(linkMatch.product_id, userId))
+            || await q('SELECT id, price, cost, cost_is_estimated, markets, stock FROM products WHERE user_id = ? AND sku = ?').get(userId, sku);
           let prodId;
           if (existing) {
             const mSet = new Set(String(existing.markets || '').split('').filter(Boolean));
@@ -2427,7 +2430,7 @@ function createConnectors(app) {
             // لا نستبدل أبدًا تكلفة الشراء الحقيقية التي أدخلها التاجر؛ نحدّثها فقط إن كانت 0 ووصلت تكلفة من الـ API
             const nextCost = Number(existing.cost || 0) > 0 ? Number(existing.cost) : incomingCost;
             const nextCostEst = nextCost > 0 ? 0 : Number(existing.cost_is_estimated || 1);
-            q('UPDATE products SET name = ?, price = ?, cost = ?, cost_is_estimated = ?, stock = ?, markets = ?, updated_at = ? WHERE id = ?')
+            await q('UPDATE products SET name = ?, price = ?, cost = ?, cost_is_estimated = ?, stock = ?, markets = ?, updated_at = ? WHERE id = ?')
               .run(String(p.name || sku).slice(0, 120), nextPrice, nextCost, nextCostEst, incomingStock, [...mSet].join(''), now, existing.id);
             prodId = Number(existing.id);
             syncedProductIds.add(prodId);
@@ -2438,7 +2441,7 @@ function createConnectors(app) {
               continue;
             }
             const costIsEst = incomingCost > 0 ? 0 : 1;
-            const insProd = q(`INSERT INTO products (user_id, name, sku, cat, markets, price, cost, cost_is_estimated, stock, approval_status, source, created_at, updated_at)
+            const insProd = await q(`INSERT INTO products (user_id, name, sku, cat, markets, price, cost, cost_is_estimated, stock, approval_status, source, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?)`)
               .run(userId, String(p.name || sku).slice(0, 120), sku, String(p.cat || 'عام').slice(0, 40), platform, incomingPrice, incomingCost, costIsEst, incomingStock, sourceName, now, now);
             prodId = Number(insProd.lastInsertRowid);
@@ -2446,7 +2449,7 @@ function createConnectors(app) {
             importedProducts++;
             currentProductCount++;
           }
-          q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
+          await q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
              VALUES (?, ?, ?, ?, ?, 'idle', ?)
              ON CONFLICT(user_id, product_id, platform) DO UPDATE SET
                channel_sku = COALESCE(NULLIF(product_channel_links.channel_sku, ''), excluded.channel_sku),
@@ -2455,11 +2458,11 @@ function createConnectors(app) {
         }
 
         // خريطة المنتجات بالـ SKU وبروابط القنوات المخصصة (product_channel_links) لربط order_items الحقيقية
-        const prodRows = q('SELECT id, sku, name, cost, packaging_cost, stock, safety_stock, auto_push_stock, markets FROM products WHERE user_id = ?').all(userId);
+        const prodRows = await q('SELECT id, sku, name, cost, packaging_cost, stock, safety_stock, auto_push_stock, markets FROM products WHERE user_id = ?').all(userId);
         const prodById = new Map(prodRows.map((pr) => [Number(pr.id), pr]));
         const prodBySku = new Map(prodRows.map((pr) => [String(pr.sku).toLowerCase(), pr]));
         const prodByName = new Map(prodRows.map((pr) => [String(pr.name).toLowerCase(), pr]));
-        const linkRows = q('SELECT product_id, channel_sku FROM product_channel_links WHERE user_id = ? AND platform = ?').all(userId, platform);
+        const linkRows = await q('SELECT product_id, channel_sku FROM product_channel_links WHERE user_id = ? AND platform = ?').all(userId, platform);
         const prodByChannelSku = new Map();
         for (const lr of linkRows) {
           const pr = prodById.get(Number(lr.product_id));
@@ -2477,7 +2480,7 @@ function createConnectors(app) {
           const incomingTrack = safeTrackingUrl(o.trackingUrl);
           const incomingReturnReason = String(o.returnReason || '').trim().slice(0, 200);
 
-          const exists = q('SELECT id, status, total, delivered_at, cancelled_at, return_reason, awb_number, tracking_url, fulfillment_channel, approval_status FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
+          const exists = await q('SELECT id, status, total, delivered_at, cancelled_at, return_reason, awb_number, tracking_url, fulfillment_channel, approval_status FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
             .get(userId, platform, extRef);
           if (exists) {
             const nextDeliveredAt = nextStatus === 2 && !exists.delivered_at ? now : exists.delivered_at;
@@ -2496,7 +2499,7 @@ function createConnectors(app) {
               const prevStatus = Number(exists.status);
               const transitioningToReturnOrCancel = (nextStatus === 3 || nextStatus === 4) && (prevStatus === 0 || prevStatus === 1);
               if (transitioningToReturnOrCancel) {
-                const upd = q(`UPDATE orders
+                const upd = await q(`UPDATE orders
                    SET status = ?, total = ?, delivered_at = ?, cancelled_at = ?, return_reason = ?, awb_number = ?, tracking_url = ?
                    WHERE id = ? AND user_id = ? AND status IN (0, 1)`)
                   .run(nextStatus, nextTotal, nextDeliveredAt, nextCancelledAt, nextReturnReason, nextAwb, nextTrack, exists.id, userId);
@@ -2504,12 +2507,13 @@ function createConnectors(app) {
                   updatedOrders++;
                   const isMktFulfilled = /^(AFN|FBN|FBJ)$/i.test(String(exists.fulfillment_channel || o.fulfillmentChannel || '').trim());
                   if (exists.approval_status !== 'rejected') {
-                    restoreFifoBatches(q, { userId, orderId: exists.id });
+                    await restoreFifoBatches(q, { userId, orderId: exists.id });
                     if (!isMktFulfilled) {
-                      for (const it of q('SELECT product_id, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(exists.id)) {
+                      const restockItems = await q('SELECT product_id, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(exists.id);
+                      for (const it of restockItems) {
                         const pid = Number(it.product_id);
                         if (!syncedProductIds.has(pid)) {
-                          q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?')
+                          await q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?')
                             .run(Math.max(0, Number(it.qty) || 0), now, pid, userId);
                           stockAffectedProductIds.add(pid);
                         }
@@ -2520,7 +2524,7 @@ function createConnectors(app) {
                   skippedOrders++;
                 }
               } else {
-                q(`UPDATE orders
+                await q(`UPDATE orders
                    SET status = ?, total = ?, delivered_at = ?, cancelled_at = ?, return_reason = ?, awb_number = ?, tracking_url = ?
                    WHERE id = ? AND user_id = ?`)
                   .run(nextStatus, nextTotal, nextDeliveredAt, nextCancelledAt, nextReturnReason, nextAwb, nextTrack, exists.id, userId);
@@ -2568,7 +2572,7 @@ function createConnectors(app) {
           const custGov = String(o.gov || 'القاهرة').slice(0, 40);
           const custAddr = String(o.address || '').slice(0, 200);
           const customerId = model?.upsertCustomerForOrder
-            ? model.upsertCustomerForOrder({ userId, name: custName, phone: custPhone, gov: custGov, address: custAddr, now: String(o.createdAt || now) })
+            ? await model.upsertCustomerForOrder({ userId, name: custName, phone: custPhone, gov: custGov, address: custAddr, now: String(o.createdAt || now) })
             : null;
           const encName = model?.enc ? model.enc(custName) : custName;
           const encPhone = model?.enc ? model.enc(custPhone) : custPhone;
@@ -2577,7 +2581,7 @@ function createConnectors(app) {
           const deliveredAt = nextStatus === 2 ? now : null;
           const cancelledAt = nextStatus === 4 ? now : null;
 
-          const orderId = Number(q(`INSERT INTO orders
+          const orderInfo = await q(`INSERT INTO orders
              (user_id, customer_id, no, market, customer, phone, phone_hash, gov, address, pay, courier, total, cost_total, packaging_total, cost_estimated, ship_fee, fulfillment_channel, status, items, approval_status, external_ref, source, delivered_at, cancelled_at, return_reason, awb_number, tracking_url, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(
@@ -2596,7 +2600,8 @@ function createConnectors(app) {
               incomingAwb,
               incomingTrack,
               String(o.createdAt || now)
-            ).lastInsertRowid);
+            );
+          const orderId = Number(orderInfo.lastInsertRowid);
 
           let matchedCostTotal = 0;
           let packagingTotal = 0;
@@ -2604,7 +2609,7 @@ function createConnectors(app) {
           for (const it of resolvedItems) {
             let unitCost = it.cost;
             if (it.productId && nextStatus !== 4) {
-              const fifo = consumeFifoCost(q, { userId, productId: it.productId, qty: it.qty, orderId });
+              const fifo = await consumeFifoCost(q, { userId, productId: it.productId, qty: it.qty, orderId });
               unitCost = fifo.unitCostAvg;
               matchedCostTotal += fifo.totalCost;
               packagingTotal += fifo.packagingTotal;
@@ -2613,20 +2618,20 @@ function createConnectors(app) {
               matchedCostTotal += unitCost * it.qty;
               if (unitCost <= 0) anyMissingCost = true;
             }
-            q('INSERT INTO order_items (order_id, product_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)')
+            await q('INSERT INTO order_items (order_id, product_id, name, qty, price, cost) VALUES (?, ?, ?, ?, ?, ?)')
               .run(orderId, it.productId, it.name, it.qty, it.price, unitCost);
             // خصم المخزون المركزي الذري لمرة واحدة لكل طلب جديد غير ملغي (ومزامنة باقي القنوات لمنع البيع الزائد)
             if (it.productId && !syncedProductIds.has(Number(it.productId)) && !isMarketplaceFulfilled && nextStatus !== 3 && nextStatus !== 4) {
-              q('UPDATE products SET stock = MAX(0, stock - ?), updated_at = ? WHERE id = ? AND user_id = ?')
-                .run(it.qty, now, it.productId, userId);
+              await q('UPDATE products SET stock = CASE WHEN stock > ? THEN stock - ? ELSE 0 END, updated_at = ? WHERE id = ? AND user_id = ?')
+                .run(it.qty, it.qty, now, it.productId, userId);
               stockAffectedProductIds.add(Number(it.productId));
             }
           }
-          q('UPDATE orders SET cost_total = ?, packaging_total = ?, cost_estimated = ? WHERE id = ?')
+          await q('UPDATE orders SET cost_total = ?, packaging_total = ?, cost_estimated = ? WHERE id = ?')
             .run(round2(matchedCostTotal), round2(packagingTotal), anyMissingCost ? 1 : 0, orderId);
           importedOrders++;
         }
-        q('UPDATE users SET order_seq = ?, last_sync_at = ? WHERE id = ?').run(nextSeq, now, userId);
+        await q('UPDATE users SET order_seq = ?, last_sync_at = ? WHERE id = ?').run(nextSeq, now, userId);
 
         const stats = {
           importedProducts,
@@ -2640,12 +2645,12 @@ function createConnectors(app) {
             ? { warning: `تم تخطي ${skippedProductsOverLimit} منتج جديد لتجاوز الحد الأقصى لباقة ${userPlan.name} (${maxProducts} منتج).` }
             : {})
         };
-        q(`UPDATE marketplace_connections
+        await q(`UPDATE marketplace_connections
            SET status = 'connected', last_sync_at = ?, last_tested_at = COALESCE(last_tested_at, ?), last_error = '', stats_json = ?, updated_at = ?
            WHERE user_id = ? AND platform = ?`)
           .run(now, now, JSON.stringify(stats), now, userId, platform);
 
-        q('UPDATE connector_sync_runs SET finished_at = ?, orders_new = ?, orders_updated = ?, error = \'\' WHERE id = ?')
+        await q("UPDATE connector_sync_runs SET finished_at = ?, orders_new = ?, orders_updated = ?, error = '' WHERE id = ?")
           .run(now, importedOrders, updatedOrders, runId);
 
         return { ...stats, stockAffectedProductIds: [...stockAffectedProductIds] };
@@ -2654,7 +2659,7 @@ function createConnectors(app) {
       // دفع تحديث المخزون اللحظي لباقي القنوات المتصلة (باستثناء المنصة التي ورد منها الطلب) لمنع البيع الزائد
       let stockSyncQueued = 0;
       for (const pid of summary.stockAffectedProductIds || []) {
-        stockSyncQueued += enqueueStockSyncForProduct(userId, pid, {
+        stockSyncQueued += await enqueueStockSyncForProduct(userId, pid, {
           excludePlatform: platform,
           reason: `order_imported:${platform}`
         });
@@ -2668,24 +2673,24 @@ function createConnectors(app) {
         name: MARKETS[platform]?.name || platform,
         ...cleanSummary,
         stockSyncQueued,
-        connection: formatRow(platform, getRow(userId, platform))
+        connection: formatRow(platform, await getRow(userId, platform))
       };
     } catch (err) {
-      recordAuthFailure(userId, platform, err);
+      await recordAuthFailure(userId, platform, err);
       const finishedAt = nowIso();
       const errMsg = String(err?.message || 'فشلت مزامنة البيانات مع المنصة').slice(0, 300);
-      q(`UPDATE marketplace_connections
+      await q(`UPDATE marketplace_connections
          SET status = 'error', last_error = ?, updated_at = ?
          WHERE user_id = ? AND platform = ?`)
         .run(errMsg, finishedAt, userId, platform);
-      q('UPDATE connector_sync_runs SET finished_at = ?, error = ? WHERE id = ?').run(finishedAt, errMsg, runId);
+      await q('UPDATE connector_sync_runs SET finished_at = ?, error = ? WHERE id = ?').run(finishedAt, errMsg, runId);
       return {
         live: true,
         ok: false,
         platform,
         name: MARKETS[platform]?.name || platform,
         error: errMsg,
-        connection: formatRow(platform, getRow(userId, platform))
+        connection: formatRow(platform, await getRow(userId, platform))
       };
     } finally {
       activeLocks.delete(lockKey);
@@ -2697,7 +2702,7 @@ function createConnectors(app) {
     autoSyncRunning = true;
     const results = [];
     try {
-      const rows = q(`SELECT mc.user_id, mc.platform
+      const rows = await q(`SELECT mc.user_id, mc.platform
         FROM marketplace_connections mc
         JOIN users u ON u.id = mc.user_id
         WHERE mc.status = 'connected' AND mc.enabled = 1 AND u.status = 'active' AND u.is_demo = 0`).all();
@@ -2707,7 +2712,7 @@ function createConnectors(app) {
         results.push({ userId: row.user_id, ...res });
         if (typeof notify === 'function' && res && res.live) {
           if (res.ok && res.importedOrders > 0) {
-            notify(
+            await notify(
               row.user_id,
               'ok',
               `وصلت ${res.importedOrders} طلبات جديدة من ${res.name}`,
@@ -2715,7 +2720,7 @@ function createConnectors(app) {
               '#/ord'
             );
           } else if (!res.ok && !res.skipped) {
-            notify(
+            await notify(
               row.user_id,
               'error',
               `تعذّرت المزامنة التلقائية مع ${res.name}`,
@@ -2732,24 +2737,24 @@ function createConnectors(app) {
   }
 
   /**
-   * جدولة دفع تحديثات المخزون ثنائي الاتجاه إلى جميع الأسواق المتصلة للمنتج عبر طابور SQLite (sync_outbox)
+   * جدولة دفع تحديثات المخزون ثنائي الاتجاه إلى جميع الأسواق المتصلة للمنتج عبر طابور المزامنة (sync_outbox)
    */
-  function enqueueStockPush(userId, product) {
+  async function enqueueStockPush(userId, product) {
     if (closed || !product || !product.sku) return 0;
     const marketsStr = String(product.markets || '');
-    const activeConns = q(`SELECT platform FROM marketplace_connections
+    const activeConns = await q(`SELECT platform FROM marketplace_connections
       WHERE user_id = ? AND enabled = 1 AND creds_enc <> '' AND status IN ('connected', 'configured')`).all(userId);
     const publishedStock = Math.max(0, Math.floor(Number(product.stock || 0)) - Math.max(0, Math.floor(Number(product.safety_stock || 0))));
     const now = nowIso();
     let queued = 0;
     for (const c of activeConns) {
       if (marketsStr && !marketsStr.includes(c.platform)) continue;
-      const existing = q("SELECT id FROM sync_outbox WHERE user_id = ? AND platform = ? AND sku = ? AND status = 'pending'").get(userId, c.platform, product.sku);
+      const existing = await q("SELECT id FROM sync_outbox WHERE user_id = ? AND platform = ? AND sku = ? AND status = 'pending'").get(userId, c.platform, product.sku);
       if (existing) {
-        q('UPDATE sync_outbox SET qty = ?, product_id = ?, next_retry_at = ?, updated_at = ? WHERE id = ?')
+        await q('UPDATE sync_outbox SET qty = ?, product_id = ?, next_retry_at = ?, updated_at = ? WHERE id = ?')
           .run(publishedStock, product.id || null, now, now, existing.id);
       } else {
-        q(`INSERT INTO sync_outbox (user_id, platform, product_id, sku, qty, status, attempts, next_retry_at, last_error, created_at, updated_at)
+        await q(`INSERT INTO sync_outbox (user_id, platform, product_id, sku, qty, status, attempts, next_retry_at, last_error, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, '', ?, ?)`)
           .run(userId, c.platform, product.id || null, product.sku, publishedStock, now, now, now);
       }
@@ -2770,12 +2775,12 @@ function createConnectors(app) {
       const now = nowIso();
       const maxJobs = Math.min(100, Math.max(1, Number(limit) || 20));
       const jobs = userId != null
-        ? q(`SELECT so.* FROM sync_outbox so
+        ? await q(`SELECT so.* FROM sync_outbox so
              JOIN users u ON u.id = so.user_id
              WHERE so.user_id = ? AND so.status = 'pending' AND so.next_retry_at <= ?
                AND u.status = 'active' AND u.is_demo = 0
              ORDER BY so.id ASC LIMIT ?`).all(Number(userId), now, maxJobs)
-        : q(`SELECT so.* FROM sync_outbox so
+        : await q(`SELECT so.* FROM sync_outbox so
              JOIN users u ON u.id = so.user_id
              WHERE so.status = 'pending' AND so.next_retry_at <= ?
                AND u.status = 'active' AND u.is_demo = 0
@@ -2785,27 +2790,27 @@ function createConnectors(app) {
         processed++;
         const jobUpdatedAt = String(job.updated_at || '');
         const coveredByInvQueue = job.product_id != null
-          ? q(`SELECT id FROM inventory_sync_queue
+          ? await q(`SELECT id FROM inventory_sync_queue
                WHERE user_id = ? AND product_id = ? AND platform = ?
                  AND (status IN ('pending', 'processing')
                    OR (status = 'done' AND updated_at > ?)
                    OR (status = 'done' AND updated_at = ? AND desired_stock = ?))
                LIMIT 1`).get(job.user_id, job.product_id, job.platform, jobUpdatedAt, jobUpdatedAt, Number(job.qty || 0))
-          : q(`SELECT id FROM inventory_sync_queue
+          : await q(`SELECT id FROM inventory_sync_queue
                WHERE user_id = ? AND channel_sku = ? AND platform = ?
                  AND (status IN ('pending', 'processing')
                    OR (status = 'done' AND updated_at > ?)
                    OR (status = 'done' AND updated_at = ? AND desired_stock = ?))
                LIMIT 1`).get(job.user_id, job.sku, job.platform, jobUpdatedAt, jobUpdatedAt, Number(job.qty || 0));
         if (coveredByInvQueue) {
-          q("UPDATE sync_outbox SET status = 'done', last_error = '', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
+          await q("UPDATE sync_outbox SET status = 'done', last_error = '', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
           succeeded++;
           continue;
         }
-        const row = q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ? AND enabled = 1').get(job.user_id, job.platform);
+        const row = await q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ? AND enabled = 1').get(job.user_id, job.platform);
         const adapter = ADAPTERS[job.platform];
         if (!row || !row.creds_enc || !adapter || typeof adapter.pushStock !== 'function') {
-          q("UPDATE sync_outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
+          await q("UPDATE sync_outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
             .run('لا يوجد اتصال نشط بهذه المنصة', nowIso(), job.id);
           failed++;
           continue;
@@ -2813,22 +2818,22 @@ function createConnectors(app) {
         try {
           const creds = resolveRowCreds(row, job.platform);
           const linkRow = job.product_id != null
-            ? q('SELECT channel_sku FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?').get(job.user_id, job.product_id, job.platform)
+            ? await q('SELECT channel_sku FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?').get(job.user_id, job.product_id, job.platform)
             : null;
           const targetSku = String(linkRow?.channel_sku || job.sku || '').trim();
           await adapter.pushStock(creds, row.environment || 'production', targetSku, job.qty, guardedFetch, buildAdapterCtx(job.user_id, job.platform));
-          q("UPDATE sync_outbox SET status = 'done', last_error = '', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
+          await q("UPDATE sync_outbox SET status = 'done', last_error = '', updated_at = ? WHERE id = ?").run(nowIso(), job.id);
           succeeded++;
         } catch (err) {
           const attempts = Number(job.attempts || 0) + 1;
           const errMsg = String(err?.message || 'فشل دفع تحديث المخزون').slice(0, 300);
           if (attempts >= 5) {
-            q("UPDATE sync_outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
+            await q("UPDATE sync_outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
               .run(attempts, errMsg, nowIso(), job.id);
           } else {
             const backoffSec = (2 ** attempts) * 30;
             const nextRetry = new Date(Date.now() + backoffSec * 1000).toISOString();
-            q("UPDATE sync_outbox SET attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
+            await q("UPDATE sync_outbox SET attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
               .run(attempts, nextRetry, errMsg, nowIso(), job.id);
           }
           failed++;
@@ -2840,31 +2845,31 @@ function createConnectors(app) {
     }
   }
 
-  function listOutbox(userId, limit = 20) {
-    return q('SELECT * FROM sync_outbox WHERE user_id = ? ORDER BY id DESC LIMIT ?')
-      .all(userId, Math.min(50, Math.max(1, Number(limit) || 20)))
-      .map((j) => ({
-        id: j.id,
-        platform: j.platform,
-        platformName: MARKETS[j.platform]?.name || j.platform,
-        productId: j.product_id,
-        sku: j.sku,
-        qty: j.qty,
-        status: j.status,
-        attempts: j.attempts,
-        nextRetryAt: j.next_retry_at,
-        lastError: j.last_error || '',
-        createdAt: j.created_at,
-        updatedAt: j.updated_at
-      }));
+  async function listOutbox(userId, limit = 20) {
+    const rows = await q('SELECT * FROM sync_outbox WHERE user_id = ? ORDER BY id DESC LIMIT ?')
+      .all(userId, Math.min(50, Math.max(1, Number(limit) || 20)));
+    return rows.map((j) => ({
+      id: j.id,
+      platform: j.platform,
+      platformName: MARKETS[j.platform]?.name || j.platform,
+      productId: j.product_id,
+      sku: j.sku,
+      qty: j.qty,
+      status: j.status,
+      attempts: j.attempts,
+      nextRetryAt: j.next_retry_at,
+      lastError: j.last_error || '',
+      createdAt: j.created_at,
+      updatedAt: j.updated_at
+    }));
   }
 
   // ── Task 1: Two-Way Real-Time Anti-Overselling Inventory Sync Queue & Channel Links ──
 
-  function getProductChannelLinks(userId, productId = null) {
+  async function getProductChannelLinks(userId, productId = null) {
     const rows = productId != null
-      ? q('SELECT * FROM product_channel_links WHERE user_id = ? AND product_id = ? ORDER BY platform ASC').all(userId, Number(productId))
-      : q('SELECT * FROM product_channel_links WHERE user_id = ? ORDER BY product_id DESC, platform ASC').all(userId);
+      ? await q('SELECT * FROM product_channel_links WHERE user_id = ? AND product_id = ? ORDER BY platform ASC').all(userId, Number(productId))
+      : await q('SELECT * FROM product_channel_links WHERE user_id = ? ORDER BY product_id DESC, platform ASC').all(userId);
     return rows.map((r) => ({
       id: r.id,
       productId: r.product_id,
@@ -2880,8 +2885,8 @@ function createConnectors(app) {
     }));
   }
 
-  function setProductChannelLinks(userId, productId, channelsInput = {}) {
-    const prod = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(productId), userId);
+  async function setProductChannelLinks(userId, productId, channelsInput = {}) {
+    const prod = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(productId), userId);
     if (!prod) throw new HttpError(404, 'المنتج غير موجود');
     const now = nowIso();
     const entries = Array.isArray(channelsInput)
@@ -2892,17 +2897,17 @@ function createConnectors(app) {
           : [platform, val, '']
       ));
 
-    tx(() => {
+    await tx(async () => {
       for (const [platform, rawSku, rawExtId] of entries) {
         if (!PLATFORM_KEYS.includes(platform)) continue;
         const channelSku = String(rawSku || '').trim().slice(0, 80);
         const externalId = String(rawExtId || '').trim().slice(0, 120);
         if (!channelSku) {
-          q('DELETE FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?')
+          await q('DELETE FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?')
             .run(userId, prod.id, platform);
           continue;
         }
-        q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
+        await q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
            VALUES (?, ?, ?, ?, ?, 'idle', ?)
            ON CONFLICT(user_id, product_id, platform) DO UPDATE SET
              channel_sku = excluded.channel_sku,
@@ -2911,7 +2916,7 @@ function createConnectors(app) {
           .run(userId, prod.id, platform, channelSku, externalId, now);
       }
     });
-    return getProductChannelLinks(userId, prod.id);
+    return await getProductChannelLinks(userId, prod.id);
   }
 
   let immediateScheduled = false;
@@ -2928,18 +2933,18 @@ function createConnectors(app) {
   /**
    * جدولة دفع المخزون الفعّال (stock - safety_stock) إلى جميع القنوات المتصلة للمنتج مع منع التكرار
    */
-  function enqueueStockSyncForProduct(userId, productId, { excludePlatform = null, reason = '', force = false, autoProcess = true } = {}) {
+  async function enqueueStockSyncForProduct(userId, productId, { excludePlatform = null, reason = '', force = false, autoProcess = true } = {}) {
     if (closed) return 0;
-    const prod = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(productId), userId);
+    const prod = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(productId), userId);
     if (!prod) return 0;
     if (!force && Number(prod.auto_push_stock) === 0) return 0;
 
     const publishedStock = Math.max(0, Math.floor(Number(prod.stock || 0)) - Math.max(0, Math.floor(Number(prod.safety_stock || 0))));
-    const activeConns = q(`SELECT platform FROM marketplace_connections
+    const activeConns = await q(`SELECT platform FROM marketplace_connections
       WHERE user_id = ? AND enabled = 1 AND creds_enc <> ''`).all(userId);
     if (!activeConns.length) return 0;
 
-    const links = q('SELECT * FROM product_channel_links WHERE user_id = ? AND product_id = ?').all(userId, prod.id);
+    const links = await q('SELECT * FROM product_channel_links WHERE user_id = ? AND product_id = ?').all(userId, prod.id);
     const linkByPlatform = new Map(links.map((l) => [l.platform, l]));
     const marketSet = new Set(String(prod.markets || '').split('').filter(Boolean));
     for (const l of links) marketSet.add(l.platform);
@@ -2962,26 +2967,26 @@ function createConnectors(app) {
 
       // ضمان وجود رابط القناة لتتبع الحالة لحظيًا
       if (!link) {
-        q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
+        await q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, external_id, sync_status, updated_at)
            VALUES (?, ?, ?, ?, '', 'pending', ?)
            ON CONFLICT(user_id, product_id, platform) DO UPDATE SET sync_status = 'pending', updated_at = excluded.updated_at`)
           .run(userId, prod.id, p, channelSku, now);
       } else {
-        q("UPDATE product_channel_links SET sync_status = 'pending', updated_at = ? WHERE id = ?").run(now, link.id);
+        await q("UPDATE product_channel_links SET sync_status = 'pending', updated_at = ? WHERE id = ?").run(now, link.id);
       }
 
       // منع التكرار: تحديث المهمة المعلّقة إن وُجدت لنفس (user_id, product_id, platform)
-      const pendingJob = q(`SELECT id FROM inventory_sync_queue
+      const pendingJob = await q(`SELECT id FROM inventory_sync_queue
         WHERE user_id = ? AND product_id = ? AND platform = ? AND status = 'pending'
         ORDER BY id DESC LIMIT 1`).get(userId, prod.id, p);
 
       if (pendingJob) {
-        q(`UPDATE inventory_sync_queue
+        await q(`UPDATE inventory_sync_queue
            SET channel_sku = ?, desired_stock = ?, reason = ?, next_retry_at = ?, updated_at = ?
            WHERE id = ?`)
           .run(channelSku, publishedStock, String(reason || ''), now, now, pendingJob.id);
       } else {
-        q(`INSERT INTO inventory_sync_queue
+        await q(`INSERT INTO inventory_sync_queue
            (user_id, product_id, platform, channel_sku, desired_stock, reason, status, attempts, next_retry_at, last_error, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, '', ?, ?)`)
           .run(userId, prod.id, p, channelSku, publishedStock, String(reason || ''), now, now, now);
@@ -3010,12 +3015,12 @@ function createConnectors(app) {
     try {
       const now = nowIso();
       const staleBefore = new Date(Date.now() - 5 * 60_000).toISOString();
-      q(`UPDATE inventory_sync_queue
+      await q(`UPDATE inventory_sync_queue
          SET status = 'pending', next_retry_at = ?, updated_at = ?
          WHERE status = 'processing' AND updated_at < ?`)
         .run(now, now, staleBefore);
 
-      const jobs = q(`SELECT isq.* FROM inventory_sync_queue isq
+      const jobs = await q(`SELECT isq.* FROM inventory_sync_queue isq
         JOIN users u ON u.id = isq.user_id
         WHERE isq.status = 'pending' AND isq.next_retry_at <= ?
           AND u.status = 'active' AND u.is_demo = 0
@@ -3024,18 +3029,18 @@ function createConnectors(app) {
       for (const job of jobs) {
         if (closed) break;
         const tsNow = nowIso();
-        const claim = q("UPDATE inventory_sync_queue SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'")
+        const claim = await q("UPDATE inventory_sync_queue SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'")
           .run(tsNow, job.id);
         if (claim.changes !== 1) continue;
         processed++;
-        const row = q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ? AND enabled = 1').get(job.user_id, job.platform);
+        const row = await q('SELECT * FROM marketplace_connections WHERE user_id = ? AND platform = ? AND enabled = 1').get(job.user_id, job.platform);
         const adapter = ADAPTERS[job.platform];
 
         if (!row || !row.creds_enc || !adapter || typeof adapter.pushInventory !== 'function') {
           const msg = 'لا يوجد اتصال API نشط لهذه المنصة';
-          q("UPDATE inventory_sync_queue SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
+          await q("UPDATE inventory_sync_queue SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
             .run(msg, tsNow, job.id);
-          q("UPDATE product_channel_links SET sync_status = 'error', last_error = ?, updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
+          await q("UPDATE product_channel_links SET sync_status = 'error', last_error = ?, updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
             .run(msg, tsNow, job.user_id, job.product_id, job.platform);
           failed++;
           continue;
@@ -3043,7 +3048,7 @@ function createConnectors(app) {
 
         try {
           const creds = resolveRowCreds(row, job.platform);
-          const linkRow = q('SELECT external_id FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?')
+          const linkRow = await q('SELECT external_id FROM product_channel_links WHERE user_id = ? AND product_id = ? AND platform = ?')
             .get(job.user_id, job.product_id, job.platform);
           await adapter.pushInventory(
             creds,
@@ -3062,9 +3067,9 @@ function createConnectors(app) {
           );
 
           const doneAt = nowIso();
-          q("UPDATE inventory_sync_queue SET status = 'done', last_error = '', updated_at = ? WHERE id = ?")
+          await q("UPDATE inventory_sync_queue SET status = 'done', last_error = '', updated_at = ? WHERE id = ?")
             .run(doneAt, job.id);
-          q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, last_pushed_stock, last_pushed_at, sync_status, last_error, updated_at)
+          await q(`INSERT INTO product_channel_links (user_id, product_id, platform, channel_sku, last_pushed_stock, last_pushed_at, sync_status, last_error, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, 'synced', '', ?)
              ON CONFLICT(user_id, product_id, platform) DO UPDATE SET
                last_pushed_stock = excluded.last_pushed_stock,
@@ -3080,17 +3085,17 @@ function createConnectors(app) {
           const errMsg = String(err?.message || 'فشل دفع تحديث المخزون للمنصة').slice(0, 300);
           const isRetryable = err?.retryable !== false;
           if (attempts >= 5 || !isRetryable) {
-            q("UPDATE inventory_sync_queue SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
+            await q("UPDATE inventory_sync_queue SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
               .run(attempts, errMsg, failAt, job.id);
-            q("UPDATE product_channel_links SET sync_status = 'error', last_error = ?, updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
+            await q("UPDATE product_channel_links SET sync_status = 'error', last_error = ?, updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
               .run(errMsg, failAt, job.user_id, job.product_id, job.platform);
             failed++;
           } else {
             const delaySec = INVENTORY_BACKOFF_SECONDS[Math.min(attempts - 1, INVENTORY_BACKOFF_SECONDS.length - 1)] || 900;
             const nextRetry = new Date(Date.now() + delaySec * 1000).toISOString();
-            q("UPDATE inventory_sync_queue SET status = 'pending', attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
+            await q("UPDATE inventory_sync_queue SET status = 'pending', attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
               .run(attempts, nextRetry, errMsg, failAt, job.id);
-            q("UPDATE product_channel_links SET sync_status = 'pending', last_error = ?, updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
+            await q("UPDATE product_channel_links SET sync_status = 'pending', last_error = ?, updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
               .run(errMsg, failAt, job.user_id, job.product_id, job.platform);
             retrying++;
           }
@@ -3102,17 +3107,18 @@ function createConnectors(app) {
     }
   }
 
-  function getInventorySyncOverview(userId) {
+  async function getInventorySyncOverview(userId) {
     const since24h = new Date(Date.now() - 86400_000).toISOString();
-    const pending = Number(q("SELECT COUNT(*) n FROM inventory_sync_queue WHERE user_id = ? AND status IN ('pending','processing')").get(userId)?.n || 0);
-    const synced24h = Number(q("SELECT COUNT(*) n FROM inventory_sync_queue WHERE user_id = ? AND status = 'done' AND updated_at >= ?").get(userId, since24h)?.n || 0);
-    const failed = Number(q("SELECT COUNT(*) n FROM inventory_sync_queue WHERE user_id = ? AND status = 'failed'").get(userId)?.n || 0);
+    const pending = Number((await q("SELECT COUNT(*) AS n FROM inventory_sync_queue WHERE user_id = ? AND status IN ('pending','processing')").get(userId))?.n || 0);
+    const synced24h = Number((await q("SELECT COUNT(*) AS n FROM inventory_sync_queue WHERE user_id = ? AND status = 'done' AND updated_at >= ?").get(userId, since24h))?.n || 0);
+    const failed = Number((await q("SELECT COUNT(*) AS n FROM inventory_sync_queue WHERE user_id = ? AND status = 'failed'").get(userId))?.n || 0);
 
-    const jobs = q(`SELECT q.*, p.name AS product_name, p.sku AS product_sku
+    const jobRows = await q(`SELECT q.*, p.name AS product_name, p.sku AS product_sku
       FROM inventory_sync_queue q
       LEFT JOIN products p ON p.id = q.product_id
       WHERE q.user_id = ?
-      ORDER BY q.id DESC LIMIT 30`).all(userId).map((j) => ({
+      ORDER BY q.id DESC LIMIT 30`).all(userId);
+    const jobs = jobRows.map((j) => ({
       id: j.id,
       productId: j.product_id,
       productName: j.product_name || '',
@@ -3130,7 +3136,7 @@ function createConnectors(app) {
       updatedAt: j.updated_at
     }));
 
-    const links = getProductChannelLinks(userId);
+    const links = await getProductChannelLinks(userId);
     const byProduct = {};
     for (const l of links) {
       if (!byProduct[l.productId]) byProduct[l.productId] = {};
@@ -3144,23 +3150,23 @@ function createConnectors(app) {
     return { summary: { pending, synced24h, failed }, counts: { pending, synced24h, failed }, byProduct, jobs, links };
   }
 
-  function retryInventorySyncJob(userId, jobId) {
-    const job = q('SELECT * FROM inventory_sync_queue WHERE id = ? AND user_id = ?').get(Number(jobId) || 0, userId);
+  async function retryInventorySyncJob(userId, jobId) {
+    const job = await q('SELECT * FROM inventory_sync_queue WHERE id = ? AND user_id = ?').get(Number(jobId) || 0, userId);
     if (!job) throw new HttpError(404, 'مهمة مزامنة المخزون غير موجودة');
     const now = nowIso();
-    q("UPDATE inventory_sync_queue SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE id = ?")
+    await q("UPDATE inventory_sync_queue SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE id = ?")
       .run(now, now, job.id);
-    q("UPDATE product_channel_links SET sync_status = 'pending', last_error = '', updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
+    await q("UPDATE product_channel_links SET sync_status = 'pending', last_error = '', updated_at = ? WHERE user_id = ? AND product_id = ? AND platform = ?")
       .run(now, userId, job.product_id, job.platform);
     scheduleInventoryQueueProcess();
-    return q('SELECT * FROM inventory_sync_queue WHERE id = ?').get(job.id);
+    return await q('SELECT * FROM inventory_sync_queue WHERE id = ?').get(job.id);
   }
 
-  function pushAllApprovedInventory(userId) {
-    const prods = q("SELECT id FROM products WHERE user_id = ? AND approval_status = 'approved'").all(userId);
+  async function pushAllApprovedInventory(userId) {
+    const prods = await q("SELECT id FROM products WHERE user_id = ? AND approval_status = 'approved'").all(userId);
     let queued = 0;
     for (const p of prods) {
-      queued += enqueueStockSyncForProduct(userId, p.id, { force: true, reason: 'manual_push_all', autoProcess: false });
+      queued += await enqueueStockSyncForProduct(userId, p.id, { force: true, reason: 'manual_push_all', autoProcess: false });
     }
     if (queued > 0) scheduleInventoryQueueProcess();
     return { queued, productsScanned: prods.length };
@@ -3170,7 +3176,7 @@ function createConnectors(app) {
 
   async function syncFinances(userId, platform, sinceIso = null) {
     if (!PLATFORM_KEYS.includes(platform)) throw bad('منصة غير مدعومة');
-    const row = getRow(userId, platform);
+    const row = await getRow(userId, platform);
     if (!row || !row.creds_enc) {
       throw bad(`أضف بيانات API الخاصة بمنصة ${MARKETS[platform]?.name || platform} أولًا.`);
     }
@@ -3182,20 +3188,20 @@ function createConnectors(app) {
     const pulled = await adapter.syncFinances(creds, row.environment || 'production', sinceIso, guardedFetch, buildAdapterCtx(userId, platform));
 
     const now = nowIso();
-    const summary = tx(() => {
+    const summary = await tx(async () => {
       let settledOrders = 0;
       let feeLinesInserted = 0;
       let unmatchedRefs = 0;
 
       for (const entry of pulled.orders || []) {
-        const order = q('SELECT id, status FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
+        const order = await q('SELECT id, status FROM orders WHERE user_id = ? AND market = ? AND external_ref = ?')
           .get(userId, platform, entry.externalRef);
         if (!order) {
           unmatchedRefs++;
           continue;
         }
         // استبدال بنود التسوية السابقة لهذا الطلب لمنع التكرار (Idempotent)
-        q('DELETE FROM order_fee_lines WHERE user_id = ? AND order_id = ?').run(userId, order.id);
+        await q('DELETE FROM order_fee_lines WHERE user_id = ? AND order_id = ?').run(userId, order.id);
 
         let marketFees = 0;
         let adFees = 0;
@@ -3203,7 +3209,7 @@ function createConnectors(app) {
         let returnShipFee = 0;
 
         for (const fl of entry.feeLines || []) {
-          q(`INSERT INTO order_fee_lines (user_id, order_id, external_ref, market, fee_code, fee_label, amount, vat_amount, created_at)
+          await q(`INSERT INTO order_fee_lines (user_id, order_id, external_ref, market, fee_code, fee_label, amount, vat_amount, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(userId, order.id, entry.externalRef, platform, fl.feeCode, fl.feeLabel, round2(fl.amount), round2(fl.vatAmount || 0), now);
           feeLinesInserted++;
@@ -3214,11 +3220,11 @@ function createConnectors(app) {
           else marketFees += Number(fl.amount || 0);
         }
 
-        q(`UPDATE orders
+        await q(`UPDATE orders
            SET actual_market_fees = ?,
                ad_fee_alloc = ?,
                other_platform_fees = ?,
-               return_ship_fee = CASE WHEN ? > 0 THEN ? ELSE return_ship_fee END,
+               return_ship_fee = CASE WHEN ? > 0.0 THEN ? ELSE return_ship_fee END,
                fees_source = 'api_settled',
                financial_settled_at = ?
            WHERE id = ?`)

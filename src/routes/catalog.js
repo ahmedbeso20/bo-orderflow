@@ -33,7 +33,7 @@ function detectImageMagicBytes(buf) {
   return null;
 }
 
-function saveBase64Image(dataUri, uploadsDir, { q, userId, maxBytes = MAX_UPLOAD_BYTES, disallowGif = false } = {}) {
+async function saveBase64Image(dataUri, uploadsDir, { q, userId, storage, maxBytes = MAX_UPLOAD_BYTES, disallowGif = false } = {}) {
   const re = disallowGif
     ? /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i
     : /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
@@ -52,27 +52,31 @@ function saveBase64Image(dataUri, uploadsDir, { q, userId, maxBytes = MAX_UPLOAD
     throw bad('محتوى الملف لا يطابق صورة صالحة (فشل التحقق من Magic Bytes)');
   }
   if (q && userId) {
-    const usage = q('SELECT COUNT(*) n, COALESCE(SUM(size_bytes), 0) total FROM user_uploads WHERE user_id = ?').get(userId);
-    if (Number(usage.n || 0) >= MAX_UPLOADS_PER_USER) {
+    const usage = await q('SELECT COUNT(*) n, COALESCE(SUM(size_bytes), 0) total FROM user_uploads WHERE user_id = ?').get(userId);
+    if (Number(usage?.n || 0) >= MAX_UPLOADS_PER_USER) {
       throw new HttpError(402, `تجاوزت الحد الأقصى لعدد الصور المرفوعة (${MAX_UPLOADS_PER_USER} صورة). احذف بعض الصور القديمة أولًا.`, { code: 'UPLOAD_QUOTA_EXCEEDED' });
     }
-    if (Number(usage.total || 0) + buf.length > MAX_UPLOAD_TOTAL_BYTES) {
+    if (Number(usage?.total || 0) + buf.length > MAX_UPLOAD_TOTAL_BYTES) {
       throw new HttpError(402, 'تجاوزت المساحة التخزينية المتاحة للصور (٥٠ ميجابايت). احذف بعض الصور القديمة أولًا.', { code: 'UPLOAD_QUOTA_EXCEEDED' });
     }
   }
-  fs.mkdirSync(uploadsDir, { recursive: true });
   const filename = `prod-${Date.now()}-${crypto.randomBytes(12).toString('hex')}.${detected.ext}`;
-  fs.writeFileSync(path.join(uploadsDir, filename), buf);
+  if (storage && typeof storage.saveProductImage === 'function') {
+    await storage.saveProductImage(filename, buf, `.${detected.ext}`, uploadsDir);
+  } else {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    fs.writeFileSync(path.join(uploadsDir, filename), buf);
+  }
   if (q && userId) {
     try {
-      q('INSERT INTO user_uploads (user_id, filename, size_bytes, created_at) VALUES (?, ?, ?, ?)')
+      await q('INSERT INTO user_uploads (user_id, filename, size_bytes, created_at) VALUES (?, ?, ?, ?)')
         .run(userId, filename, buf.length, nowIso());
     } catch (_) {}
   }
   return `/api/uploads/products/${filename}`;
 }
 
-function cleanImage(v, uploadsDir, ctx) {
+async function cleanImage(v, uploadsDir, ctx) {
   if (v === undefined || v === null || v === '') return '';
   const s = String(v).trim();
   // منع data:image/svg+xml (ثغرة XSS محتملة) ومنع الروابط النسبية للبروتوكول //
@@ -89,9 +93,9 @@ function cleanImage(v, uploadsDir, ctx) {
         throw bad('مسار الصورة غير صالح');
       }
       if (ctx && ctx.q && ctx.userId) {
-        const owned = ctx.q('SELECT 1 FROM user_uploads WHERE filename = ? AND user_id = ?').get(fname, ctx.userId)
-          || ctx.q('SELECT 1 FROM products WHERE user_id = ? AND image = ? LIMIT 1').get(ctx.userId, s)
-          || ctx.q('SELECT 1 FROM product_images WHERE user_id = ? AND url = ? LIMIT 1').get(ctx.userId, s);
+        const owned = (await ctx.q('SELECT 1 FROM user_uploads WHERE filename = ? AND user_id = ?').get(fname, ctx.userId))
+          || (await ctx.q('SELECT 1 FROM products WHERE user_id = ? AND image = ? LIMIT 1').get(ctx.userId, s))
+          || (await ctx.q('SELECT 1 FROM product_images WHERE user_id = ? AND url = ? LIMIT 1').get(ctx.userId, s));
         if (!owned) {
           throw new HttpError(403, 'لا يمكنك استخدام صورة مرفوعة غير مملوكة لحسابك', { code: 'IMAGE_NOT_OWNED' });
         }
@@ -103,7 +107,7 @@ function cleanImage(v, uploadsDir, ctx) {
     if (ctx && ctx.isDemo) {
       throw new HttpError(403, 'هذه الميزة متاحة للحسابات المسجّلة فقط', { code: 'DEMO_RESTRICTED' });
     }
-    return saveBase64Image(s, uploadsDir, ctx);
+    return await saveBase64Image(s, uploadsDir, ctx);
   }
   throw bad('رابط أو صيغة الصورة غير صالحة');
 }
@@ -117,7 +121,7 @@ const MIME_BY_EXT = {
 };
 
 module.exports = (r, app) => {
-  const { q, model, cfg, limiter, sendSecurityAlert } = app;
+  const { q, model, cfg, limiter, sendSecurityAlert, storage } = app;
   const uploadsDir = path.resolve(cfg.uploadsDir);
   const noDemoUpload = (u) => {
     if (u && u.is_demo) {
@@ -125,28 +129,33 @@ module.exports = (r, app) => {
     }
   };
 
-  function cleanupLocalProductImage(imageUrl, excludeProductId = null, userId = null) {
+  async function cleanupLocalProductImage(imageUrl, excludeProductId = null, userId = null) {
     const prefix = '/api/uploads/products/';
     if (!imageUrl || !String(imageUrl).startsWith(prefix)) return;
     const filename = String(imageUrl).slice(prefix.length);
     if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(filename)) return;
     if (userId != null) {
-      const owned = q('SELECT 1 FROM user_uploads WHERE filename = ? AND user_id = ?').get(filename, userId);
+      const owned = await q('SELECT 1 FROM user_uploads WHERE filename = ? AND user_id = ?').get(filename, userId);
       if (!owned) return;
     }
-    const refCount = excludeProductId == null
-      ? q('SELECT COUNT(*) n FROM products WHERE image = ?').get(imageUrl).n
-      : q('SELECT COUNT(*) n FROM products WHERE image = ? AND id <> ?').get(imageUrl, excludeProductId).n;
-    const galleryRefs = Number(q('SELECT COUNT(*) n FROM product_images WHERE url = ?').get(imageUrl)?.n || 0);
+    const refRow = excludeProductId == null
+      ? await q('SELECT COUNT(*) n FROM products WHERE image = ?').get(imageUrl)
+      : await q('SELECT COUNT(*) n FROM products WHERE image = ? AND id <> ?').get(imageUrl, excludeProductId);
+    const refCount = refRow?.n;
+    const galleryRefs = Number((await q('SELECT COUNT(*) n FROM product_images WHERE url = ?').get(imageUrl))?.n || 0);
     if (Number(refCount || 0) > 0 || galleryRefs > 0) return;
-    const full = path.resolve(uploadsDir, filename);
-    if (!full.startsWith(uploadsDir + path.sep)) return;
-    try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+    if (storage && typeof storage.deleteProductImage === 'function') {
+      try { await storage.deleteProductImage(filename, uploadsDir); } catch (_) {}
+    } else {
+      const full = path.resolve(uploadsDir, filename);
+      if (!full.startsWith(uploadsDir + path.sep)) return;
+      try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+    }
     try {
       if (userId != null) {
-        q('DELETE FROM user_uploads WHERE filename = ? AND user_id = ?').run(filename, userId);
+        await q('DELETE FROM user_uploads WHERE filename = ? AND user_id = ?').run(filename, userId);
       } else {
-        q('DELETE FROM user_uploads WHERE filename = ?').run(filename);
+        await q('DELETE FROM user_uploads WHERE filename = ?').run(filename);
       }
     } catch (_) {}
   }
@@ -169,28 +178,28 @@ module.exports = (r, app) => {
     };
   };
 
-  const listProductImages = (uid, pid) => q(
+  const listProductImages = async (uid, pid) => (await q(
     `SELECT * FROM product_images WHERE user_id = ? AND product_id = ?
      ORDER BY CASE WHEN role = 'main' THEN 0 ELSE 1 END, id DESC`
-  ).all(uid, pid).map(mapGalleryRow);
+  ).all(uid, pid)).map(mapGalleryRow);
 
-  const triggerRealtimeSync = (uid, productId, reason) => {
+  const triggerRealtimeSync = async (uid, productId, reason) => {
     if (app.connectors && typeof app.connectors.enqueueStockSyncForProduct === 'function') {
-      try { app.connectors.enqueueStockSyncForProduct(uid, productId, { reason }); } catch (_) {}
+      try { await app.connectors.enqueueStockSyncForProduct(uid, productId, { reason }); } catch (_) {}
     }
   };
 
-  const find = (uid, id) => {
-    const p = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(id) || 0, uid);
+  const find = async (uid, id) => {
+    const p = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(id) || 0, uid);
     if (!p) throw new HttpError(404, 'المنتج غير موجود');
     return p;
   };
-  const dupSku = (fn) => {
-    try { return fn(); } catch (e) { if (/UNIQUE/.test(e.message)) throw new HttpError(409, 'كود SKU مستخدم بالفعل لمنتج آخر'); throw e; }
+  const dupSku = async (fn) => {
+    try { return await fn(); } catch (e) { if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود SKU مستخدم بالفعل لمنتج آخر'); throw e; }
   };
 
   /** يتحقق من الحقول المرسلة فقط (partial) أو من كلها عند الإنشاء */
-  function read(b, partial, userId = null, isDemo = false) {
+  async function read(b, partial, userId = null, isDemo = false) {
     const o = {};
     const need = (k) => !partial || b[k] !== undefined;
     if (need('name')) o.name = text(b.name, 'اسم المنتج', { min: 2, max: 140 });
@@ -218,7 +227,7 @@ module.exports = (r, app) => {
     } else if (!partial) {
       o.packaging_cost = 0;
     }
-    if (b.image !== undefined || !partial) o.image = cleanImage(b.image, uploadsDir, { q, userId, isDemo });
+    if (b.image !== undefined || !partial) o.image = await cleanImage(b.image, uploadsDir, { q, userId, isDemo, storage });
     if (need('markets')) {
       const set = new Set(String(b.markets ?? 'a').split(''));
       o.markets = Object.keys(MARKETS).filter((k) => set.has(k)).join('');
@@ -227,25 +236,25 @@ module.exports = (r, app) => {
     return o;
   }
 
-  // رفع صورة منتج إلى نظام الملفات مع التحقق من Magic Bytes وإرجاع رابط آمن
-  r.post('/api/products/upload-image', ({ user, body }) => {
+  // رفع صورة منتج إلى التخزين مع التحقق من Magic Bytes وإرجاع رابط آمن
+  r.post('/api/products/upload-image', async ({ user, body }) => {
     noDemoUpload(user);
-    if (limiter && !limiter.hit(`upload:${user.id}`, 40, 600_000)) {
+    if (limiter && !(await limiter.hit(`upload:${user.id}`, 40, 600_000))) {
       throw new HttpError(429, 'طلبات رفع كثيرة، انتظر قليلًا');
     }
     const raw = body.dataUrl || body.image || '';
-    const url = saveBase64Image(raw, uploadsDir, { q, userId: user.id });
+    const url = await saveBase64Image(raw, uploadsDir, { q, userId: user.id, storage });
     return { ok: true, url };
   }, { maxBody: 6_500_000 });
 
   // استعراض صور المنتجات المرفوعة الخاصة بالتاجر لاستعادة المساحة من الصور اليتيمة
-  r.get('/api/uploads/products', ({ user }) => {
-    const rows = q('SELECT filename, size_bytes, created_at FROM user_uploads WHERE user_id = ? ORDER BY id DESC').all(user.id);
+  r.get('/api/uploads/products', async ({ user }) => {
+    const rows = await q('SELECT filename, size_bytes, created_at FROM user_uploads WHERE user_id = ? ORDER BY id DESC').all(user.id);
     const inUseSet = new Set();
-    for (const row of q("SELECT image FROM products WHERE user_id = ? AND image LIKE '/api/uploads/products/%'").all(user.id)) {
+    for (const row of await q("SELECT image FROM products WHERE user_id = ? AND image LIKE '/api/uploads/products/%'").all(user.id)) {
       inUseSet.add(row.image);
     }
-    for (const row of q("SELECT url FROM product_images WHERE user_id = ? AND url LIKE '/api/uploads/products/%'").all(user.id)) {
+    for (const row of await q("SELECT url FROM product_images WHERE user_id = ? AND url LIKE '/api/uploads/products/%'").all(user.id)) {
       inUseSet.add(row.url);
     }
     let totalBytes = 0;
@@ -272,33 +281,37 @@ module.exports = (r, app) => {
   });
 
   // حذف صورة مرفوعة يتيمة مملوكة للتاجر لاستعادة الحصة التخزينية
-  r.delete('/api/uploads/products/:filename', ({ user, params }) => {
+  r.delete('/api/uploads/products/:filename', async ({ user, params }) => {
     const name = String(params.filename || '');
     if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) {
       throw new HttpError(404, 'الصورة غير موجودة');
     }
-    const owned = q('SELECT id, size_bytes FROM user_uploads WHERE filename = ? AND user_id = ?').get(name, user.id);
+    const owned = await q('SELECT id, size_bytes FROM user_uploads WHERE filename = ? AND user_id = ?').get(name, user.id);
     if (!owned) throw new HttpError(404, 'الصورة غير موجودة');
     const url = `/api/uploads/products/${name}`;
-    const userRefs = Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND image = ?').get(user.id, url)?.n || 0)
-      + Number(q('SELECT COUNT(*) n FROM product_images WHERE user_id = ? AND url = ?').get(user.id, url)?.n || 0);
+    const userRefs = Number((await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND image = ?').get(user.id, url))?.n || 0)
+      + Number((await q('SELECT COUNT(*) n FROM product_images WHERE user_id = ? AND url = ?').get(user.id, url))?.n || 0);
     if (userRefs > 0) {
       throw new HttpError(409, 'لا يمكن حذف الصورة لأنها مستخدمة حاليًا في أحد منتجاتك؛ أزلها من المنتج أولًا.', { code: 'IMAGE_IN_USE' });
     }
-    q('DELETE FROM user_uploads WHERE filename = ? AND user_id = ?').run(name, user.id);
-    const anyRefs = Number(q('SELECT COUNT(*) n FROM products WHERE image = ?').get(url)?.n || 0)
-      + Number(q('SELECT COUNT(*) n FROM product_images WHERE url = ?').get(url)?.n || 0);
+    await q('DELETE FROM user_uploads WHERE filename = ? AND user_id = ?').run(name, user.id);
+    const anyRefs = Number((await q('SELECT COUNT(*) n FROM products WHERE image = ?').get(url))?.n || 0)
+      + Number((await q('SELECT COUNT(*) n FROM product_images WHERE url = ?').get(url))?.n || 0);
     if (anyRefs === 0) {
-      const full = path.resolve(uploadsDir, name);
-      if (full.startsWith(uploadsDir + path.sep)) {
-        try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+      if (storage && typeof storage.deleteProductImage === 'function') {
+        try { await storage.deleteProductImage(name, uploadsDir); } catch (_) {}
+      } else {
+        const full = path.resolve(uploadsDir, name);
+        if (full.startsWith(uploadsDir + path.sep)) {
+          try { if (fs.existsSync(full)) fs.unlinkSync(full); } catch (_) {}
+        }
       }
     }
     return { ok: true, deleted: name, reclaimedBytes: Number(owned.size_bytes || 0) };
   });
 
-  // تقديم صور المنتجات المرفوعة من data/uploads/products بأمان (محصور داخل المجلد مع منع تنفيذ السكربتات)
-  r.get('/api/uploads/products/:filename', ({ params, res }) => {
+  // تقديم صور المنتجات المرفوعة بأمان (من Supabase Storage أو القرص المحلي مع منع تنفيذ السكربتات)
+  r.get('/api/uploads/products/:filename', async ({ params, res }) => {
     const name = String(params.filename || '');
     if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) {
       throw new HttpError(404, 'الصورة غير موجودة');
@@ -307,11 +320,18 @@ module.exports = (r, app) => {
     if (!full.startsWith(uploadsDir + path.sep) && full !== uploadsDir) {
       throw new HttpError(403, 'مسار غير مسموح');
     }
-    if (!fs.existsSync(full)) throw new HttpError(404, 'الصورة غير موجودة');
-    const ext = path.extname(full).toLowerCase();
-    const buf = fs.readFileSync(full);
+    let img = null;
+    if (storage && typeof storage.readProductImage === 'function') {
+      img = await storage.readProductImage(name, uploadsDir);
+    } else if (fs.existsSync(full)) {
+      const ext = path.extname(full).toLowerCase();
+      img = { buffer: fs.readFileSync(full), contentType: MIME_BY_EXT[ext] || 'application/octet-stream' };
+    }
+    if (!img || !img.buffer) throw new HttpError(404, 'الصورة غير موجودة');
+    const ext = path.extname(name).toLowerCase();
+    const buf = img.buffer;
     res.writeHead(200, {
-      'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
+      'Content-Type': img.contentType || MIME_BY_EXT[ext] || 'application/octet-stream',
       'Content-Length': buf.length,
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "default-src 'none'",
@@ -320,48 +340,48 @@ module.exports = (r, app) => {
     res.end(buf);
   }, { auth: false });
 
-  r.get('/api/products', ({ user }) => ({ products: model.productsOf(user.id) }));
+  r.get('/api/products', async ({ user }) => ({ products: await model.productsOf(user.id) }));
 
-  r.post('/api/products', ({ user, body }) => {
-    const plan = model.planOf(user);
-    const used = q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(user.id).n;
+  r.post('/api/products', async ({ user, body }) => {
+    const plan = await model.planOf(user);
+    const used = (await q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(user.id)).n;
     if (plan.limit != null && used >= plan.limit) {
       throw new HttpError(402, `وصلت للحد الأقصى (${plan.limit} منتج) في ${plan.name}. رقّ باقتك لإضافة المزيد.`, { code: 'PLAN_LIMIT' });
     }
-    const p = read(body, false, user.id, Boolean(user.is_demo));
+    const p = await read(body, false, user.id, Boolean(user.is_demo));
     const now = nowIso();
     const approvalStatus = user.role === 'owner' ? 'approved' : 'pending';
     const costEst = p.cost > 0 ? 0 : 1;
-    const id = dupSku(() => q(`INSERT INTO products
+    const id = await dupSku(async () => (await q(`INSERT INTO products
       (user_id,name,sku,cat,markets,price,cost,stock,image,approval_status,reject_reason,source,safety_stock,auto_push_stock,packaging_cost,cost_is_estimated,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,'manual',?,?,?,?,?,?)`)
       .run(
         user.id, p.name, p.sku, p.cat, p.markets, p.price, p.cost, p.stock, p.image,
         approvalStatus, '', p.safety_stock ?? 0, p.auto_push_stock ?? 1, p.packaging_cost ?? 0, costEst, now, now
-      ).lastInsertRowid);
-    const created = find(user.id, id);
+      )).lastInsertRowid);
+    const created = await find(user.id, id);
     if (app.connectors && typeof app.connectors.enqueueStockPush === 'function') {
-      app.connectors.enqueueStockPush(user.id, created);
+      await app.connectors.enqueueStockPush(user.id, created);
     }
-    triggerRealtimeSync(user.id, created.id, 'product_created');
-    return { product: model.productOf(created), ...model.meta(user) };
+    await triggerRealtimeSync(user.id, created.id, 'product_created');
+    return { product: model.productOf(created), ...(await model.meta(user)) };
   });
 
-  r.put('/api/products/:id', ({ user, params, body }) => {
-    const cur = find(user.id, params.id);
-    const patch = read(body, true, user.id, Boolean(user.is_demo));
+  r.put('/api/products/:id', async ({ user, params, body }) => {
+    const cur = await find(user.id, params.id);
+    const patch = await read(body, true, user.id, Boolean(user.is_demo));
     if (cur.approval_status === 'rejected' && user.role !== 'owner') {
       patch.approval_status = 'pending';
       patch.reject_reason = '';
     }
     const keys = Object.keys(patch); // أسماء الأعمدة ثابتة من read() فقط
     if (!keys.length) throw bad('لا توجد تغييرات للحفظ');
-    dupSku(() => q(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND user_id = ?`)
+    await dupSku(() => q(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND user_id = ?`)
       .run(...keys.map((k) => patch[k]), nowIso(), cur.id, user.id));
     if (patch.image !== undefined && cur.image && cur.image !== patch.image) {
-      cleanupLocalProductImage(cur.image, cur.id, user.id);
+      await cleanupLocalProductImage(cur.image, cur.id, user.id);
     }
-    const updated = find(user.id, cur.id);
+    const updated = await find(user.id, cur.id);
     const stockAffecting = (
       (patch.stock !== undefined && Number(patch.stock) !== Number(cur.stock)) ||
       (patch.safety_stock !== undefined && Number(patch.safety_stock) !== Number(cur.safety_stock || 0)) ||
@@ -369,29 +389,29 @@ module.exports = (r, app) => {
       (patch.markets !== undefined && String(patch.markets) !== String(cur.markets))
     );
     if (patch.stock !== undefined && Number(patch.stock) !== Number(cur.stock) && app.connectors && typeof app.connectors.enqueueStockPush === 'function') {
-      app.connectors.enqueueStockPush(user.id, updated);
+      await app.connectors.enqueueStockPush(user.id, updated);
     }
     if (stockAffecting) {
-      triggerRealtimeSync(user.id, updated.id, 'product_updated');
+      await triggerRealtimeSync(user.id, updated.id, 'product_updated');
     }
-    return { product: model.productOf(updated), ...model.meta(user) };
+    return { product: model.productOf(updated), ...(await model.meta(user)) };
   });
 
-  r.post('/api/products/:id/restock', ({ user, params, body }) => {
+  r.post('/api/products/:id/restock', async ({ user, params, body }) => {
     const qty = body.qty === undefined ? 10 : integer(body.qty, 'الكمية', { min: 1, max: 100000 });
-    const p = find(user.id, params.id);
-    q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(qty, nowIso(), p.id);
-    const updated = find(user.id, p.id);
+    const p = await find(user.id, params.id);
+    await q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(qty, nowIso(), p.id);
+    const updated = await find(user.id, p.id);
     if (app.connectors && typeof app.connectors.enqueueStockPush === 'function') {
-      app.connectors.enqueueStockPush(user.id, updated);
+      await app.connectors.enqueueStockPush(user.id, updated);
     }
-    triggerRealtimeSync(user.id, updated.id, 'product_restock');
-    return { product: model.productOf(updated), ...model.meta(user) };
+    await triggerRealtimeSync(user.id, updated.id, 'product_restock');
+    return { product: model.productOf(updated), ...(await model.meta(user)) };
   });
 
   /** تحديث أو تعديل مخزون منتج مباشرةً مع تفعيل المزامنة اللحظية */
-  r.post('/api/products/:id/stock', ({ user, params, body }) => {
-    const p = find(user.id, params.id);
+  r.post('/api/products/:id/stock', async ({ user, params, body }) => {
+    const p = await find(user.id, params.id);
     let nextStock = p.stock;
     if (body.stock !== undefined) {
       nextStock = integer(body.stock, 'الكمية الجديدة', { min: 0, max: 1_000_000 });
@@ -401,19 +421,19 @@ module.exports = (r, app) => {
     } else {
       throw bad('أرسل القيمة الجديدة للمخزون (stock) أو مقدار التعديل (delta)');
     }
-    q('UPDATE products SET stock = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(nextStock, nowIso(), p.id, user.id);
-    const updated = find(user.id, p.id);
+    await q('UPDATE products SET stock = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(nextStock, nowIso(), p.id, user.id);
+    const updated = await find(user.id, p.id);
     if (app.connectors && typeof app.connectors.enqueueStockPush === 'function') {
-      app.connectors.enqueueStockPush(user.id, updated);
+      await app.connectors.enqueueStockPush(user.id, updated);
     }
-    triggerRealtimeSync(user.id, updated.id, 'manual_stock_update');
-    return { product: model.productOf(updated), ...model.meta(user) };
+    await triggerRealtimeSync(user.id, updated.id, 'manual_stock_update');
+    return { product: model.productOf(updated), ...(await model.meta(user)) };
   });
 
   /** ربط أكواد القنوات المخصصة (Channel SKU Mapping) ومخزون الأمان لكل منتج */
-  r.get('/api/products/:id/channels', ({ user, params }) => {
-    const p = find(user.id, params.id);
-    const links = app.connectors?.getProductChannelLinks ? app.connectors.getProductChannelLinks(user.id, p.id) : [];
+  r.get('/api/products/:id/channels', async ({ user, params }) => {
+    const p = await find(user.id, params.id);
+    const links = app.connectors?.getProductChannelLinks ? await app.connectors.getProductChannelLinks(user.id, p.id) : [];
     return {
       productId: p.id,
       safetyStock: Number(p.safety_stock || 0),
@@ -423,8 +443,8 @@ module.exports = (r, app) => {
     };
   });
 
-  r.put('/api/products/:id/channels', ({ user, params, body }) => {
-    const p = find(user.id, params.id);
+  r.put('/api/products/:id/channels', async ({ user, params, body }) => {
+    const p = await find(user.id, params.id);
     const patch = {};
     if (body.safetyStock !== undefined || body.safety_stock !== undefined) {
       patch.safety_stock = integer(body.safetyStock ?? body.safety_stock ?? 0, 'مخزون الأمان', { min: 0, max: 100000 });
@@ -435,40 +455,40 @@ module.exports = (r, app) => {
     }
     const keys = Object.keys(patch);
     if (keys.length) {
-      q(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND user_id = ?`)
+      await q(`UPDATE products SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ? AND user_id = ?`)
         .run(...keys.map((k) => patch[k]), nowIso(), p.id, user.id);
     }
     const links = app.connectors?.setProductChannelLinks
-      ? app.connectors.setProductChannelLinks(user.id, p.id, body.channels || body.links || {})
+      ? await app.connectors.setProductChannelLinks(user.id, p.id, body.channels || body.links || {})
       : [];
-    triggerRealtimeSync(user.id, p.id, 'channel_links_updated');
-    const updated = find(user.id, p.id);
+    await triggerRealtimeSync(user.id, p.id, 'channel_links_updated');
+    const updated = await find(user.id, p.id);
     return { ok: true, product: model.productOf(updated), links };
   });
 
   /** معرض صور المنتج (حتى 7 صور: 1 رئيسية + 6 للمعرض) */
-  r.get('/api/products/:id/images', ({ user, params }) => {
-    const p = find(user.id, params.id);
-    return { productId: p.id, mainImage: p.image || '', images: listProductImages(user.id, p.id) };
+  r.get('/api/products/:id/images', async ({ user, params }) => {
+    const p = await find(user.id, params.id);
+    return { productId: p.id, mainImage: p.image || '', images: await listProductImages(user.id, p.id) };
   });
 
-  r.post('/api/products/:id/images', ({ user, params, body }) => {
+  r.post('/api/products/:id/images', async ({ user, params, body }) => {
     noDemoUpload(user);
-    if (limiter && !limiter.hit(`upload:${user.id}`, 40, 600_000)) {
+    if (limiter && !(await limiter.hit(`upload:${user.id}`, 40, 600_000))) {
       throw new HttpError(429, 'طلبات رفع كثيرة، انتظر قليلًا');
     }
-    const p = find(user.id, params.id);
+    const p = await find(user.id, params.id);
     const role = body.role === 'main' ? 'main' : 'gallery';
-    const existing = listProductImages(user.id, p.id);
+    const existing = await listProductImages(user.id, p.id);
     if (existing.length >= 7) {
       throw new HttpError(409, 'الحد الأقصى لمعرض المنتج هو ٧ صور (١ رئيسية + ٦ للمعرض). احذف صورة أولًا لإضافة جديدة.');
     }
     const raw = body.dataUrl || body.image || body.url || '';
     let finalUrl = '';
     if (/^data:image\//i.test(String(raw).trim())) {
-      finalUrl = saveBase64Image(raw, uploadsDir, { q, userId: user.id, maxBytes: 4 * 1024 * 1024, disallowGif: true });
+      finalUrl = await saveBase64Image(raw, uploadsDir, { q, userId: user.id, storage, maxBytes: 4 * 1024 * 1024, disallowGif: true });
     } else {
-      finalUrl = cleanImage(raw, uploadsDir, { q, userId: user.id, isDemo: Boolean(user.is_demo) });
+      finalUrl = await cleanImage(raw, uploadsDir, { q, userId: user.id, isDemo: Boolean(user.is_demo), storage });
     }
     if (!finalUrl) throw bad('أرسل بيانات الصورة أو رابطها');
     const preset = text(body.preset || '', 'النمط', { max: 60, optional: true });
@@ -479,64 +499,65 @@ module.exports = (r, app) => {
     const complianceJson = body.compliance ? JSON.stringify(body.compliance).slice(0, 4000) : '';
     const now = nowIso();
     if (role === 'main') {
-      q("UPDATE product_images SET role = 'gallery' WHERE user_id = ? AND product_id = ? AND role = 'main'").run(user.id, p.id);
-      q('UPDATE products SET image = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(finalUrl, now, p.id, user.id);
+      await q("UPDATE product_images SET role = 'gallery' WHERE user_id = ? AND product_id = ? AND role = 'main'").run(user.id, p.id);
+      await q('UPDATE products SET image = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(finalUrl, now, p.id, user.id);
     }
-    const imgId = Number(q(`INSERT INTO product_images
+    const imgId = Number((await q(`INSERT INTO product_images
       (user_id, product_id, url, role, preset, width, height, compliance_score, compliance_json, source, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(user.id, p.id, finalUrl, role, preset, width, height, complianceScore, complianceJson, source, now).lastInsertRowid);
-    const saved = q('SELECT * FROM product_images WHERE id = ?').get(imgId);
-    const updated = find(user.id, p.id);
+      .run(user.id, p.id, finalUrl, role, preset, width, height, complianceScore, complianceJson, source, now)).lastInsertRowid);
+    const saved = await q('SELECT * FROM product_images WHERE id = ?').get(imgId);
+    const updated = await find(user.id, p.id);
     return {
       ok: true,
       image: mapGalleryRow(saved),
-      images: listProductImages(user.id, p.id),
+      images: await listProductImages(user.id, p.id),
       product: model.productOf(updated)
     };
   }, { maxBody: 6_500_000 });
 
-  r.put('/api/products/:id/images/:imageId/main', ({ user, params }) => {
-    const p = find(user.id, params.id);
-    const img = q('SELECT * FROM product_images WHERE id = ? AND product_id = ? AND user_id = ?').get(Number(params.imageId) || 0, p.id, user.id);
+  r.put('/api/products/:id/images/:imageId/main', async ({ user, params }) => {
+    const p = await find(user.id, params.id);
+    const img = await q('SELECT * FROM product_images WHERE id = ? AND product_id = ? AND user_id = ?').get(Number(params.imageId) || 0, p.id, user.id);
     if (!img) throw new HttpError(404, 'الصورة غير موجودة');
-    q("UPDATE product_images SET role = 'gallery' WHERE user_id = ? AND product_id = ? AND role = 'main'").run(user.id, p.id);
-    q("UPDATE product_images SET role = 'main' WHERE id = ?").run(img.id);
-    q('UPDATE products SET image = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(img.url, nowIso(), p.id, user.id);
-    const updated = find(user.id, p.id);
-    return { ok: true, image: mapGalleryRow(q('SELECT * FROM product_images WHERE id = ?').get(img.id)), images: listProductImages(user.id, p.id), product: model.productOf(updated) };
+    await q("UPDATE product_images SET role = 'gallery' WHERE user_id = ? AND product_id = ? AND role = 'main'").run(user.id, p.id);
+    await q("UPDATE product_images SET role = 'main' WHERE id = ?").run(img.id);
+    await q('UPDATE products SET image = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(img.url, nowIso(), p.id, user.id);
+    const updated = await find(user.id, p.id);
+    const freshImg = await q('SELECT * FROM product_images WHERE id = ?').get(img.id);
+    return { ok: true, image: mapGalleryRow(freshImg), images: await listProductImages(user.id, p.id), product: model.productOf(updated) };
   });
 
-  r.delete('/api/products/:id/images/:imageId', ({ user, params }) => {
-    const p = find(user.id, params.id);
-    const img = q('SELECT * FROM product_images WHERE id = ? AND product_id = ? AND user_id = ?').get(Number(params.imageId) || 0, p.id, user.id);
+  r.delete('/api/products/:id/images/:imageId', async ({ user, params }) => {
+    const p = await find(user.id, params.id);
+    const img = await q('SELECT * FROM product_images WHERE id = ? AND product_id = ? AND user_id = ?').get(Number(params.imageId) || 0, p.id, user.id);
     if (!img) throw new HttpError(404, 'الصورة غير موجودة');
-    q('DELETE FROM product_images WHERE id = ?').run(img.id);
+    await q('DELETE FROM product_images WHERE id = ?').run(img.id);
     if (p.image === img.url) {
-      const nextMain = q('SELECT * FROM product_images WHERE user_id = ? AND product_id = ? ORDER BY id DESC LIMIT 1').get(user.id, p.id);
+      const nextMain = await q('SELECT * FROM product_images WHERE user_id = ? AND product_id = ? ORDER BY id DESC LIMIT 1').get(user.id, p.id);
       if (nextMain) {
-        q("UPDATE product_images SET role = 'main' WHERE id = ?").run(nextMain.id);
-        q('UPDATE products SET image = ?, updated_at = ? WHERE id = ?').run(nextMain.url, nowIso(), p.id);
+        await q("UPDATE product_images SET role = 'main' WHERE id = ?").run(nextMain.id);
+        await q('UPDATE products SET image = ?, updated_at = ? WHERE id = ?').run(nextMain.url, nowIso(), p.id);
       } else {
-        q("UPDATE products SET image = '', updated_at = ? WHERE id = ?").run(nowIso(), p.id);
+        await q("UPDATE products SET image = '', updated_at = ? WHERE id = ?").run(nowIso(), p.id);
       }
     }
-    cleanupLocalProductImage(img.url, null, user.id);
-    const updated = find(user.id, p.id);
-    return { ok: true, images: listProductImages(user.id, p.id), product: model.productOf(updated) };
+    await cleanupLocalProductImage(img.url, null, user.id);
+    const updated = await find(user.id, p.id);
+    return { ok: true, images: await listProductImages(user.id, p.id), product: model.productOf(updated) };
   });
 
-  r.delete('/api/products/:id', ({ user, params }) => {
-    const p = find(user.id, params.id);
-    const imgs = q('SELECT url FROM product_images WHERE user_id = ? AND product_id = ?').all(user.id, p.id);
-    q('DELETE FROM products WHERE id = ?').run(p.id);
-    if (p.image) cleanupLocalProductImage(p.image, p.id, user.id);
-    for (const row of imgs) cleanupLocalProductImage(row.url, p.id, user.id);
-    return { ok: true, ...model.meta(user) };
+  r.delete('/api/products/:id', async ({ user, params }) => {
+    const p = await find(user.id, params.id);
+    const imgs = await q('SELECT url FROM product_images WHERE user_id = ? AND product_id = ?').all(user.id, p.id);
+    await q('DELETE FROM products WHERE id = ?').run(p.id);
+    if (p.image) await cleanupLocalProductImage(p.image, p.id, user.id);
+    for (const row of imgs) await cleanupLocalProductImage(row.url, p.id, user.id);
+    return { ok: true, ...(await model.meta(user)) };
   });
 
-  r.get('/api/products/export.csv', ({ user, res, ip }) => {
-    if (limiter && !limiter.hit(`bulk-exp:${user.id}`, 3, 600_000)) {
+  r.get('/api/products/export.csv', async ({ user, res, ip }) => {
+    if (limiter && !(await limiter.hit(`bulk-exp:${user.id}`, 3, 600_000))) {
       if (sendSecurityAlert) {
         sendSecurityAlert({
           severity: 'high',
@@ -547,7 +568,7 @@ module.exports = (r, app) => {
       throw new HttpError(429, 'تجاوزت الحد المسموح لتصدير الملفات مؤقتًا. انتظر ١٠ دقائق ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
     }
     const rows = [['المنتج', 'SKU', 'الفئة', 'الأسواق', 'التكلفة', 'السعر', 'المخزون', 'حالة الاعتماد', 'المصدر']];
-    for (const p of q('SELECT * FROM products WHERE user_id = ? ORDER BY id').all(user.id)) {
+    for (const p of await q('SELECT * FROM products WHERE user_id = ? ORDER BY id').all(user.id)) {
       rows.push([p.name, p.sku, p.cat, p.markets.split('').map((k) => MARKETS[k].name).join(' + '), p.cost, p.price, p.stock, p.approval_status, p.source || 'manual']);
     }
     res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="omniarab-products.csv"', 'Cache-Control': 'no-store' });
@@ -629,8 +650,8 @@ module.exports = (r, app) => {
   }
 
   // استيراد وتحديث المنتجات بالجملة عبر CSV مع احترام حد الباقة والتحقق من كل صف
-  r.post('/api/products/import', ({ user, body }) => {
-    if (limiter && !limiter.hit(`prod-import:${user.id}`, 10, 600_000)) {
+  r.post('/api/products/import', async ({ user, body }) => {
+    if (limiter && !(await limiter.hit(`prod-import:${user.id}`, 10, 600_000))) {
       throw new HttpError(429, 'طلبات استيراد كثيرة، انتظر قليلًا قبل المحاولة مجددًا', { code: 'RATE_LIMITED' });
     }
     let rawItems = [];
@@ -657,8 +678,8 @@ module.exports = (r, app) => {
     if (!rawItems.length) throw bad('لا توجد صفوف منتجات للاستيراد');
     if (rawItems.length > 500) throw bad('الحد الأقصى للاستيراد في الدفعة الواحدة هو ٥٠٠ منتج');
 
-    const plan = model.planOf(user);
-    let currentCount = q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(user.id).n;
+    const plan = await model.planOf(user);
+    let currentCount = (await q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(user.id)).n;
     const now = nowIso();
     const approvalStatus = user.role === 'owner' ? 'approved' : 'pending';
 
@@ -671,7 +692,7 @@ module.exports = (r, app) => {
       const rowNo = item.__row;
       try {
         const rawImage = item.image || '';
-        if (/^data:image\//i.test(String(rawImage).trim()) && limiter && !limiter.hit(`upload:${user.id}`, 40, 600_000)) {
+        if (/^data:image\//i.test(String(rawImage).trim()) && limiter && !(await limiter.hit(`upload:${user.id}`, 40, 600_000))) {
           throw new HttpError(429, 'طلبات رفع صور كثيرة، انتظر قليلًا');
         }
         const normalized = {
@@ -684,21 +705,22 @@ module.exports = (r, app) => {
           stock: item.stock === '' || item.stock === undefined ? 0 : item.stock,
           image: rawImage
         };
-        const p = read(normalized, false, user.id, Boolean(user.is_demo));
-        const existing = q('SELECT id, image, approval_status FROM products WHERE user_id = ? AND sku = ?').get(user.id, p.sku);
+        const p = await read(normalized, false, user.id, Boolean(user.is_demo));
+        const existing = await q('SELECT id, image, approval_status FROM products WHERE user_id = ? AND sku = ?').get(user.id, p.sku);
         if (existing) {
           const resetRejected = existing.approval_status === 'rejected' && user.role !== 'owner';
+          const costKnown = p.cost > 0 ? 1 : 0;
           if (resetRejected) {
-            q("UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? > 0 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, ''), image), approval_status = 'pending', reject_reason = '', updated_at = ? WHERE id = ? AND user_id = ?")
-              .run(p.name, p.cat, p.markets, p.price, p.cost, p.cost, p.stock, p.image, now, existing.id, user.id);
+            await q("UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? = 1 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, ''), image), approval_status = 'pending', reject_reason = '', updated_at = ? WHERE id = ? AND user_id = ?")
+              .run(p.name, p.cat, p.markets, p.price, p.cost, costKnown, p.stock, p.image, now, existing.id, user.id);
           } else {
-            q("UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? > 0 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, ''), image), updated_at = ? WHERE id = ? AND user_id = ?")
-              .run(p.name, p.cat, p.markets, p.price, p.cost, p.cost, p.stock, p.image, now, existing.id, user.id);
+            await q("UPDATE products SET name = ?, cat = ?, markets = ?, price = ?, cost = ?, cost_is_estimated = CASE WHEN ? = 1 THEN 0 ELSE cost_is_estimated END, stock = ?, image = COALESCE(NULLIF(?, ''), image), updated_at = ? WHERE id = ? AND user_id = ?")
+              .run(p.name, p.cat, p.markets, p.price, p.cost, costKnown, p.stock, p.image, now, existing.id, user.id);
           }
           if (p.image && existing.image && existing.image !== p.image) {
-            cleanupLocalProductImage(existing.image, existing.id, user.id);
+            await cleanupLocalProductImage(existing.image, existing.id, user.id);
           }
-          triggerRealtimeSync(user.id, existing.id, 'csv_import_update');
+          await triggerRealtimeSync(user.id, existing.id, 'csv_import_update');
           updated++;
         } else {
           if (plan.limit != null && currentCount >= plan.limit) {
@@ -710,9 +732,9 @@ module.exports = (r, app) => {
             });
             continue;
           }
-          const newId = Number(q("INSERT INTO products (user_id,name,sku,cat,markets,price,cost,cost_is_estimated,stock,image,approval_status,reject_reason,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'csv',?,?)")
-            .run(user.id, p.name, p.sku, p.cat, p.markets, p.price, p.cost, p.cost > 0 ? 0 : 1, p.stock, p.image, approvalStatus, '', now, now).lastInsertRowid);
-          triggerRealtimeSync(user.id, newId, 'csv_import_create');
+          const newId = Number((await q("INSERT INTO products (user_id,name,sku,cat,markets,price,cost,cost_is_estimated,stock,image,approval_status,reject_reason,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'csv',?,?)")
+            .run(user.id, p.name, p.sku, p.cat, p.markets, p.price, p.cost, p.cost > 0 ? 0 : 1, p.stock, p.image, approvalStatus, '', now, now)).lastInsertRowid);
+          await triggerRealtimeSync(user.id, newId, 'csv_import_create');
           currentCount++;
           imported++;
         }
@@ -733,8 +755,8 @@ module.exports = (r, app) => {
       skipped,
       totalRows: rawItems.length,
       errors,
-      products: model.productsOf(user.id),
-      ...model.meta(user)
+      products: await model.productsOf(user.id),
+      ...(await model.meta(user))
     };
   });
 };

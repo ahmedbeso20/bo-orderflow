@@ -1,12 +1,14 @@
 import type { MetadataRoute } from 'next';
 
-const baseUrl = (
-  process.env.NEXT_PUBLIC_APP_URL ||
-  process.env.APP_URL ||
-  'https://orderflow.eg'
-).replace(/\/+$/, '');
+export const dynamic = 'force-dynamic';
 
 export default function robots(): MetadataRoute.Robots {
+  const baseUrl = (
+    process.env.NEXT_PUBLIC_APP_URL ||
+    process.env.APP_URL ||
+    'https://orderflow.eg'
+  ).replace(/\/+$/, '');
+
   return {
     rules: {
       userAgent: '*',

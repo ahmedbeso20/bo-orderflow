@@ -1,10 +1,6 @@
 import type { MetadataRoute } from 'next';
 
-const baseUrl = (
-  process.env.NEXT_PUBLIC_APP_URL ||
-  process.env.APP_URL ||
-  'https://orderflow.eg'
-).replace(/\/+$/, '');
+export const dynamic = 'force-dynamic';
 
 const PUBLIC_ROUTES: Array<{
   path: string;
@@ -22,6 +18,11 @@ const PUBLIC_ROUTES: Array<{
 ];
 
 export default function sitemap(): MetadataRoute.Sitemap {
+  const baseUrl = (
+    process.env.NEXT_PUBLIC_APP_URL ||
+    process.env.APP_URL ||
+    'https://orderflow.eg'
+  ).replace(/\/+$/, '');
   const lastModified = new Date();
   return PUBLIC_ROUTES.map(({ path, changeFrequency, priority }) => ({
     url: `${baseUrl}${path}`,

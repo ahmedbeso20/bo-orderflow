@@ -10,30 +10,30 @@ module.exports = (r, app) => {
   };
 
   /** قائمة المنصات الخمس مع مخطط الحقول وحالة الاتصال وسجل آخر ١٠ مزامنات (دون كشف أي أسرار) */
-  r.get('/api/integrations/connections', ({ user }) => ({
+  r.get('/api/integrations/connections', async ({ user }) => ({
     schemas: PLATFORM_SCHEMAS,
-    connections: connectors.listForUser(user.id),
-    syncRuns: connectors.listSyncRuns ? connectors.listSyncRuns(user.id, 10) : [],
+    connections: await connectors.listForUser(user.id),
+    syncRuns: connectors.listSyncRuns ? await connectors.listSyncRuns(user.id, 10) : [],
     integrations: sanitizeIntegrations(parseJson(user.integrations, {}))
   }));
 
-  r.get('/api/integrations/sync-runs', ({ user, query }) => ({
-    runs: connectors.listSyncRuns ? connectors.listSyncRuns(user.id, Number(query.limit) || 10) : []
+  r.get('/api/integrations/sync-runs', async ({ user, query }) => ({
+    runs: connectors.listSyncRuns ? await connectors.listSyncRuns(user.id, Number(query.limit) || 10) : []
   }));
 
   /** حفظ أو تحديث مفاتيح API لمنصة محددة (تُشفّر بـ AES-256-GCM في قاعدة البيانات) */
   r.put('/api/integrations/connections/:platform', async ({ user, params, body, ip }) => {
     noDemo(user);
-    if (app.getPlatformSettings().require_email_verification === '1' && !user.email_verified_at) {
+    if ((await app.getPlatformSettings()).require_email_verification === '1' && !user.email_verified_at) {
       throw new HttpError(403, 'يرجى تأكيد بريدك الإلكتروني أولًا قبل ربط متاجر الأسواق.', { code: 'EMAIL_VERIFICATION_REQUIRED' });
     }
     const platform = oneOf(params.platform, PLATFORM_KEYS, 'المنصة');
-    if (!limiter.hit(`conn-save:${user.id}`, 30, 600_000)) {
+    if (!(await limiter.hit(`conn-save:${user.id}`, 30, 600_000))) {
       throw new HttpError(429, 'طلبات كثيرة لتحديث بيانات الربط، انتظر قليلًا');
     }
 
     const curInts = sanitizeIntegrations(parseJson(user.integrations, {}));
-    const plan = app.model.planOf(user);
+    const plan = await app.model.planOf(user);
     const enableMarket = body?.enabled !== false;
     if (enableMarket) {
       const otherActive = PLATFORM_KEYS.filter((k) => k !== platform && curInts[k]).length;
@@ -42,16 +42,16 @@ module.exports = (r, app) => {
       }
     }
 
-    const connection = connectors.saveConnection(user.id, platform, {
+    const connection = await connectors.saveConnection(user.id, platform, {
       credentials: body?.credentials || {},
       environment: body?.environment || 'production',
       enabled: enableMarket
     });
 
     curInts[platform] = enableMarket ? 1 : 0;
-    q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), user.id);
+    await q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), user.id);
 
-    logAudit(user.id, 'integration.credentials_saved', 'marketplace', null, {
+    await logAudit(user.id, 'integration.credentials_saved', 'marketplace', null, {
       platform,
       environment: connection.environment,
       enabled: enableMarket
@@ -66,8 +66,8 @@ module.exports = (r, app) => {
     if (body?.syncNow && enableMarket && (!body?.testNow || testResult?.ok)) {
       syncResult = await connectors.syncPlatform(user.id, platform);
       if (syncResult?.ok) {
-        q('UPDATE users SET last_sync_at = ? WHERE id = ?').run(new Date().toISOString(), user.id);
-        logAudit(user.id, 'integration.live_sync', 'marketplace', null, {
+        await q('UPDATE users SET last_sync_at = ? WHERE id = ?').run(new Date().toISOString(), user.id);
+        await logAudit(user.id, 'integration.live_sync', 'marketplace', null, {
           platform,
           importedProducts: syncResult.importedProducts,
           updatedProducts: syncResult.updatedProducts,
@@ -76,7 +76,7 @@ module.exports = (r, app) => {
       }
     }
 
-    const connections = connectors.listForUser(user.id);
+    const connections = await connectors.listForUser(user.id);
     const updatedConn = connections.find((c) => c.platform === platform) || (testResult ? testResult.connection : connection);
 
     return {
@@ -86,7 +86,7 @@ module.exports = (r, app) => {
       syncResult,
       integrations: curInts,
       connections,
-      syncRuns: connectors.listSyncRuns ? connectors.listSyncRuns(user.id, 10) : []
+      syncRuns: connectors.listSyncRuns ? await connectors.listSyncRuns(user.id, 10) : []
     };
   });
 
@@ -94,17 +94,17 @@ module.exports = (r, app) => {
   r.post('/api/integrations/connections/:platform/test', async ({ user, params, ip }) => {
     noDemo(user);
     const platform = oneOf(params.platform, PLATFORM_KEYS, 'المنصة');
-    if (!limiter.hit(`conn-test:${user.id}`, 20, 600_000)) {
+    if (!(await limiter.hit(`conn-test:${user.id}`, 20, 600_000))) {
       throw new HttpError(429, 'محاولات كثيرة لاختبار الاتصال، انتظر قليلًا');
     }
     const result = await connectors.testConnection(user.id, platform);
-    logAudit(user.id, 'integration.connection_tested', 'marketplace', null, {
+    await logAudit(user.id, 'integration.connection_tested', 'marketplace', null, {
       platform,
       ok: result.ok
     }, ip);
     return {
       ...result,
-      connections: connectors.listForUser(user.id)
+      connections: await connectors.listForUser(user.id)
     };
   });
 
@@ -112,7 +112,7 @@ module.exports = (r, app) => {
   r.post('/api/integrations/connections/:platform/sync', async ({ user, params, ip }) => {
     noDemo(user);
     const platform = oneOf(params.platform, PLATFORM_KEYS, 'المنصة');
-    if (!limiter.hit(`conn-sync:${user.id}`, 15, 600_000)) {
+    if (!(await limiter.hit(`conn-sync:${user.id}`, 15, 600_000))) {
       throw new HttpError(429, 'طلبات مزامنة كثيرة، انتظر قليلًا');
     }
     const result = await connectors.syncPlatform(user.id, platform);
@@ -122,8 +122,8 @@ module.exports = (r, app) => {
     if (!result.ok) {
       throw new HttpError(502, result.error || 'تعذّر سحب البيانات من المنصة');
     }
-    q('UPDATE users SET last_sync_at = ? WHERE id = ?').run(new Date().toISOString(), user.id);
-    logAudit(user.id, 'integration.live_sync', 'marketplace', null, {
+    await q('UPDATE users SET last_sync_at = ? WHERE id = ?').run(new Date().toISOString(), user.id);
+    await logAudit(user.id, 'integration.live_sync', 'marketplace', null, {
       platform,
       importedProducts: result.importedProducts,
       updatedProducts: result.updatedProducts,
@@ -131,63 +131,63 @@ module.exports = (r, app) => {
     }, ip);
     return {
       ...result,
-      connections: connectors.listForUser(user.id),
-      syncRuns: connectors.listSyncRuns ? connectors.listSyncRuns(user.id, 10) : [],
+      connections: await connectors.listForUser(user.id),
+      syncRuns: connectors.listSyncRuns ? await connectors.listSyncRuns(user.id, 10) : [],
       message: `تم سحب البيانات من ${result.name}: +${result.importedProducts} منتج جديد، ${result.updatedProducts} محدّث، +${result.importedOrders} طلب جديد.`
     };
   });
 
   /** حذف مفاتيح API المشفرة وفصل المنصة بالكامل */
-  r.delete('/api/integrations/connections/:platform', ({ user, params, ip }) => {
+  r.delete('/api/integrations/connections/:platform', async ({ user, params, ip }) => {
     noDemo(user);
     const platform = oneOf(params.platform, PLATFORM_KEYS, 'المنصة');
-    connectors.deleteConnection(user.id, platform);
+    await connectors.deleteConnection(user.id, platform);
     const curInts = sanitizeIntegrations(parseJson(user.integrations, {}));
     curInts[platform] = 0;
-    q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), user.id);
-    logAudit(user.id, 'integration.credentials_deleted', 'marketplace', null, { platform }, ip);
+    await q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), user.id);
+    await logAudit(user.id, 'integration.credentials_deleted', 'marketplace', null, { platform }, ip);
     return {
       ok: true,
       integrations: curInts,
-      connections: connectors.listForUser(user.id)
+      connections: await connectors.listForUser(user.id)
     };
   });
 
   /** عرض حالة طابور دفع المخزون الثنائي (sync_outbox) ومعالجته يدويًا */
-  r.get('/api/integrations/outbox', ({ user, query }) => ({
-    items: connectors.listOutbox ? connectors.listOutbox(user.id, Number(query.limit) || 20) : []
+  r.get('/api/integrations/outbox', async ({ user, query }) => ({
+    items: connectors.listOutbox ? await connectors.listOutbox(user.id, Number(query.limit) || 20) : []
   }));
 
   r.post('/api/integrations/outbox/process', async ({ user }) => {
     noDemo(user);
-    if (!limiter.hit(`outbox-proc:${user.id}`, 15, 600_000)) {
+    if (!(await limiter.hit(`outbox-proc:${user.id}`, 15, 600_000))) {
       throw new HttpError(429, 'طلبات معالجة طابور المزامنة كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
     }
     const out = connectors.processSyncOutbox
       ? await connectors.processSyncOutbox(20, { userId: user.id })
       : { processed: 0, succeeded: 0, failed: 0 };
-    return { ok: true, ...out, items: connectors.listOutbox ? connectors.listOutbox(user.id, 20) : [] };
+    return { ok: true, ...out, items: connectors.listOutbox ? await connectors.listOutbox(user.id, 20) : [] };
   });
 
-  r.post('/api/integrations/outbox/retry', ({ user, ip }) => {
+  r.post('/api/integrations/outbox/retry', async ({ user, ip }) => {
     noDemo(user);
-    if (!limiter.hit(`outbox-retry:${user.id}`, 15, 600_000)) {
+    if (!(await limiter.hit(`outbox-retry:${user.id}`, 15, 600_000))) {
       throw new HttpError(429, 'طلبات إعادة محاولة المزامنة كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
     }
     const now = new Date().toISOString();
-    const res = q("UPDATE sync_outbox SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE user_id = ? AND status = 'failed'")
+    const res = await q("UPDATE sync_outbox SET status = 'pending', attempts = 0, next_retry_at = ?, last_error = '', updated_at = ? WHERE user_id = ? AND status = 'failed'")
       .run(now, now, user.id);
     const retried = Number(res.changes || 0);
-    logAudit(user.id, 'integration.outbox_retry', 'inventory', null, { retried }, ip);
-    return { ok: true, retried, items: connectors.listOutbox ? connectors.listOutbox(user.id, 20) : [] };
+    await logAudit(user.id, 'integration.outbox_retry', 'inventory', null, { retried }, ip);
+    return { ok: true, retried, items: connectors.listOutbox ? await connectors.listOutbox(user.id, 20) : [] };
   });
 
   /** طابور مزامنة المخزون اللحظي لمنع البيع الزائد (Anti-Overselling) */
-  r.get('/api/integrations/inventory-sync', ({ user }) => {
+  r.get('/api/integrations/inventory-sync', async ({ user }) => {
     if (!connectors.getInventorySyncOverview) {
       return { stats: { pending: 0, syncedLast24h: 0, failed: 0 }, jobs: [], byProduct: {} };
     }
-    return connectors.getInventorySyncOverview(user.id);
+    return await connectors.getInventorySyncOverview(user.id);
   });
 
   r.post('/api/integrations/inventory-sync/push-all', async ({ user, ip }) => {
@@ -199,21 +199,21 @@ module.exports = (r, app) => {
         enqueued: 0,
         processed: { processed: 0, synced: 0, retried: 0, failed: 0 },
         message: 'الحساب التجريبي للعرض فقط — اربط حسابك الحقيقي لدفع المخزون مباشرًة للأسواق.',
-        ...(connectors.getInventorySyncOverview ? connectors.getInventorySyncOverview(user.id) : { stats: { pending: 0, syncedLast24h: 0, failed: 0 }, jobs: [], byProduct: {} })
+        ...(connectors.getInventorySyncOverview ? await connectors.getInventorySyncOverview(user.id) : { stats: { pending: 0, syncedLast24h: 0, failed: 0 }, jobs: [], byProduct: {} })
       };
     }
-    if (!limiter.hit(`inv-push-all:${user.id}`, 10, 600_000)) {
+    if (!(await limiter.hit(`inv-push-all:${user.id}`, 10, 600_000))) {
       throw new HttpError(429, 'طلبات دفع مخزون متكررة، انتظر قليلًا ثم حاول مجددًا');
     }
     const res = await connectors.pushAllApprovedInventory(user.id);
     const count = Number(res.queued ?? res.enqueued ?? 0);
-    logAudit(user.id, 'integration.inventory_push_all', 'inventory', null, { queued: count, enqueued: count }, ip);
+    await logAudit(user.id, 'integration.inventory_push_all', 'inventory', null, { queued: count, enqueued: count }, ip);
     return {
       ok: true,
       ...res,
       queued: count,
       enqueued: count,
-      ...connectors.getInventorySyncOverview(user.id),
+      ...(await connectors.getInventorySyncOverview(user.id)),
       message: count > 0
         ? `تمت جدولة ومزامنة ${count} عملية تحديث مخزون عبر المنصات المربوطة.`
         : 'لا توجد منتجات مفعّلة للمزامنة التلقائية على منصات مربوطة حاليًا.'
@@ -222,17 +222,17 @@ module.exports = (r, app) => {
 
   r.post('/api/integrations/inventory-sync/:jobId/retry', async ({ user, params }) => {
     if (user.is_demo) {
-      return { ok: true, demo: true, ...(connectors.getInventorySyncOverview ? connectors.getInventorySyncOverview(user.id) : {}) };
+      return { ok: true, demo: true, ...(connectors.getInventorySyncOverview ? await connectors.getInventorySyncOverview(user.id) : {}) };
     }
     const res = await connectors.retryInventorySyncJob(user.id, params.jobId);
-    return { ok: true, ...res, ...connectors.getInventorySyncOverview(user.id) };
+    return { ok: true, ...res, ...(await connectors.getInventorySyncOverview(user.id)) };
   });
 
   /** سحب التسويات والرسوم المالية الحقيقية من المنصة (Amazon SP-API Finances) */
   r.post('/api/integrations/connections/:platform/sync-finances', async ({ user, params, body, ip }) => {
     noDemo(user);
     const platform = oneOf(params.platform, PLATFORM_KEYS, 'المنصة');
-    if (!limiter.hit(`conn-fin:${user.id}`, 15, 600_000)) {
+    if (!(await limiter.hit(`conn-fin:${user.id}`, 15, 600_000))) {
       throw new HttpError(429, 'طلبات سحب التسويات كثيرة، انتظر قليلًا');
     }
     const res = await connectors.syncFinances(user.id, platform, body?.sinceIso);
@@ -240,7 +240,7 @@ module.exports = (r, app) => {
       throw new HttpError(res.live === false ? 400 : 502, res.error || res.reason || 'تعذّر سحب التسويات المالية من المنصة');
     }
     const matched = Number(res.settledOrders ?? res.matchedOrders ?? 0);
-    logAudit(user.id, 'integration.finances_synced', 'marketplace', null, {
+    await logAudit(user.id, 'integration.finances_synced', 'marketplace', null, {
       platform,
       settledOrders: matched,
       matchedOrders: matched,
@@ -297,22 +297,22 @@ module.exports = (r, app) => {
     } catch { return null; }
   };
 
-  const assertAmazonConnectAllowed = (u) => {
-    if (app.getPlatformSettings().require_email_verification === '1' && !u.email_verified_at) {
+  const assertAmazonConnectAllowed = async (u) => {
+    if ((await app.getPlatformSettings()).require_email_verification === '1' && !u.email_verified_at) {
       throw new HttpError(403, 'يرجى تأكيد بريدك الإلكتروني أولًا قبل ربط متاجر الأسواق.', { code: 'EMAIL_VERIFICATION_REQUIRED' });
     }
     const curInts = sanitizeIntegrations(parseJson(u.integrations, {}));
-    const plan = app.model.planOf(u);
+    const plan = await app.model.planOf(u);
     const otherActive = PLATFORM_KEYS.filter((k) => k !== 'a' && curInts[k]).length;
     if (otherActive >= plan.markets) {
       throw new HttpError(402, `${plan.name} تتيح ربط ${plan.markets} أسواق فقط. رقّ باقتك لربط المزيد.`, { code: 'PLAN_LIMIT' });
     }
   };
 
-  r.get('/api/integrations/amazon/oauth/start', ({ user, res }) => {
+  r.get('/api/integrations/amazon/oauth/start', async ({ user, res }) => {
     noDemo(user);
-    assertAmazonConnectAllowed(user);
-    if (!limiter.hit(`amz-oauth-start:${user.id}`, 15, 600_000)) {
+    await assertAmazonConnectAllowed(user);
+    if (!(await limiter.hit(`amz-oauth-start:${user.id}`, 15, 600_000))) {
       throw new HttpError(429, 'طلبات ربط أمازون كثيرة، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
     }
     const appId = app.cfg.amazonAppId;
@@ -330,7 +330,7 @@ module.exports = (r, app) => {
   });
 
   r.get('/api/integrations/amazon/oauth/callback', async ({ req, res, query, ip }) => {
-    if (!limiter.hit(`amz-oauth-cb:${ip}`, 20, 600_000)) {
+    if (!(await limiter.hit(`amz-oauth-cb:${ip}`, 20, 600_000))) {
       throw new HttpError(429, 'محاولات تفويض أمازون كثيرة، انتظر قليلًا', { code: 'RATE_LIMITED' });
     }
     const cookies = parseCookies(req.headers.cookie);
@@ -349,15 +349,15 @@ module.exports = (r, app) => {
       throw new HttpError(400, 'تم استخدام رمز التحقق (OAuth State) بالفعل؛ أعد بدء الربط.');
     }
     // اشتراط وجود جلسة نشطة مطابقة تمامًا لنفس الحساب الذي بدأ عملية الربط
-    const activeUser = app.session.read(req);
+    const activeUser = await app.session.read(req);
     if (!activeUser || Number(activeUser.id) !== Number(stateObj.userId)) {
       throw new HttpError(403, 'تعارض أو غياب جلسة الحساب الحالي مع طلب تفويض أمازون؛ سجّل الدخول وأعد المحاولة من نفس الحساب.');
     }
-    const targetUser = q("SELECT * FROM users WHERE id = ? AND status = 'active' AND is_demo = 0").get(stateObj.userId);
+    const targetUser = await q("SELECT * FROM users WHERE id = ? AND status = 'active' AND is_demo = 0").get(stateObj.userId);
     if (!targetUser || Number(targetUser.token_ver || 0) !== Number(stateObj.tokenVer)) {
       throw new HttpError(403, 'الحساب غير متاح أو تم إبطال الجلسة التي بدأت ربط أمازون');
     }
-    assertAmazonConnectAllowed(targetUser);
+    await assertAmazonConnectAllowed(targetUser);
     if (!code || !sellerId) {
       throw new HttpError(400, 'بيانات التفويض من أمازون غير مكتملة');
     }
@@ -384,7 +384,7 @@ module.exports = (r, app) => {
       throw new HttpError(502, `تعذّر استبدال رمز تفويض أمازون: ${tokJson.error_description || tokRes.status}`);
     }
 
-    connectors.saveConnection(stateObj.userId, 'a', {
+    await connectors.saveConnection(stateObj.userId, 'a', {
       credentials: {
         sellerId,
         marketplaceId: 'ARBP9OOSHTCHU',
@@ -396,8 +396,8 @@ module.exports = (r, app) => {
     });
     const curInts = sanitizeIntegrations(parseJson(targetUser.integrations, {}));
     curInts.a = 1;
-    q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), stateObj.userId);
-    logAudit(stateObj.userId, 'integration.amazon_oauth_connected', 'marketplace', null, { sellerId }, ip);
+    await q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(curInts), stateObj.userId);
+    await logAudit(stateObj.userId, 'integration.amazon_oauth_connected', 'marketplace', null, { sellerId }, ip);
 
     const targetUrl = `${app.appUrlPath('/dashboard/integrations')}?amazon=connected`;
     res.writeHead(302, { Location: targetUrl, 'Cache-Control': 'no-store' });

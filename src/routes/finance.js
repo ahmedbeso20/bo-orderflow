@@ -16,9 +16,9 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
   const pct = (cur, prev) => (prev ? Math.round(((cur - prev) / Math.abs(prev)) * 1000) / 10 : null);
   const ipaOf = (u) => (cipher ? cipher.decrypt(u.instapay) : String(u.instapay || ''));
 
-  const trackBulkExport = (user, ip, target) => {
+  const trackBulkExport = async (user, ip, target) => {
     if (!limiter) return;
-    if (!limiter.hit(`bulk-exp:${user.id}`, 3, 600_000)) {
+    if (!(await limiter.hit(`bulk-exp:${user.id}`, 3, 600_000))) {
       if (sendSecurityAlert) {
         sendSecurityAlert({
           severity: 'high',
@@ -32,24 +32,27 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
 
   const { codBalances } = model;
 
-  r.get('/api/dashboard', ({ user, query, ip }) => {
+  r.get('/api/dashboard', async ({ user, query, ip }) => {
     const range = [7, 30, 90].includes(+query.range) ? +query.range : 30;
     const market = MARKETS[query.market] ? query.market : null;
     const sourceFilter = query.source === 'connected' ? 'connected' : 'all';
     const mk = (market ? ' AND market = ?' : '') + (sourceFilter === 'connected' ? " AND source IN ('amazon','noon','jumia','trendyol','kenzz')" : '');
     const now = Date.now();
     const win = (from, to) => q(`SELECT COALESCE(SUM(${REV}), 0) gross, COALESCE(SUM(${FEES}), 0) fees, COALESCE(SUM(${NET}), 0) net,
-        COUNT(*) orders, COALESCE(SUM(status = 2), 0) delivered, COALESCE(SUM(status = 3), 0) returned
+        COUNT(*) orders,
+        COALESCE(SUM(CASE WHEN status = 2 THEN 1 ELSE 0 END), 0) delivered,
+        COALESCE(SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), 0) returned
       FROM orders WHERE user_id = ? AND created_at >= ? AND created_at < ?${mk}`).get(...[user.id, iso(from), iso(to), ...(market ? [market] : [])]);
 
-    const cur = win(now - range * DAY, now + 60_000);
-    const prev = win(now - 2 * range * DAY, now - range * DAY);
+    const cur = await win(now - range * DAY, now + 60_000);
+    const prev = await win(now - 2 * range * DAY, now - range * DAY);
     const finished = cur.delivered + cur.returned;
 
     const d = new Date(now);
     const start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 11, 1);
-    const byMonth = new Map(q(`SELECT substr(created_at, 1, 7) ym, COALESCE(SUM(${REV}), 0) revenue, COALESCE(SUM(${NET}), 0) profit
-      FROM orders WHERE user_id = ? AND created_at >= ?${mk} GROUP BY ym`).all(...[user.id, iso(start), ...(market ? [market] : [])]).map((x) => [x.ym, x]));
+    const byMonthRows = await q(`SELECT substr(created_at, 1, 7) ym, COALESCE(SUM(${REV}), 0) revenue, COALESCE(SUM(${NET}), 0) profit
+      FROM orders WHERE user_id = ? AND created_at >= ?${mk} GROUP BY ym`).all(...[user.id, iso(start), ...(market ? [market] : [])]);
+    const byMonth = new Map(byMonthRows.map((x) => [x.ym, x]));
     const months = Array.from({ length: 12 }, (_, i) => {
       const ym = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 11 + i, 1)).toISOString().slice(0, 7);
       const x = byMonth.get(ym);
@@ -58,7 +61,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
 
     const since = iso(now - range * DAY);
     const srcOnly = sourceFilter === 'connected' ? " AND source IN ('amazon','noon','jumia','trendyol','kenzz')" : '';
-    const mRows = q(`SELECT market, COUNT(*) orders, COALESCE(SUM(${REV}), 0) amount FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY market`).all(user.id, since);
+    const mRows = await q(`SELECT market, COUNT(*) orders, COALESCE(SUM(${REV}), 0) amount FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY market`).all(user.id, since);
     const mTotal = mRows.reduce((s, x) => s + x.amount, 0);
     const marketShare = Object.fromEntries(Object.keys(MARKETS).map((k) => {
       const row = mRows.find((x) => x.market === k);
@@ -75,14 +78,14 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     }));
 
     const payShare = { cod: 0, wallet: 0, card: 0 };
-    const pRows = q(`SELECT pay, COUNT(*) n FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY pay`).all(user.id, since);
+    const pRows = await q(`SELECT pay, COUNT(*) n FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY pay`).all(user.id, since);
     const pTotal = pRows.reduce((s, x) => s + x.n, 0);
     for (const x of pRows) payShare[PAY_BUCKET[x.pay] || 'card'] += x.n;
     for (const k of Object.keys(payShare)) payShare[k] = pTotal ? Math.round((payShare[k] / pTotal) * 1000) / 10 : 0;
 
-    const recent = q(`SELECT * FROM orders WHERE user_id = ?${mk} ORDER BY created_at DESC, id DESC LIMIT 5`).all(...[user.id, ...(market ? [market] : [])]).map(model.orderOf);
+    const recent = (await q(`SELECT * FROM orders WHERE user_id = ?${mk} ORDER BY created_at DESC, id DESC LIMIT 5`).all(...[user.id, ...(market ? [market] : [])])).map(model.orderOf);
     if (logPiiAccess && recent.length > 0) {
-      logPiiAccess({
+      await logPiiAccess({
         actorId: user._impersonatedBy || user.id,
         ownerUserId: user.id,
         action: user._impersonatedBy ? 'impersonate_view_dashboard_orders' : 'dashboard_recent_orders',
@@ -91,10 +94,11 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         ip
       });
     }
-    const conns = connectors ? connectors.listForUser(user.id) : [];
+    const conns = connectors ? await connectors.listForUser(user.id) : [];
     const hasActiveConnection = conns.some((c) => c.configured && c.enabled);
-    const unpricedCostCount = Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND cost <= 0').get(user.id)?.n || 0);
-    const missingCogsCount = Number(q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND (cost <= 0 OR COALESCE(cost_is_estimated, 0) = 1)').get(user.id)?.n || 0);
+    const unpricedCostCount = Number((await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND cost <= 0').get(user.id))?.n || 0);
+    const missingCogsCount = Number((await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND (cost <= 0 OR COALESCE(cost_is_estimated, 0) = 1)').get(user.id))?.n || 0);
+    const cod = await codBalances(user.id);
 
     return {
       range, market: market || 'all', source: sourceFilter, hasActiveConnection, missingCogsCount,
@@ -108,23 +112,23 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         margin: cur.gross ? Math.round((cur.net / cur.gross) * 1000) / 10 : 0,
         deliveryRate: finished ? Math.round((cur.delivered / finished) * 1000) / 10 : 0,
         grossDelta: pct(cur.gross, prev.gross), netDelta: pct(cur.net, prev.net),
-        codReady: codBalances(user.id).totals.net
+        codReady: cod.totals.net
       },
       months, marketShare, marketShareList, payShare, recent
     };
   });
 
-  r.get('/api/cod', ({ user }) => ({
-    ...codBalances(user.id),
+  r.get('/api/cod', async ({ user }) => ({
+    ...(await codBalances(user.id)),
     instaPayHandle: ipaOf(user),
     accountingMode: 'manual',
     accountingNotice: 'تنبيه محاسبي: تسوية تحصيلات الدفع عند الاستلام (COD) هنا هي تسجيل محاسبي داخلي لمتابعة الأرصدة المسحوبة ولا تُجري تحويلًا بنكيًا تلقائيًا — يتم التحويل الفعلي عبر شركة الشحن أو تطبيق إنستاباي.',
     courierSchemas: couriers ? couriers.COURIER_SCHEMAS : {},
-    courierConnections: couriers ? couriers.listForUser(user.id) : []
+    courierConnections: couriers ? await couriers.listForUser(user.id) : []
   }));
 
-  r.get('/api/cod/payouts', ({ user }) => {
-    const rows = q('SELECT * FROM payouts WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 100').all(user.id);
+  r.get('/api/cod/payouts', async ({ user }) => {
+    const rows = await q('SELECT * FROM payouts WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 100').all(user.id);
     return {
       payouts: rows.map((p) => ({
         id: p.id,
@@ -138,24 +142,24 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     };
   });
 
-  r.post('/api/cod/:courier/payout', ({ user, params }) => {
+  r.post('/api/cod/:courier/payout', async ({ user, params }) => {
     const label = COURIER_BY_KEY[params.courier];
     if (!label) throw new HttpError(404, 'شركة الشحن غير معروفة');
     const handle = ipaOf(user);
     if (!handle) throw new HttpError(409, 'أضف عنوان InstaPay لاستلام التحصيلات من صفحة الإعدادات أولًا');
-    const out = tx(() => {
-      const c = codBalances(user.id).couriers.find((x) => x.key === params.courier);
+    const out = await tx(async () => {
+      const c = (await codBalances(user.id)).couriers.find((x) => x.key === params.courier);
       if (c.collected <= 0 || c.net <= 0) throw new HttpError(409, 'لا يوجد رصيد قابل للسحب لدى هذه الشركة حاليًا');
       const now = nowIso();
-      q("UPDATE orders SET settled_at = ? WHERE user_id = ? AND pay = ? AND courier = ? AND status = 2 AND approval_status != 'rejected' AND settled_at IS NULL").run(now, user.id, COD, label);
-      q('INSERT INTO payouts (user_id,courier,gross,fees,net,handle,created_at) VALUES (?,?,?,?,?,?,?)').run(user.id, label, c.collected, c.fees, c.net, cipher ? cipher.encrypt(handle) : handle, now);
+      await q("UPDATE orders SET settled_at = ? WHERE user_id = ? AND pay = ? AND courier = ? AND status = 2 AND approval_status != 'rejected' AND settled_at IS NULL").run(now, user.id, COD, label);
+      await q('INSERT INTO payouts (user_id,courier,gross,fees,net,handle,created_at) VALUES (?,?,?,?,?,?,?)').run(user.id, label, c.collected, c.fees, c.net, cipher ? cipher.encrypt(handle) : handle, now);
       return c;
     });
     return {
       net: out.net,
       handle,
       accountingMode: 'manual',
-      ...codBalances(user.id),
+      ...(await codBalances(user.id)),
       instaPayHandle: handle
     };
   });
@@ -165,49 +169,49 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     if (u.is_demo) throw new HttpError(403, 'ربط مفاتيح API لشركات الشحن متاح للحسابات المسجّلة فقط');
   };
 
-  r.get('/api/couriers/connections', ({ user }) => ({
+  r.get('/api/couriers/connections', async ({ user }) => ({
     schemas: couriers.COURIER_SCHEMAS,
-    connections: couriers.listForUser(user.id)
+    connections: await couriers.listForUser(user.id)
   }));
 
   r.put('/api/couriers/connections/:courier', async ({ user, params, body, ip }) => {
     noDemoCourier(user);
-    if (!limiter.hit(`courier-save:${user.id}`, 25, 600_000)) throw new HttpError(429, 'طلبات كثيرة، انتظر قليلًا');
-    const connection = couriers.saveConnection(user.id, params.courier, {
+    if (!(await limiter.hit(`courier-save:${user.id}`, 25, 600_000))) throw new HttpError(429, 'طلبات كثيرة، انتظر قليلًا');
+    const connection = await couriers.saveConnection(user.id, params.courier, {
       credentials: body?.credentials || {},
       environment: body?.environment || 'production',
       enabled: body?.enabled !== false
     });
-    logAudit(user.id, 'courier.credentials_saved', 'courier', null, { courier: params.courier, environment: connection.environment }, ip);
+    await logAudit(user.id, 'courier.credentials_saved', 'courier', null, { courier: params.courier, environment: connection.environment }, ip);
     let testResult = null;
     if (body?.testNow) testResult = await couriers.testConnection(user.id, params.courier);
     return {
       ok: true,
       connection: testResult ? testResult.connection : connection,
       testResult,
-      connections: couriers.listForUser(user.id)
+      connections: await couriers.listForUser(user.id)
     };
   });
 
   r.post('/api/couriers/connections/:courier/test', async ({ user, params, ip }) => {
     noDemoCourier(user);
-    if (!limiter.hit(`courier-test:${user.id}`, 20, 600_000)) throw new HttpError(429, 'محاولات كثيرة لاختبار الاتصال');
+    if (!(await limiter.hit(`courier-test:${user.id}`, 20, 600_000))) throw new HttpError(429, 'محاولات كثيرة لاختبار الاتصال');
     const result = await couriers.testConnection(user.id, params.courier);
-    logAudit(user.id, 'courier.connection_tested', 'courier', null, { courier: params.courier, ok: result.ok }, ip);
-    return { ...result, connections: couriers.listForUser(user.id) };
+    await logAudit(user.id, 'courier.connection_tested', 'courier', null, { courier: params.courier, ok: result.ok }, ip);
+    return { ...result, connections: await couriers.listForUser(user.id) };
   });
 
-  r.delete('/api/couriers/connections/:courier', ({ user, params, ip }) => {
+  r.delete('/api/couriers/connections/:courier', async ({ user, params, ip }) => {
     noDemoCourier(user);
-    couriers.deleteConnection(user.id, params.courier);
-    logAudit(user.id, 'courier.credentials_deleted', 'courier', null, { courier: params.courier }, ip);
-    return { ok: true, connections: couriers.listForUser(user.id) };
+    await couriers.deleteConnection(user.id, params.courier);
+    await logAudit(user.id, 'courier.credentials_deleted', 'courier', null, { courier: params.courier }, ip);
+    return { ok: true, connections: await couriers.listForUser(user.id) };
   });
 
   r.post('/api/orders/:id/awb/create', async ({ user, params, body, ip }) => {
     noDemoCourier(user);
-    if (!limiter.hit(`awb-create:${user.id}`, 30, 600_000)) throw new HttpError(429, 'طلبات إنشاء بوالص كثيرة، انتظر قليلًا');
-    const rawOrder = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+    if (!(await limiter.hit(`awb-create:${user.id}`, 30, 600_000))) throw new HttpError(429, 'طلبات إنشاء بوالص كثيرة، انتظر قليلًا');
+    const rawOrder = await q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!rawOrder) throw new HttpError(404, 'الطلب غير موجود');
     const order = {
       ...rawOrder,
@@ -216,24 +220,24 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       address: model.dec(rawOrder.address)
     };
     const out = await couriers.createAwb(user, order, body?.courier);
-    const fresh = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(order.id, user.id);
-    logAudit(user.id, 'courier.awb_created', 'order', order.id, { courier: body?.courier || order.courier, awbNumber: out.awbNumber }, ip);
+    const fresh = await q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(order.id, user.id);
+    await logAudit(user.id, 'courier.awb_created', 'order', order.id, { courier: body?.courier || order.courier, awbNumber: out.awbNumber }, ip);
     return { ok: true, ...out, order: model.orderOf(fresh) };
   });
 
   r.post('/api/orders/:id/awb/track', async ({ user, params, body }) => {
     noDemoCourier(user);
-    if (!limiter.hit(`awb-track:${user.id}`, 60, 600_000)) throw new HttpError(429, 'طلبات تتبع كثيرة، انتظر قليلًا');
-    const order = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+    if (!(await limiter.hit(`awb-track:${user.id}`, 60, 600_000))) throw new HttpError(429, 'طلبات تتبع كثيرة، انتظر قليلًا');
+    const order = await q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!order) throw new HttpError(404, 'الطلب غير موجود');
     const out = await couriers.trackShipment(user, order, body?.courier);
-    const fresh = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(order.id, user.id);
+    const fresh = await q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(order.id, user.id);
     return { ok: true, ...out, order: model.orderOf(fresh) };
   });
 
   // ── Webhook استقبال تحديثات شركات الشحن (Bosta / Aramex / Mylerz) ──
-  r.post('/api/webhooks/couriers/:courier', ({ req, params, body, rawBody, ip }) => {
-    if (limiter && !limiter.hit(`wh-courier:${ip}`, 240, 60_000)) {
+  r.post('/api/webhooks/couriers/:courier', async ({ req, params, body, rawBody, ip }) => {
+    if (limiter && !(await limiter.hit(`wh-courier:${ip}`, 240, 60_000))) {
       throw new HttpError(429, 'طلبات Webhook كثيرة، حاول لاحقًا', { code: 'RATE_LIMITED' });
     }
     const courierKey = String(params.courier || '').toLowerCase();
@@ -294,7 +298,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       .digest('hex');
 
     // مطابقة الطلب مع التحقق الصارم من تبعية الطلب لنفس شركة الشحن وحساب حقيقي نشط
-    const order = q(`SELECT o.* FROM orders o
+    const order = await q(`SELECT o.* FROM orders o
       JOIN users u ON u.id = o.user_id
       WHERE o.awb_number = ? AND (LOWER(o.courier) = ? OR o.courier = ?) AND u.is_demo = 0 AND u.status = 'active'
       ORDER BY o.id DESC LIMIT 1`)
@@ -302,29 +306,29 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     if (!order) return { ok: true, matched: false, awbNumber: awb };
 
     const restoredIds = [];
-    const outcome = tx(() => {
-      const ins = q('INSERT OR IGNORE INTO courier_webhook_events (courier, event_id, awb_number, created_at) VALUES (?, ?, ?, ?)')
+    const outcome = await tx(async () => {
+      const ins = await q('INSERT INTO courier_webhook_events (courier, event_id, awb_number, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING')
         .run(courierKey, eventId, awb, nowIso());
       if (ins.changes === 0) {
         return { duplicate: true };
       }
       if (mapped === 2 && order.status !== 2 && order.status !== 3 && order.status !== 4) {
-        q('UPDATE orders SET courier_status = ?, status = 2, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?')
+        await q('UPDATE orders SET courier_status = ?, status = 2, delivered_at = COALESCE(delivered_at, ?) WHERE id = ?')
           .run(statusText || 'delivered', nowIso(), order.id);
       } else if (mapped === 3 && order.status !== 3 && order.status !== 4) {
-        q('UPDATE orders SET courier_status = ?, status = 3, return_reason = COALESCE(NULLIF(return_reason, \'\'), ?) WHERE id = ?')
+        await q("UPDATE orders SET courier_status = ?, status = 3, return_reason = COALESCE(NULLIF(return_reason, ''), ?) WHERE id = ?")
           .run(statusText || 'returned', statusText || 'مرتجع عبر شركة الشحن', order.id);
         if (order.approval_status !== 'rejected') {
-          for (const it of q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(order.id)) {
-            q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?').run(it.qty, nowIso(), it.product_id, order.user_id);
+          for (const it of await q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(order.id)) {
+            await q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?').run(it.qty, nowIso(), it.product_id, order.user_id);
             restoredIds.push(it.product_id);
           }
-          try { restoreFifoBatches(q, { userId: order.user_id, orderId: order.id }); } catch (_) {}
+          try { await restoreFifoBatches(q, { userId: order.user_id, orderId: order.id }); } catch (_) {}
         }
       } else if (mapped === 1 && order.status === 0) {
-        q('UPDATE orders SET courier_status = ?, status = 1 WHERE id = ?').run(statusText || 'in_transit', order.id);
+        await q('UPDATE orders SET courier_status = ?, status = 1 WHERE id = ?').run(statusText || 'in_transit', order.id);
       } else if (statusText) {
-        q('UPDATE orders SET courier_status = ? WHERE id = ?').run(statusText, order.id);
+        await q('UPDATE orders SET courier_status = ? WHERE id = ?').run(statusText, order.id);
       }
       return { duplicate: false };
     });
@@ -335,19 +339,19 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
 
     if (connectors && restoredIds.length) {
       for (const pid of restoredIds) {
-        const prod = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(pid, order.user_id);
+        const prod = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(pid, order.user_id);
         if (prod) {
           if (typeof connectors.enqueueStockPush === 'function') {
-            try { connectors.enqueueStockPush(order.user_id, prod); } catch (_) {}
+            try { await connectors.enqueueStockPush(order.user_id, prod); } catch (_) {}
           }
           if (typeof connectors.enqueueStockSyncForProduct === 'function') {
-            try { connectors.enqueueStockSyncForProduct(order.user_id, pid, { reason: 'courier_rto_return' }); } catch (_) {}
+            try { await connectors.enqueueStockSyncForProduct(order.user_id, pid, { reason: 'courier_rto_return' }); } catch (_) {}
           }
         }
       }
     }
 
-    logAudit(order.user_id, 'courier.webhook_update', 'order', order.id, { courier: courierKey, awbNumber: awb, statusText, mapped, eventId }, ip);
+    await logAudit(order.user_id, 'courier.webhook_update', 'order', order.id, { courier: courierKey, awbNumber: awb, statusText, mapped, eventId }, ip);
     return { ok: true, matched: true, duplicate: false, orderId: order.id, awbNumber: awb, status: mapped ?? order.status };
   }, { auth: false, webhook: true });
 
@@ -382,17 +386,17 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     return rows;
   }
 
-  r.get('/api/finance/pnl', ({ user, query }) => {
+  r.get('/api/finance/pnl', async ({ user, query }) => {
     const market = MARKETS[query.market] ? query.market : 'all';
     const from = query.from && /^\d{4}-\d{2}-\d{2}/.test(String(query.from)) ? String(query.from).slice(0, 24) : null;
     const to = query.to && /^\d{4}-\d{2}-\d{2}/.test(String(query.to)) ? String(query.to).slice(0, 24) : null;
-    return buildFullPnlReport(q, { userId: user.id, from, to, market });
+    return await buildFullPnlReport(q, { userId: user.id, from, to, market });
   });
 
-  r.get('/api/finance/pnl/export.csv', ({ user, query, res, ip }) => {
-    trackBulkExport(user, ip, 'pnl.csv');
+  r.get('/api/finance/pnl/export.csv', async ({ user, query, res, ip }) => {
+    await trackBulkExport(user, ip, 'pnl.csv');
     const market = MARKETS[query.market] ? query.market : 'all';
-    const report = buildFullPnlReport(q, { userId: user.id, from: query.from || null, to: query.to || null, market });
+    const report = await buildFullPnlReport(q, { userId: user.id, from: query.from || null, to: query.to || null, market });
     const rows = [
       ['الفترة', 'عدد الطلبات', 'إجمالي المبيعات (ج.م)', 'المرتجعات (ج.م)', 'عمولات المنصات (ج.م)', 'الشحن والتجهيز (ج.م)', 'خسارة شحن المرتجعات (ج.م)', 'تكلفة البضاعة FIFO (ج.م)', 'التغليف (ج.م)', 'الإعلانات (ج.م)', 'ضريبة ١٤٪ (ج.م)', 'مصاريف تشغيلية (ج.م)', 'صافي الربح (ج.م)', 'الهامش %', 'ROI %']
     ];
@@ -420,8 +424,8 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     res.end(toCsv(rows));
   });
 
-  r.post('/api/finance/settlements/import', ({ user, body }) => {
-    if (limiter && !limiter.hit(`settle-imp:${user.id}`, 20, 3600_000)) {
+  r.post('/api/finance/settlements/import', async ({ user, body }) => {
+    if (limiter && !(await limiter.hit(`settle-imp:${user.id}`, 20, 3600_000))) {
       throw new HttpError(429, 'تجاوزت الحد المسموح لاستيراد ملفات التسوية (٢٠ مرة في الساعة). حاول لاحقًا.', { code: 'RATE_LIMITED' });
     }
     let rawRows = [];
@@ -475,7 +479,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       return preserveSign ? rounded : Math.abs(rounded);
     };
 
-    tx(() => {
+    await tx(async () => {
       for (const row of rawRows) {
         const extRef = String(row.externalRef || row.external_ref || row.orderId || '').trim();
         if (!extRef) continue;
@@ -489,10 +493,10 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
                   : /kenzz|كنز/.test(mktRaw) ? 'k' : '';
 
         let order = mkt
-          ? q('SELECT * FROM orders WHERE user_id = ? AND external_ref = ? AND market = ?').get(user.id, extRef, mkt)
-          : q('SELECT * FROM orders WHERE user_id = ? AND external_ref = ?').get(user.id, extRef);
+          ? await q('SELECT * FROM orders WHERE user_id = ? AND external_ref = ? AND market = ?').get(user.id, extRef, mkt)
+          : await q('SELECT * FROM orders WHERE user_id = ? AND external_ref = ?').get(user.id, extRef);
         if (!order && /^#?\d+$/.test(extRef)) {
-          order = q('SELECT * FROM orders WHERE user_id = ? AND no = ?').get(user.id, Number(extRef.replace('#', '')));
+          order = await q('SELECT * FROM orders WHERE user_id = ? AND no = ?').get(user.id, Number(extRef.replace('#', '')));
         }
         if (!order) {
           unmatchedRefs.push(extRef);
@@ -508,7 +512,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         const otherFees = parseMoneyCell(row.otherFees ?? row.other_fees, preserveSign);
         const vat = parseMoneyCell(row.vat, preserveSign);
 
-        q('DELETE FROM order_fee_lines WHERE user_id = ? AND order_id = ?').run(user.id, order.id);
+        await q('DELETE FROM order_fee_lines WHERE user_id = ? AND order_id = ?').run(user.id, order.id);
         const lines = [
           { code: 'Commission', label: 'عمولة المنصة (تسوية CSV)', amount: commission, vat: vat },
           { code: 'ShippingFee', label: 'رسوم الشحن والتجهيز (CSV)', amount: shippingFee, vat: 0 },
@@ -521,25 +525,26 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         }
 
         for (const l of lines) {
-          q(`INSERT INTO order_fee_lines (user_id, order_id, external_ref, market, fee_code, fee_label, amount, vat_amount, created_at)
+          await q(`INSERT INTO order_fee_lines (user_id, order_id, external_ref, market, fee_code, fee_label, amount, vat_amount, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(user.id, order.id, extRef, order.market, l.code, l.label, l.amount, l.vat, now);
           feeLinesInserted++;
         }
 
-        q(`UPDATE orders
+        const rPenalty = round2(returnPenalty);
+        await q(`UPDATE orders
            SET actual_market_fees = ?,
                other_platform_fees = ?,
                ad_fee_alloc = ?,
-               return_ship_fee = CASE WHEN ? <> 0 THEN ? ELSE return_ship_fee END,
+               return_ship_fee = CASE WHEN ? = 1 THEN ? ELSE return_ship_fee END,
                fees_source = 'csv_settled',
                financial_settled_at = ?
            WHERE id = ? AND user_id = ?`).run(
           round2(commission),
           round2(shippingFee + otherFees),
           round2(adFee),
-          round2(returnPenalty),
-          round2(returnPenalty),
+          rPenalty !== 0 ? 1 : 0,
+          rPenalty,
           now,
           order.id,
           user.id
@@ -558,10 +563,10 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
   });
 
   /** إدارة دُفعات المخزون (FIFO Batches) لكل منتج */
-  r.get('/api/products/:id/batches', ({ user, params }) => {
-    const p = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+  r.get('/api/products/:id/batches', async ({ user, params }) => {
+    const p = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!p) throw new HttpError(404, 'المنتج غير موجود');
-    const batches = q('SELECT * FROM inventory_batches WHERE user_id = ? AND product_id = ? ORDER BY purchased_at ASC, id ASC').all(user.id, p.id);
+    const batches = await q('SELECT * FROM inventory_batches WHERE user_id = ? AND product_id = ? ORDER BY purchased_at ASC, id ASC').all(user.id, p.id);
     return {
       product: model.productOf(p),
       batches: batches.map((b) => ({
@@ -580,8 +585,8 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     };
   });
 
-  r.post('/api/products/:id/batches', ({ user, params, body }) => {
-    const p = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+  r.post('/api/products/:id/batches', async ({ user, params, body }) => {
+    const p = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!p) throw new HttpError(404, 'المنتج غير موجود');
     const qty = integer(body.qty ?? body.qtyInitial, 'كمية الدُفعة', { min: 1, max: 1_000_000 });
     const unitCost = money(body.unitCost ?? body.unit_cost, 'تكلفة الوحدة', { min: 0, max: 10_000_000 });
@@ -603,30 +608,30 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     const landed = round2(unitCost + inboundShip + customsOther);
     const now = nowIso();
 
-    const batchId = tx(() => {
-      const id = Number(q(`INSERT INTO inventory_batches
+    const batchId = await tx(async () => {
+      const id = Number((await q(`INSERT INTO inventory_batches
         (user_id, product_id, batch_code, qty_initial, qty_remaining, unit_cost, inbound_ship_per_unit, customs_other_per_unit, purchased_at, notes, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(user.id, p.id, batchCode, qty, qty, unitCost, inboundShip, customsOther, purchasedAt, notes, now).lastInsertRowid);
+        .run(user.id, p.id, batchCode, qty, qty, unitCost, inboundShip, customsOther, purchasedAt, notes, now)).lastInsertRowid);
 
       const newStock = addToStock ? Number(p.stock || 0) + qty : Number(p.stock || 0);
       const shouldUpdateCost = Number(p.cost || 0) <= 0 || Number(p.cost_is_estimated || 0) === 1;
-      q('UPDATE products SET stock = ?, cost = ?, cost_is_estimated = 0, updated_at = ? WHERE id = ? AND user_id = ?')
+      await q('UPDATE products SET stock = ?, cost = ?, cost_is_estimated = 0, updated_at = ? WHERE id = ? AND user_id = ?')
         .run(newStock, shouldUpdateCost ? landed : p.cost, now, p.id, user.id);
       return id;
     });
 
-    const updatedProd = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(p.id, user.id);
+    const updatedProd = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(p.id, user.id);
     if (addToStock && connectors) {
       if (typeof connectors.enqueueStockPush === 'function') {
-        try { connectors.enqueueStockPush(user.id, updatedProd); } catch (_) {}
+        try { await connectors.enqueueStockPush(user.id, updatedProd); } catch (_) {}
       }
       if (typeof connectors.enqueueStockSyncForProduct === 'function') {
-        try { connectors.enqueueStockSyncForProduct(user.id, p.id, { reason: 'fifo_batch_added' }); } catch (_) {}
+        try { await connectors.enqueueStockSyncForProduct(user.id, p.id, { reason: 'fifo_batch_added' }); } catch (_) {}
       }
     }
 
-    const row = q('SELECT * FROM inventory_batches WHERE id = ?').get(batchId);
+    const row = await q('SELECT * FROM inventory_batches WHERE id = ?').get(batchId);
     return {
       ok: true,
       batch: {
@@ -646,16 +651,16 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     };
   });
 
-  r.delete('/api/batches/:id', ({ user, params }) => {
-    const b = q('SELECT * FROM inventory_batches WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+  r.delete('/api/batches/:id', async ({ user, params }) => {
+    const b = await q('SELECT * FROM inventory_batches WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!b) throw new HttpError(404, 'الدُفعة غير موجودة');
-    q('DELETE FROM inventory_batches WHERE id = ? AND user_id = ?').run(b.id, user.id);
+    await q('DELETE FROM inventory_batches WHERE id = ? AND user_id = ?').run(b.id, user.id);
     return { ok: true, deletedId: b.id };
   });
 
   /** المصاريف التشغيلية وإعلانات المتجر (Operating Expenses) */
-  r.get('/api/finance/expenses', ({ user }) => {
-    const rows = q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC LIMIT 500').all(user.id);
+  r.get('/api/finance/expenses', async ({ user }) => {
+    const rows = await q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC LIMIT 500').all(user.id);
     return {
       expenses: rows.map((e) => ({
         id: e.id,
@@ -671,7 +676,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     };
   });
 
-  r.post('/api/finance/expenses', ({ user, body }) => {
+  r.post('/api/finance/expenses', async ({ user, body }) => {
     const title = text(body.title, 'عنوان المصروف', { min: 2, max: 120 });
     const category = oneOf(body.category || 'other', ['ads', 'rent', 'salaries', 'packaging_bulk', 'software', 'photography', 'other'], 'التصنيف');
     const market = body.market && body.market !== 'all' ? oneOf(body.market, Object.keys(MARKETS), 'السوق') : 'all';
@@ -682,10 +687,10 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       : nowIso().slice(0, 10);
     const notes = text(body.notes || '', 'ملاحظات', { max: 300, optional: true });
     const now = nowIso();
-    const id = Number(q(`INSERT INTO merchant_expenses (user_id, title, category, market, amount, recurrence, expense_date, notes, created_at)
+    const id = Number((await q(`INSERT INTO merchant_expenses (user_id, title, category, market, amount, recurrence, expense_date, notes, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(user.id, title, category, market, amount, recurrence, expenseDate, notes, now).lastInsertRowid);
-    const row = q('SELECT * FROM merchant_expenses WHERE id = ?').get(id);
+      .run(user.id, title, category, market, amount, recurrence, expenseDate, notes, now)).lastInsertRowid);
+    const row = await q('SELECT * FROM merchant_expenses WHERE id = ?').get(id);
     return {
       ok: true,
       expense: {
@@ -702,16 +707,16 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     };
   });
 
-  r.delete('/api/finance/expenses/:id', ({ user, params }) => {
-    const row = q('SELECT id FROM merchant_expenses WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+  r.delete('/api/finance/expenses/:id', async ({ user, params }) => {
+    const row = await q('SELECT id FROM merchant_expenses WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!row) throw new HttpError(404, 'المصروف غير موجود');
-    q('DELETE FROM merchant_expenses WHERE id = ? AND user_id = ?').run(row.id, user.id);
+    await q('DELETE FROM merchant_expenses WHERE id = ? AND user_id = ?').run(row.id, user.id);
     return { ok: true, deletedId: row.id };
   });
 
   /** قواعد عمولات المنصات حسب الفئة */
-  r.get('/api/finance/fee-rules', ({ user }) => {
-    const rows = q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY market, cat').all(user.id);
+  r.get('/api/finance/fee-rules', async ({ user }) => {
+    const rows = await q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY market, cat').all(user.id);
     return {
       rules: rows.map((row) => ({
         id: row.id,
@@ -726,7 +731,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     };
   });
 
-  r.put('/api/finance/fee-rules', ({ user, body }) => {
+  r.put('/api/finance/fee-rules', async ({ user, body }) => {
     const market = oneOf(body.market, Object.keys(MARKETS), 'السوق');
     const rawCat = String(body.cat || 'all').trim();
     const cat = text(rawCat === '*' || !rawCat ? 'all' : rawCat, 'الفئة', { min: 1, max: 40 });
@@ -735,7 +740,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     const closingFee = money(body.closingFee ?? body.closing_fee ?? 0, 'رسوم الإغلاق', { min: 0, max: 10000 });
     const rtoMult = Math.max(0, Math.min(5, Number(body.rtoShipMultiplier ?? body.rto_ship_multiplier ?? 1.8) || 1.8));
     const now = nowIso();
-    q(`INSERT INTO market_fee_rules (user_id, market, cat, commission_pct, fulfillment_fee, closing_fee, rto_ship_multiplier, updated_at)
+    await q(`INSERT INTO market_fee_rules (user_id, market, cat, commission_pct, fulfillment_fee, closing_fee, rto_ship_multiplier, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id, market, cat) DO UPDATE SET
          commission_pct = excluded.commission_pct,
@@ -744,7 +749,7 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
          rto_ship_multiplier = excluded.rto_ship_multiplier,
          updated_at = excluded.updated_at`)
       .run(user.id, market, cat, commissionPct, fulfillmentFee, closingFee, rtoMult, now);
-    const rows = q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY market, cat').all(user.id);
+    const rows = await q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY market, cat').all(user.id);
     return {
       ok: true,
       rules: rows.map((row) => ({
@@ -761,11 +766,11 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
   });
 
   /** تفصيل الرسوم والأرباح لطلب محدد (Order Fee Drilldown) */
-  r.get('/api/orders/:id/fees', ({ user, params, ip }) => {
-    const order = q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
+  r.get('/api/orders/:id/fees', async ({ user, params, ip }) => {
+    const order = await q('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(Number(params.id) || 0, user.id);
     if (!order) throw new HttpError(404, 'الطلب غير موجود');
     if (logPiiAccess) {
-      logPiiAccess({
+      await logPiiAccess({
         actorId: user._impersonatedBy || user.id,
         ownerUserId: user.id,
         action: user._impersonatedBy ? 'impersonate_view_order_fees' : 'order_fees_detail',
@@ -775,12 +780,12 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         ip
       });
     }
-    const lines = q('SELECT * FROM order_fee_lines WHERE user_id = ? AND order_id = ? ORDER BY id ASC').all(user.id, order.id);
-    const rules = q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(user.id);
+    const lines = await q('SELECT * FROM order_fee_lines WHERE user_id = ? AND order_id = ? ORDER BY id ASC').all(user.id, order.id);
+    const rules = await q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(user.id);
     const feeRulesMap = new Map(rules.map((row) => [`${row.market}:${row.cat || 'all'}`, row]));
     const feeLinesByOrder = new Map([[order.id, lines]]);
     const financials = computeOrderFinancials(order, feeRulesMap, feeLinesByOrder);
-    const batches = q(`SELECT oib.*, ib.batch_code, ib.purchased_at
+    const batches = await q(`SELECT oib.*, ib.batch_code, ib.purchased_at
       FROM order_item_batches oib
       LEFT JOIN inventory_batches ib ON ib.id = oib.batch_id
       WHERE oib.order_id = ?`).all(order.id);

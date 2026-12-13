@@ -254,11 +254,26 @@ function load(o = {}) {
   const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
   const serveLegacySpa = flag(o.serveLegacySpa ?? e.SERVE_LEGACY_SPA, true);
 
+  const databaseUrl = String(o.databaseUrl !== undefined ? o.databaseUrl : (e.DATABASE_URL || '')).trim();
+  const supabaseUrl = String(o.supabaseUrl !== undefined ? o.supabaseUrl : (e.SUPABASE_URL || '')).trim().replace(/\/+$/, '');
+  const supabaseAnonKey = String(o.supabaseAnonKey !== undefined ? o.supabaseAnonKey : (e.SUPABASE_PUBLISHABLE_KEY || e.SUPABASE_ANON_KEY || '')).trim();
+  const supabaseServiceKey = String(o.supabaseServiceKey !== undefined ? o.supabaseServiceKey : (e.SUPABASE_SECRET_KEY || e.SUPABASE_SERVICE_ROLE_KEY || '')).trim();
+  const supabaseStorageBucket = String(o.supabaseStorageBucket !== undefined ? o.supabaseStorageBucket : (e.SUPABASE_STORAGE_BUCKET || 'product-images')).trim();
+  const supabaseBackupBucket = String(o.supabaseBackupBucket !== undefined ? o.supabaseBackupBucket : (e.SUPABASE_BACKUP_BUCKET || 'orderflow-backups')).trim();
+
   return Object.freeze({
     port,
     host: o.host || e.HOST || '0.0.0.0',
     dataDir,
     dbFile,
+    databaseUrl,
+    databaseSsl: String(o.databaseSsl ?? e.DATABASE_SSL ?? '').trim(),
+    pgPoolMax: Math.max(2, Number(o.pgPoolMax ?? e.PG_POOL_MAX ?? 10) || 10),
+    supabaseUrl,
+    supabaseAnonKey,
+    supabaseServiceKey,
+    supabaseStorageBucket,
+    supabaseBackupBucket,
     backupDir,
     uploadsDir,
     backupKeepCount: Math.max(1, Number(o.backupKeepCount ?? e.BACKUP_KEEP_COUNT ?? 7) || 7),

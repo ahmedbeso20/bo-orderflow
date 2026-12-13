@@ -320,7 +320,7 @@ test('Task 7, 8, 9: تشفير بيانات المشترين + دمج CRM بال
   const d5 = new Date(Date.now() - 5 * 86400_000).toISOString();
   s.app.db.prepare('UPDATE orders SET status = 2, delivered_at = ? WHERE id = ?').run(d31, o1.data.order.id);
   s.app.db.prepare('UPDATE orders SET status = 2, delivered_at = ? WHERE id = ?').run(d5, o2.data.order.id);
-  s.app.runPurge();
+  await s.app.runPurge();
 
   const afterOrders = (await c.get('/api/orders?limit=20')).data.items;
   const oldO = afterOrders.find((x) => x.id === o1.data.order.id);
@@ -551,7 +551,7 @@ test('Task 14 & 15: بوابة توثيق البريد ورسائل RTL + است
   assert.equal(verPh.data.me.phoneVerified, true);
 
   // Task 15: استعادة كلمة المرور عبر SMS OTP + قفل 5 محاولات
-  s.app.app.limiter.reset('otp-cool:01055556666');
+  await s.app.app.limiter.reset('otp-cool:01055556666');
   const forgot = await c.post('/api/auth/forgot-password', { id: '01055556666', viaSms: true });
   assert.equal(forgot.status, 200, JSON.stringify(forgot.data));
   assert.ok(forgot.data.devOtp);
@@ -563,7 +563,7 @@ test('Task 14 & 15: بوابة توثيق البريد ورسائل RTL + است
   assert.notEqual(lockedOtp.status, 200, 'قفل رمز OTP بعد 5 محاولات خاطئة');
 
   // إصدار رمز جديد وتغيير كلمة المرور بنجاح
-  s.app.app.limiter.reset('otp-cool:01055556666');
+  await s.app.app.limiter.reset('otp-cool:01055556666');
   const forgot2 = await c.post('/api/auth/forgot-password', { id: '01055556666', viaSms: true });
   assert.equal(forgot2.status, 200, JSON.stringify(forgot2.data));
   const resetOk = await c.post('/api/auth/reset-password/otp', { phone: '01055556666', code: forgot2.data.devOtp, password: 'NewStrong@2026!' });
@@ -666,7 +666,7 @@ test('Task 17: قانون 151/2020 (الموافقة على الشروط، تص�
   await c.post('/api/account/delete', { password: 'StrongPass@2026!' });
   const d15 = new Date(Date.now() - 15 * 86400_000).toISOString();
   s.app.db.prepare('UPDATE users SET deletion_requested_at = ? WHERE id = ?').run(d15, uid);
-  s.app.runPurge();
+  await s.app.runPurge();
 
   assert.equal(s.app.db.prepare('SELECT id FROM users WHERE id = ?').get(uid), undefined, 'تم حذف المستخدم نهائيًا');
   const archived = s.app.db.prepare('SELECT * FROM anonymized_payments').all();

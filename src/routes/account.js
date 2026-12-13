@@ -101,7 +101,7 @@ function buildZip(entries) {
 
 module.exports = (r, app) => {
   const { q, tx, cfg, limiter, cipher, session, mailer, notify, logAudit, logPiiAccess, model, connectors, getPlatformSettings, sms } = app;
-  const reload = (id) => q('SELECT * FROM users WHERE id = ?').get(id);
+  const reload = async (id) => q('SELECT * FROM users WHERE id = ?').get(id);
   const noDemo = (u) => { if (u.is_demo) throw new HttpError(403, 'هذا الإجراء غير متاح في الحساب التجريبي', { code: 'DEMO_RESTRICTED' }); };
   const PENDING_2FA_TTL_MS = 30 * 60_000;
   const pendingTotpIssuedAt = new Map();
@@ -113,16 +113,16 @@ module.exports = (r, app) => {
       if (oldest !== undefined) pendingTotpIssuedAt.delete(oldest);
     }
   };
-  const cleanupUploadFilesForUsers = (userIds) => {
+  const cleanupUploadFilesForUsers = async (userIds) => {
     const ids = (Array.isArray(userIds) ? userIds : [userIds]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
     if (!ids.length) return;
     if (typeof app.deleteUserUploadFiles === 'function') {
-      try { app.deleteUserUploadFiles(ids); return; } catch (_) {}
+      try { await app.deleteUserUploadFiles(ids); return; } catch (_) {}
     }
     try {
       const uploadsDir = path.resolve(cfg.uploadsDir);
       const phs = ids.map(() => '?').join(',');
-      const rows = q(`SELECT filename FROM user_uploads WHERE user_id IN (${phs})`).all(...ids);
+      const rows = await q(`SELECT filename FROM user_uploads WHERE user_id IN (${phs})`).all(...ids);
       for (const row of rows) {
         const name = String(row.filename || '');
         if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) continue;
@@ -135,20 +135,20 @@ module.exports = (r, app) => {
   };
 
   /** كل ما تحتاجه الواجهة عند الفتح في طلب واحد */
-  r.get('/api/bootstrap', ({ user }) => {
-    const plat = getPlatformSettings();
-    const conns = connectors.listForUser(user.id);
+  r.get('/api/bootstrap', async ({ user }) => {
+    const plat = await getPlatformSettings();
+    const conns = await connectors.listForUser(user.id);
     const hasSeedData = Boolean(
-      q("SELECT 1 FROM orders WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id)
-      || q("SELECT 1 FROM products WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id)
+      (await q("SELECT 1 FROM orders WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id))
+      || (await q("SELECT 1 FROM products WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id))
     );
     return {
-      me: model.meOf(user),
+      me: await model.meOf(user),
       settings: model.settingsOf(user),
-      ...model.meta(user),
-      products: model.productsOf(user.id),
+      ...(await model.meta(user)),
+      products: await model.productsOf(user.id),
       ai: parseJson(user.ai_cache, {}),
-      payments: model.paymentsOf(user.id),
+      payments: await model.paymentsOf(user.id),
       marketplaceSchemas: connectors.PLATFORM_SCHEMAS,
       marketplaceConnections: conns,
       hasActiveConnection: conns.some((c) => c.configured && c.enabled),
@@ -165,7 +165,7 @@ module.exports = (r, app) => {
     const secret = cipher.decrypt(cur.totp_secret_enc);
     const step = verifyTotpCode(secret, code);
     if (step) {
-      const upd = q('UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?').run(step, cur.id, step);
+      const upd = await q('UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?').run(step, cur.id, step);
       if (upd.changes !== 1) {
         throw new HttpError(401, 'تم استخدام رمز المصادقة الثنائية هذا بالفعل؛ انتظر الرمز التالي.', { code: 'REPLAY_2FA' });
       }
@@ -174,10 +174,10 @@ module.exports = (r, app) => {
     if (allowRecovery) {
       const normRec = normalizeRecoveryCode(code);
       if (normRec.length >= 8) {
-        const recs = q('SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').all(cur.id);
+        const recs = await q('SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').all(cur.id);
         for (const rec of recs) {
           if (await verifyPassword(normRec, rec.code_hash)) {
-            const upd = q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), rec.id);
+            const upd = await q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), rec.id);
             if (upd.changes !== 1) continue;
             return { ok: true, step: 0, usedRecovery: true };
           }
@@ -188,10 +188,10 @@ module.exports = (r, app) => {
   }
 
   async function requireSensitiveReauth(user, body, actionLabel = 'تعديل بيانات الحساب الحساسة') {
-    if (!limiter.hit(`settings-reauth:${user.id}`, 10, 900_000)) {
+    if (!(await limiter.hit(`settings-reauth:${user.id}`, 10, 900_000))) {
       throw new HttpError(429, 'محاولات تحقق كثيرة، انتظر قليلًا ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
     }
-    const cur = reload(user.id);
+    const cur = await reload(user.id);
     const curPass = String(body.currentPassword ?? body.password ?? '');
     if (!curPass || !(await verifyPassword(curPass, cur.pass_hash))) {
       throw new HttpError(403, `أدخل كلمة المرور الحالية لتأكيد ${actionLabel}`, { code: 'REAUTH_REQUIRED' });
@@ -241,39 +241,39 @@ module.exports = (r, app) => {
     if (changingContact) {
       await requireSensitiveReauth(user, body, 'تعديل البريد الإلكتروني أو رقم الموبايل');
     }
-    if (f.phone && q('SELECT 1 FROM users WHERE phone = ? AND id <> ?').get(f.phone, user.id)) throw new HttpError(409, 'رقم الموبايل مستخدم في حساب آخر');
-    if (f.email && q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(f.email, user.id)) throw new HttpError(409, 'البريد الإلكتروني مستخدم في حساب آخر');
+    if (f.phone && (await q('SELECT 1 FROM users WHERE phone = ? AND id <> ?').get(f.phone, user.id))) throw new HttpError(409, 'رقم الموبايل مستخدم في حساب آخر');
+    if (f.email && (await q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(f.email, user.id))) throw new HttpError(409, 'البريد الإلكتروني مستخدم في حساب آخر');
     const keys = Object.keys(f); // أسماء الأعمدة ثابتة أعلاه فقط
     if (keys.length) {
       const setClauses = keys.map((k) => `${k} = ?`);
       if (changingContact) setClauses.push('token_ver = token_ver + 1');
-      q(`UPDATE users SET ${setClauses.join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), user.id);
+      await q(`UPDATE users SET ${setClauses.join(', ')} WHERE id = ?`).run(...keys.map((k) => f[k]), user.id);
     }
-    const fresh = reload(user.id);
+    const fresh = await reload(user.id);
     if (changingContact) {
       session.issue(res, fresh);
-      logAudit(user.id, 'security.contact_changed', 'user', user.id, { phoneChanged, emailChanged }, ip);
+      await logAudit(user.id, 'security.contact_changed', 'user', user.id, { phoneChanged, emailChanged }, ip);
     }
-    return { settings: model.settingsOf(fresh), me: model.meOf(fresh) };
+    return { settings: model.settingsOf(fresh), me: await model.meOf(fresh) };
   });
 
   // إرسال رمز تأكيد البريد الإلكتروني
   r.post('/api/account/verify-email/send', async ({ user, body }) => {
     noDemo(user);
-    if (!limiter.hit(`vmail:${user.id}`, 5, 600_000)) throw new HttpError(429, 'طلبات كثيرة، انتظر قليلًا');
+    if (!(await limiter.hit(`vmail:${user.id}`, 5, 600_000))) throw new HttpError(429, 'طلبات كثيرة، انتظر قليلًا');
     let targetEmail = user.email;
     if (body && body.email) {
       targetEmail = email(body.email);
       if (targetEmail !== (user.email || null)) {
         await requireSensitiveReauth(user, body, 'تغيير البريد الإلكتروني');
-        if (targetEmail && q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(targetEmail, user.id)) {
+        if (targetEmail && (await q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(targetEmail, user.id))) {
           throw new HttpError(409, 'البريد الإلكتروني مستخدم في حساب آخر');
         }
-        q('UPDATE users SET email = ?, email_verified_at = NULL WHERE id = ?').run(targetEmail, user.id);
+        await q('UPDATE users SET email = ?, email_verified_at = NULL WHERE id = ?').run(targetEmail, user.id);
       }
     }
     if (!targetEmail) throw bad('أضف بريدك الإلكتروني أولًا في إعدادات المتجر');
-    const { token } = app.issueOneTimeToken(user.id, 'verify_email', 24 * 3600_000, targetEmail);
+    const { token } = await app.issueOneTimeToken(user.id, 'verify_email', 24 * 3600_000, targetEmail);
     await mailer.send({
       to: targetEmail,
       subject: 'تأكيد البريد الإلكتروني — OrderFlow',
@@ -286,19 +286,19 @@ module.exports = (r, app) => {
   });
 
   // تأكيد البريد الإلكتروني لحساب مسجّل الدخول
-  r.post('/api/account/verify-email/confirm', ({ user, body }) => {
+  r.post('/api/account/verify-email/confirm', async ({ user, body }) => {
     noDemo(user);
-    const row = app.consumeOneTimeToken(body.token, 'verify_email', (tokenRow) => {
+    const row = await app.consumeOneTimeToken(body.token, 'verify_email', async (tokenRow) => {
       if (tokenRow.user_id !== user.id) throw bad('الرمز غير مخصص لهذا الحساب');
-      const cur = reload(user.id);
+      const cur = await reload(user.id);
       if (!tokenRow.target || !cur.email || cur.email.toLowerCase() !== tokenRow.target.toLowerCase()) {
         throw bad('الرمز لم يعد مطابقًا لبريدك الإلكتروني الحالي');
       }
     });
     const now = nowIso();
-    q('UPDATE users SET email_verified_at = ? WHERE id = ?').run(now, row.user_id);
-    const fresh = reload(user.id);
-    return { ok: true, me: model.meOf(fresh), settings: model.settingsOf(fresh) };
+    await q('UPDATE users SET email_verified_at = ? WHERE id = ?').run(now, row.user_id);
+    const fresh = await reload(user.id);
+    return { ok: true, me: await model.meOf(fresh), settings: model.settingsOf(fresh) };
   });
 
   // توثيق رقم الموبايل عبر SMS OTP
@@ -309,19 +309,19 @@ module.exports = (r, app) => {
     return { ok: true, phone: user.phone, expiresAt: out.expiresAt, ...(!cfg.enforcedProd ? { devOtp: out.code } : {}) };
   });
 
-  r.post('/api/account/verify-phone/confirm', ({ user, body }) => {
+  r.post('/api/account/verify-phone/confirm', async ({ user, body }) => {
     noDemo(user);
-    app.verifyPhoneOtp(user.phone, body.code || body.otp, user.id);
+    await app.verifyPhoneOtp(user.phone, body.code || body.otp, user.id);
     const now = nowIso();
-    q('UPDATE users SET phone_verified_at = ? WHERE id = ?').run(now, user.id);
-    notify(user.id, 'ok', 'تم توثيق رقم موبايلك بنجاح ✓', 'يمكنك الآن استخدام رقم الموبايل لاستعادة كلمة المرور والتنبيهات الهامة.', '#/set');
-    const fresh = reload(user.id);
-    return { ok: true, me: model.meOf(fresh), settings: model.settingsOf(fresh) };
+    await q('UPDATE users SET phone_verified_at = ? WHERE id = ?').run(now, user.id);
+    await notify(user.id, 'ok', 'تم توثيق رقم موبايلك بنجاح ✓', 'يمكنك الآن استخدام رقم الموبايل لاستعادة كلمة المرور والتنبيهات الهامة.', '#/set');
+    const fresh = await reload(user.id);
+    return { ok: true, me: await model.meOf(fresh), settings: model.settingsOf(fresh) };
   });
 
   // المصادقة الثنائية (2FA - TOTP) لحسابات المالك والمشرفين والتجار
-  r.get('/api/account/2fa/status', ({ user }) => {
-    const remainingRecovery = q('SELECT COUNT(*) n FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').get(user.id).n;
+  r.get('/api/account/2fa/status', async ({ user }) => {
+    const remainingRecovery = (await q('SELECT COUNT(*) n FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').get(user.id)).n;
     return {
       enabled: Boolean(user.totp_enabled),
       mandatory: user.role === 'owner' || user.role === 'moderator',
@@ -332,9 +332,9 @@ module.exports = (r, app) => {
 
   r.post('/api/account/2fa/setup', async ({ user, body }) => {
     noDemo(user);
-    const cur = reload(user.id);
+    const cur = await reload(user.id);
     if (cur.totp_enabled === 1) {
-      if (!limiter.hit(`2fa-setup:${user.id}`, 6, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+      if (!(await limiter.hit(`2fa-setup:${user.id}`, 6, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
       const pwOk = Boolean(body.password && (await verifyPassword(String(body.password), cur.pass_hash)));
       if (!pwOk) {
         throw new HttpError(403, 'المصادقة الثنائية مفعّلة بالفعل. أدخل كلمة المرور الحالية ورمز المصادقة الثنائية الحالي لإعادة الإعداد.', { code: '2FA_ALREADY_ENABLED' });
@@ -346,7 +346,7 @@ module.exports = (r, app) => {
     }
     const secret = generateTotpSecret();
     // نخزّن السر الجديد في عمود معلّق فقط دون تعطيل 2FA الحالي أو المساس بـ totp_secret_enc
-    q('UPDATE users SET totp_pending_secret_enc = ? WHERE id = ?').run(cipher.encrypt(secret), user.id);
+    await q('UPDATE users SET totp_pending_secret_enc = ? WHERE id = ?').run(cipher.encrypt(secret), user.id);
     markPendingTotp(user.id);
     const otpauthUri = buildTotpUri({
       secret,
@@ -369,14 +369,14 @@ module.exports = (r, app) => {
 
   r.post('/api/account/2fa/enable', async ({ user, body, res, ip }) => {
     noDemo(user);
-    if (!limiter.hit(`2fa-enable:${user.id}`, 10, 900_000)) {
+    if (!(await limiter.hit(`2fa-enable:${user.id}`, 10, 900_000))) {
       throw new HttpError(429, 'محاولات تفعيل كثيرة، انتظر ١٥ دقيقة ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
     }
-    const cur = reload(user.id);
+    const cur = await reload(user.id);
     if (!cur.totp_pending_secret_enc) throw bad('ابدأ إعداد المصادقة الثنائية أولًا للحصول على المفتاح');
     const issuedAt = pendingTotpIssuedAt.get(user.id);
     if (issuedAt !== undefined && Date.now() - issuedAt > PENDING_2FA_TTL_MS) {
-      q("UPDATE users SET totp_pending_secret_enc = '' WHERE id = ?").run(user.id);
+      await q("UPDATE users SET totp_pending_secret_enc = '' WHERE id = ?").run(user.id);
       pendingTotpIssuedAt.delete(user.id);
       throw bad('انتهت صلاحية إعداد المصادقة الثنائية (٣٠ دقيقة). يرجى بدء الإعداد مجددًا.');
     }
@@ -394,16 +394,16 @@ module.exports = (r, app) => {
     const recoveryCodes = generateRecoveryCodes(10);
     const hashes = await Promise.all(recoveryCodes.map((c) => hashPassword(normalizeRecoveryCode(c))));
     const now = nowIso();
-    tx(() => {
-      q("UPDATE users SET totp_secret_enc = totp_pending_secret_enc, totp_pending_secret_enc = '', totp_enabled = 1, totp_last_step = ?, token_ver = token_ver + 1 WHERE id = ?").run(step, user.id);
-      q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(user.id);
+    await tx(async () => {
+      await q("UPDATE users SET totp_secret_enc = totp_pending_secret_enc, totp_pending_secret_enc = '', totp_enabled = 1, totp_last_step = ?, token_ver = token_ver + 1 WHERE id = ?").run(step, user.id);
+      await q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(user.id);
       const ins = q('INSERT INTO totp_recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)');
-      for (const h of hashes) ins.run(user.id, h, now);
+      for (const h of hashes) await ins.run(user.id, h, now);
     });
     pendingTotpIssuedAt.delete(user.id);
 
-    logAudit(user.id, 'security.2fa_enabled', 'user', user.id, { role: user.role }, ip);
-    const fresh = reload(user.id);
+    await logAudit(user.id, 'security.2fa_enabled', 'user', user.id, { role: user.role }, ip);
+    const fresh = await reload(user.id);
     // ترقية الجلسة الحالية وإبطال جميع الجلسات الأقدم بعد تفعيل 2FA
     session.issue(res, fresh);
     if (fresh.role === 'owner' && app.trackOwnerLoginIp) {
@@ -413,7 +413,7 @@ module.exports = (r, app) => {
       ok: true,
       totpEnabled: true,
       recoveryCodes,
-      me: model.meOf(fresh),
+      me: await model.meOf(fresh),
       settings: model.settingsOf(fresh),
       redirectTo: getLoginRedirect(fresh)
     };
@@ -424,69 +424,69 @@ module.exports = (r, app) => {
     if (user.role === 'owner' || user.role === 'moderator') {
       throw new HttpError(403, 'المصادقة الثنائية إلزامية لحسابات المالك والمشرفين ولا يمكن تعطيلها.', { code: '2FA_MANDATORY_FOR_STAFF' });
     }
-    if (!limiter.hit(`2fa-dis:${user.id}`, 6, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+    if (!(await limiter.hit(`2fa-dis:${user.id}`, 6, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
     if (!(await verifyPassword(String(body.password ?? ''), user.pass_hash))) {
       throw new HttpError(403, 'كلمة المرور الحالية غير صحيحة');
     }
-    const cur = reload(user.id);
+    const cur = await reload(user.id);
     if (cur.totp_enabled && cur.totp_secret_enc) {
       const check = await verifyCurrentTotpWithReplay(cur, body.code || body.totpCode || body.otp, { allowRecovery: false });
       if (!check.ok) {
         throw new HttpError(401, 'أدخل رمز المصادقة الثنائية الصحيح لتعطيل الحماية');
       }
     }
-    tx(() => {
-      q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0, token_ver = token_ver + 1 WHERE id = ?").run(user.id);
-      q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(user.id);
+    await tx(async () => {
+      await q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0, token_ver = token_ver + 1 WHERE id = ?").run(user.id);
+      await q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(user.id);
     });
     pendingTotpIssuedAt.delete(user.id);
-    logAudit(user.id, 'security.2fa_disabled', 'user', user.id, { role: user.role }, ip);
-    const fresh = reload(user.id);
+    await logAudit(user.id, 'security.2fa_disabled', 'user', user.id, { role: user.role }, ip);
+    const fresh = await reload(user.id);
     session.issue(res, fresh);
-    return { ok: true, totpEnabled: false, me: model.meOf(fresh), settings: model.settingsOf(fresh) };
+    return { ok: true, totpEnabled: false, me: await model.meOf(fresh), settings: model.settingsOf(fresh) };
   });
 
   // حذف البيانات التجريبية فقط (source = 'seed') دون المساس بالبيانات اليدوية أو المتصلة بالأسواق
-  r.delete('/api/account/seed-data', ({ user, ip }) => {
-    const out = tx(() => {
-      const delOrders = q("DELETE FROM orders WHERE user_id = ? AND source = 'seed'").run(user.id).changes;
-      const delProducts = q("DELETE FROM products WHERE user_id = ? AND source = 'seed'").run(user.id).changes;
-      const delCustomers = q(`DELETE FROM customers WHERE user_id = ? AND id NOT IN (
+  r.delete('/api/account/seed-data', async ({ user, ip }) => {
+    const out = await tx(async () => {
+      const delOrders = (await q("DELETE FROM orders WHERE user_id = ? AND source = 'seed'").run(user.id)).changes;
+      const delProducts = (await q("DELETE FROM products WHERE user_id = ? AND source = 'seed'").run(user.id)).changes;
+      const delCustomers = (await q(`DELETE FROM customers WHERE user_id = ? AND id NOT IN (
         SELECT DISTINCT customer_id FROM orders WHERE user_id = ? AND customer_id IS NOT NULL
-      )`).run(user.id, user.id).changes;
+      )`).run(user.id, user.id)).changes;
       return { deletedOrders: delOrders, deletedProducts: delProducts, deletedCustomers: delCustomers };
     });
-    logAudit(user.id, 'account.seed_data_deleted', 'user', user.id, out, ip);
-    return { ok: true, ...out, ...model.meta(reload(user.id)) };
+    await logAudit(user.id, 'account.seed_data_deleted', 'user', user.id, out, ip);
+    return { ok: true, ...out, ...(await model.meta(await reload(user.id))) };
   });
 
   // تصدير جميع بيانات التاجر في ملف ZIP (قانون حماية البيانات الشخصية ١٥١ لسنة ٢٠٢٠)
-  r.get('/api/account/export', ({ user, res, ip }) => {
+  r.get('/api/account/export', async ({ user, res, ip }) => {
     noDemo(user);
-    if (!limiter.hit(`export-data:${user.id}`, 2, 86400_000)) {
+    if (!(await limiter.hit(`export-data:${user.id}`, 2, 86400_000))) {
       throw new HttpError(429, 'يمكنك تصدير نسخة كاملة من بياناتك مرتين كحد أقصى يوميًا.', { code: 'RATE_LIMITED' });
     }
     const profile = {
-      ...model.meOf(user),
+      ...(await model.meOf(user)),
       settings: model.settingsOf(user),
       exportedAt: nowIso()
     };
-    const products = model.productsOf(user.id);
-    const orders = q('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC').all(user.id).map(model.orderOf);
-    const customers = q('SELECT * FROM customers WHERE user_id = ? ORDER BY id DESC').all(user.id).map(model.customerOf);
-    const payments = model.paymentsOf(user.id);
-    const notifications = q('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC').all(user.id).map(model.notificationOf);
-    const payouts = q('SELECT * FROM payouts WHERE user_id = ? ORDER BY id DESC').all(user.id).map((p) => ({
+    const products = await model.productsOf(user.id);
+    const orders = (await q('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC').all(user.id)).map(model.orderOf);
+    const customers = (await q('SELECT * FROM customers WHERE user_id = ? ORDER BY id DESC').all(user.id)).map(model.customerOf);
+    const payments = await model.paymentsOf(user.id);
+    const notifications = (await q('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC').all(user.id)).map(model.notificationOf);
+    const payouts = (await q('SELECT * FROM payouts WHERE user_id = ? ORDER BY id DESC').all(user.id)).map((p) => ({
       ...p,
       handle: cipher ? cipher.decrypt(p.handle) : String(p.handle || '')
     }));
-    const supportTickets = q('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC').all(user.id);
-    const serviceRequests = q('SELECT * FROM service_requests WHERE user_id = ? ORDER BY id DESC').all(user.id);
-    const inventoryBatches = q('SELECT * FROM inventory_batches WHERE user_id = ? ORDER BY id DESC').all(user.id);
-    const merchantExpenses = q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY id DESC').all(user.id);
-    const marketFeeRules = q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY id DESC').all(user.id);
-    const orderFeeLines = q('SELECT * FROM order_fee_lines WHERE user_id = ? ORDER BY id DESC').all(user.id);
-    const productImages = q('SELECT * FROM product_images WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const supportTickets = await q('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const serviceRequests = await q('SELECT * FROM service_requests WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const inventoryBatches = await q('SELECT * FROM inventory_batches WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const merchantExpenses = await q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const marketFeeRules = await q('SELECT * FROM market_fee_rules WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const orderFeeLines = await q('SELECT * FROM order_fee_lines WHERE user_id = ? ORDER BY id DESC').all(user.id);
+    const productImages = await q('SELECT * FROM product_images WHERE user_id = ? ORDER BY id DESC').all(user.id);
 
     const zipBuf = buildZip([
       { name: 'profile.json', content: JSON.stringify(profile, null, 2) },
@@ -505,9 +505,9 @@ module.exports = (r, app) => {
       { name: 'product_images.json', content: JSON.stringify(productImages, null, 2) }
     ]);
 
-    logAudit(user.id, 'account.data_export', 'user', user.id, { orders: orders.length, customers: customers.length, products: products.length }, ip);
+    await logAudit(user.id, 'account.data_export', 'user', user.id, { orders: orders.length, customers: customers.length, products: products.length }, ip);
     if (logPiiAccess) {
-      logPiiAccess({
+      await logPiiAccess({
         actorId: user._impersonatedBy || user.id,
         ownerUserId: user.id,
         action: 'account_export_zip',
@@ -536,11 +536,11 @@ module.exports = (r, app) => {
     if (user.role === 'moderator') {
       throw new HttpError(403, 'تتم إدارة وحذف حسابات المشرفين عبر مالك المنصة فقط.', { code: 'STAFF_PROTECTED' });
     }
-    if (!limiter.hit(`delreq:${user.id}`, 5, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+    if (!(await limiter.hit(`delreq:${user.id}`, 5, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
     if (!(await verifyPassword(String(body.password ?? ''), user.pass_hash))) {
       throw new HttpError(403, 'كلمة المرور غير صحيحة');
     }
-    const cur = reload(user.id);
+    const cur = await reload(user.id);
     if (cur.totp_enabled && cur.totp_secret_enc) {
       const check = await verifyCurrentTotpWithReplay(cur, body.code || body.totpCode || body.otp, { allowRecovery: true });
       if (!check.ok) {
@@ -549,50 +549,50 @@ module.exports = (r, app) => {
     }
     const now = nowIso();
     const scheduled = new Date(Date.now() + 14 * DAY_MS).toISOString();
-    q('UPDATE users SET deletion_requested_at = ? WHERE id = ?').run(now, user.id);
-    logAudit(user.id, 'account.deletion_requested', 'user', user.id, { scheduledDeletionAt: scheduled }, ip);
-    notify(user.id, 'warning', 'تم جدولة حذف الحساب بعد ١٤ يومًا', 'يمكنك إلغاء طلب حذف الحساب في أي وقت خلال ١٤ يومًا من صفحة الإعدادات.', '#/set');
-    const fresh = reload(user.id);
+    await q('UPDATE users SET deletion_requested_at = ? WHERE id = ?').run(now, user.id);
+    await logAudit(user.id, 'account.deletion_requested', 'user', user.id, { scheduledDeletionAt: scheduled }, ip);
+    await notify(user.id, 'warning', 'تم جدولة حذف الحساب بعد ١٤ يومًا', 'يمكنك إلغاء طلب حذف الحساب في أي وقت خلال ١٤ يومًا من صفحة الإعدادات.', '#/set');
+    const fresh = await reload(user.id);
     return {
       ok: true,
       deletionRequestedAt: now,
       scheduledDeletionAt: scheduled,
-      me: model.meOf(fresh)
+      me: await model.meOf(fresh)
     };
   });
 
-  r.post('/api/account/delete/cancel', ({ user, ip }) => {
+  r.post('/api/account/delete/cancel', async ({ user, ip }) => {
     noDemo(user);
-    q('UPDATE users SET deletion_requested_at = NULL WHERE id = ?').run(user.id);
-    logAudit(user.id, 'account.deletion_cancelled', 'user', user.id, {}, ip);
-    const fresh = reload(user.id);
-    return { ok: true, me: model.meOf(fresh) };
+    await q('UPDATE users SET deletion_requested_at = NULL WHERE id = ?').run(user.id);
+    await logAudit(user.id, 'account.deletion_cancelled', 'user', user.id, {}, ip);
+    const fresh = await reload(user.id);
+    return { ok: true, me: await model.meOf(fresh) };
   });
 
-  r.put('/api/settings/integrations', ({ user, body }) => {
+  r.put('/api/settings/integrations', async ({ user, body }) => {
     const key = oneOf(body.key, INTEGRATION_KEYS, 'الربط');
     const on = body.on ? 1 : 0;
     const cur = sanitizeIntegrations(parseJson(user.integrations, {}));
-    const plan = model.planOf(user);
+    const plan = await model.planOf(user);
     if (on && MARKET_KEYS.includes(key) && MARKET_KEYS.filter((k) => k !== key && cur[k]).length >= plan.markets) {
       throw new HttpError(402, `${plan.name} تتيح ربط ${plan.markets} أسواق فقط. رقّ باقتك لربط المزيد.`, { code: 'PLAN_LIMIT' });
     }
     cur[key] = on;
-    q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(cur), user.id);
+    await q('UPDATE users SET integrations = ? WHERE id = ?').run(JSON.stringify(cur), user.id);
     return { integrations: cur };
   });
 
-  r.put('/api/settings/notifications', ({ user, body }) => {
+  r.put('/api/settings/notifications', async ({ user, body }) => {
     const key = oneOf(body.key, NOTIFICATION_KEYS, 'التنبيه');
     const cur = parseJson(user.notifications, {});
     cur[key] = body.on ? 1 : 0;
-    q('UPDATE users SET notifications = ? WHERE id = ?').run(JSON.stringify(cur), user.id);
+    await q('UPDATE users SET notifications = ? WHERE id = ?').run(JSON.stringify(cur), user.id);
     return { notifications: cur };
   });
 
   // نقطة الربط مع المنصات: تسحب البيانات الحقيقية لكل منصة مربوطة بـ API وتزامن العناصر المعتمدة
   r.post('/api/sync', async ({ user }) => {
-    if (!limiter.hit(`sync:${user.id}`, 10, 600_000)) {
+    if (!(await limiter.hit(`sync:${user.id}`, 10, 600_000))) {
       throw new HttpError(429, 'طلبات مزامنة كثيرة، انتظر قليلًا ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
     }
     const markets = MARKET_KEYS.filter((k) => parseJson(user.integrations, {})[k]);
@@ -606,12 +606,12 @@ module.exports = (r, app) => {
       if (res && res.live) liveResults.push(res);
     }
 
-    q('UPDATE users SET last_sync_at = ? WHERE id = ?').run(now, user.id);
-    const prodCount = q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(user.id).n;
-    const totalStock = q("SELECT COALESCE(SUM(stock), 0) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(user.id).n;
-    const pendingApprovalProducts = q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'pending'").get(user.id).n;
-    const lowStock = q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved' AND stock <= 5").get(user.id).n;
-    const pendingOrders = q("SELECT COUNT(*) n FROM orders WHERE user_id = ? AND approval_status = 'approved' AND status = 0").get(user.id).n;
+    await q('UPDATE users SET last_sync_at = ? WHERE id = ?').run(now, user.id);
+    const prodCount = (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(user.id)).n;
+    const totalStock = (await q("SELECT COALESCE(SUM(stock), 0) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(user.id)).n;
+    const pendingApprovalProducts = (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'pending'").get(user.id)).n;
+    const lowStock = (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved' AND stock <= 5").get(user.id)).n;
+    const pendingOrders = (await q("SELECT COUNT(*) n FROM orders WHERE user_id = ? AND approval_status = 'approved' AND status = 0").get(user.id)).n;
     const liveByKey = new Map(liveResults.map((x) => [x.platform, x]));
     const marketDetails = markets.map((m) => {
       const live = liveByKey.get(m);
@@ -640,7 +640,7 @@ module.exports = (r, app) => {
       pendingOrders,
       marketDetails,
       liveResults,
-      connections: connectors.listForUser(user.id),
+      connections: await connectors.listForUser(user.id),
       message: liveResults.length
         ? `تمت المزامنة الحية عبر ${liveResults.length} منصة API (${importedTotal} عنصر جديد) — إجمالي ${prodCount} منتجًا و${pendingOrders} طلبًا.`
         : `تمت مزامنة ${prodCount} منتجًا معتمدًا (${totalStock} قطعة) و${pendingOrders} طلبًا معتمدًا بنجاح عبر ${markets.length} منصات.`
@@ -648,55 +648,55 @@ module.exports = (r, app) => {
   });
 
   // مركز الإشعارات
-  r.get('/api/notifications', ({ user }) => {
-    const list = q('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(user.id).map(model.notificationOf);
-    const unreadCount = q('SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(user.id).n;
-    return { notifications: list, unreadCount, counts: model.counts(user.id) };
+  r.get('/api/notifications', async ({ user }) => {
+    const list = (await q('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(user.id)).map(model.notificationOf);
+    const unreadCount = (await q('SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(user.id)).n;
+    return { notifications: list, unreadCount, counts: await model.counts(user.id) };
   });
 
-  r.post('/api/notifications/read-all', ({ user }) => {
-    q('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(nowIso(), user.id);
-    return { ok: true, unreadCount: 0, counts: model.counts(user.id) };
+  r.post('/api/notifications/read-all', async ({ user }) => {
+    await q('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(nowIso(), user.id);
+    return { ok: true, unreadCount: 0, counts: await model.counts(user.id) };
   });
 
-  r.post('/api/notifications/:id/read', ({ user, params }) => {
-    q('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?').run(nowIso(), Number(params.id) || 0, user.id);
-    return { ok: true, counts: model.counts(user.id) };
+  r.post('/api/notifications/:id/read', async ({ user, params }) => {
+    await q('UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ?').run(nowIso(), Number(params.id) || 0, user.id);
+    return { ok: true, counts: await model.counts(user.id) };
   });
 
-  r.delete('/api/notifications/:id', ({ user, params }) => {
-    q('DELETE FROM notifications WHERE id = ? AND user_id = ?').run(Number(params.id) || 0, user.id);
-    return { ok: true, counts: model.counts(user.id) };
+  r.delete('/api/notifications/:id', async ({ user, params }) => {
+    await q('DELETE FROM notifications WHERE id = ? AND user_id = ?').run(Number(params.id) || 0, user.id);
+    return { ok: true, counts: await model.counts(user.id) };
   });
 
   // مركز المساعدة وتذاكر الدعم الفني
-  r.get('/api/support/tickets', ({ user }) => {
-    const tickets = q('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 30').all(user.id);
+  r.get('/api/support/tickets', async ({ user }) => {
+    const tickets = await q('SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC LIMIT 30').all(user.id);
     return { tickets };
   });
 
   r.post('/api/support/tickets', async ({ user, body }) => {
     noDemo(user);
-    if (!limiter.hit(`support:${user.id}`, 10, 3600_000)) {
+    if (!(await limiter.hit(`support:${user.id}`, 10, 3600_000))) {
       throw new HttpError(429, 'تجاوزت الحد المسموح لتذاكر الدعم الفني (١٠ تذاكر في الساعة). حاول لاحقًا.', { code: 'RATE_LIMITED' });
     }
     const subject = text(body.subject, 'موضوع التذكرة', { min: 3, max: 140 });
     const message = text(body.message, 'تفاصيل المشكلة أو الاستفسار', { min: 5, max: 2000 });
     const now = nowIso();
-    const info = q('INSERT INTO support_tickets (user_id, name, contact, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const info = await q('INSERT INTO support_tickets (user_id, name, contact, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(user.id, user.store_name, user.email || user.phone, subject, message, 'open', now);
-    notify(user.id, 'info', `تم استلام تذكرة الدعم #${info.lastInsertRowid}`, `الموضوع: ${subject} — سيقوم فريق دعم OrderFlow بالرد عليك قريبًا.`, '#/help');
+    await notify(user.id, 'info', `تم استلام تذكرة الدعم #${info.lastInsertRowid}`, `الموضوع: ${subject} — سيقوم فريق دعم OrderFlow بالرد عليك قريبًا.`, '#/help');
     await mailer.send({
-      to: getPlatformSettings().support_email || 'support@orderflow.eg',
+      to: (await getPlatformSettings()).support_email || 'support@orderflow.eg',
       subject: `[تذكرة دعم #${info.lastInsertRowid}] ${subject} — ${user.store_name}`,
       type: 'contact',
       text: `المتجر: ${user.store_name} (${user.email || user.phone})\nالموضوع: ${subject}\n\n${message}`
     });
-    return { ok: true, ticket: q('SELECT * FROM support_tickets WHERE id = ?').get(info.lastInsertRowid) };
+    return { ok: true, ticket: await q('SELECT * FROM support_tickets WHERE id = ?').get(info.lastInsertRowid) };
   });
 
-  function checkPlanDowngradeLimits(user, target) {
-    const used = model.planOf(user).used;
+  async function checkPlanDowngradeLimits(user, target) {
+    const used = (await model.planOf(user)).used;
     if (target.products != null && used > target.products) {
       throw new HttpError(409, `لديك ${used} منتجًا والحد في ${target.name} هو ${target.products}. احذف الزائد أولًا.`);
     }
@@ -707,31 +707,31 @@ module.exports = (r, app) => {
   }
 
   // تغيير الباقة المباشر (محفوظ للتوافق مع الاختبارات والترقية السريعة)
-  r.post('/api/plan', ({ user, body }) => {
+  r.post('/api/plan', async ({ user, body }) => {
     noDemo(user);
     if (!cfg.allowPlanSelfService) throw new HttpError(402, 'الدفع الإلكتروني غير مُفعّل بعد، تواصل معنا لتفعيل الباقة.', { code: 'PAYMENT_REQUIRED' });
     const target = PLANS[oneOf(body.plan, Object.keys(PLANS), 'الباقة')];
     const cycle = body.cycle === 'yearly' ? 'yearly' : 'monthly';
-    checkPlanDowngradeLimits(user, target);
+    await checkPlanDowngradeLimits(user, target);
     const expiresAt = target.id === 'free' ? null : new Date(Date.now() + (cycle === 'yearly' ? 365 : 30) * DAY_MS).toISOString();
-    q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ? WHERE id = ?').run(target.id, cycle, expiresAt, user.id);
-    return { plan: model.planOf(reload(user.id)) };
+    await q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ? WHERE id = ?').run(target.id, cycle, expiresAt, user.id);
+    return { plan: await model.planOf(await reload(user.id)) };
   });
 
   app.checkPlanDowngradeLimits = checkPlanDowngradeLimits;
 
-  r.post('/api/demo/reset', ({ user }) => {
+  r.post('/api/demo/reset', async ({ user }) => {
     if (!user.is_demo) throw new HttpError(403, 'متاح للحساب التجريبي فقط');
-    cleanupUploadFilesForUsers([user.id]);
-    try { q('DELETE FROM user_uploads WHERE user_id = ?').run(user.id); } catch (_) {}
-    seedDemo(app, user.id);
+    await cleanupUploadFilesForUsers([user.id]);
+    try { await q('DELETE FROM user_uploads WHERE user_id = ?').run(user.id); } catch (_) {}
+    await seedDemo(app, user.id);
     return { ok: true };
   });
 
   r.post('/api/account/password', async ({ user, body, res, ip }) => {
     noDemo(user);
-    if (!limiter.hit(`pw:${user.id}`, 5, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
-    const cur = reload(user.id);
+    if (!(await limiter.hit(`pw:${user.id}`, 5, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+    const cur = await reload(user.id);
     if (!(await verifyPassword(String(body.current ?? ''), cur.pass_hash))) throw new HttpError(403, 'كلمة المرور الحالية غير صحيحة');
     if (cur.totp_enabled === 1 && cur.totp_secret_enc) {
       const check = await verifyCurrentTotpWithReplay(cur, body.totpCode || body.code || body.otp, { allowRecovery: false });
@@ -740,9 +740,9 @@ module.exports = (r, app) => {
       }
     }
     const hash = await hashPassword(password(body.next, cur.phone));
-    q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, user.id);
-    logAudit(user.id, 'security.password_change', 'user', user.id, { role: user.role }, ip);
-    session.issue(res, reload(user.id)); // تنتهي الجلسات الأخرى ونُبقي هذه
+    await q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, user.id);
+    await logAudit(user.id, 'security.password_change', 'user', user.id, { role: user.role }, ip);
+    session.issue(res, await reload(user.id)); // تنتهي الجلسات الأخرى ونُبقي هذه
     return { ok: true };
   });
 
@@ -754,8 +754,8 @@ module.exports = (r, app) => {
       throw new HttpError(403, 'تتم إدارة وحذف حسابات المشرفين عبر مالك المنصة فقط.', { code: 'STAFF_PROTECTED' });
     }
     if (!user.is_demo) {
-      if (!limiter.hit(`pw:${user.id}`, 5, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
-      const cur = reload(user.id);
+      if (!(await limiter.hit(`pw:${user.id}`, 5, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+      const cur = await reload(user.id);
       if (!(await verifyPassword(String(body.password ?? ''), cur.pass_hash))) throw new HttpError(403, 'كلمة المرور غير صحيحة');
       if (cur.totp_enabled && cur.totp_secret_enc) {
         const check = await verifyCurrentTotpWithReplay(cur, body.code || body.totpCode || body.otp, { allowRecovery: true });
@@ -764,27 +764,27 @@ module.exports = (r, app) => {
         }
       }
       const now = nowIso();
-      cleanupUploadFilesForUsers([user.id]);
-      const archivedCount = tx(() => {
-        const pays = q('SELECT * FROM plan_payments WHERE user_id = ?').all(user.id);
+      await cleanupUploadFilesForUsers([user.id]);
+      const archivedCount = await tx(async () => {
+        const pays = await q('SELECT * FROM plan_payments WHERE user_id = ?').all(user.id);
         for (const p of pays) {
-          q(`INSERT INTO anonymized_payments (receipt_no, tx_ref, plan, cycle, amount, discount, currency, method, status, paid_at, created_at, anonymized_at)
+          await q(`INSERT INTO anonymized_payments (receipt_no, tx_ref, plan, cycle, amount, discount, currency, method, status, paid_at, created_at, anonymized_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(p.receipt_no || null, p.tx_ref, p.plan, p.cycle, p.amount, p.discount || 0, p.currency || 'EGP', p.method, p.status, p.updated_at || p.created_at, p.created_at, now);
         }
-        logAudit(user.id, 'security.account_delete', 'user', user.id, {
+        await logAudit(user.id, 'security.account_delete', 'user', user.id, {
           storeName: user.store_name,
           email: user.email || '',
           anonymizedPayments: pays.length
         }, ip);
-        q('DELETE FROM users WHERE id = ?').run(user.id);
+        await q('DELETE FROM users WHERE id = ?').run(user.id);
         return pays.length;
       });
       session.clear(res);
       return { ok: true, anonymizedPayments: archivedCount };
     }
-    cleanupUploadFilesForUsers([user.id]);
-    q('DELETE FROM users WHERE id = ?').run(user.id); // تُحذف بيانات الحساب التجريبي تلقائيًا
+    await cleanupUploadFilesForUsers([user.id]);
+    await q('DELETE FROM users WHERE id = ?').run(user.id); // تُحذف بيانات الحساب التجريبي تلقائيًا
     session.clear(res);
     return { ok: true };
   });

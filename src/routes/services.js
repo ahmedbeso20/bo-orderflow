@@ -12,16 +12,16 @@ module.exports = (r, app) => {
   const noDemo = (u) => {
     if (u && u.is_demo) throw new HttpError(403, 'هذه الميزة متاحة للحسابات المسجّلة فقط', { code: 'DEMO_RESTRICTED' });
   };
-  const notifyOwners = (type, title, message, link) => {
+  const notifyOwners = async (type, title, message, link) => {
     try {
-      const owners = q("SELECT id FROM users WHERE role = 'owner' AND status = 'active'").all();
-      for (const owner of owners) notify(owner.id, type, title, message, link);
+      const owners = await q("SELECT id FROM users WHERE role = 'owner' AND status = 'active'").all();
+      for (const owner of owners) await notify(owner.id, type, title, message, link);
     } catch (_) {}
   };
 
   // حجز استشارة نمو أو طلب تفعيل خدمة من الصفحة العامة (بدون تسجيل دخول)
   r.post('/api/consultations', async ({ body, ip }) => {
-    if (!limiter.hit(`consult:${ip}`, 10, 600_000)) {
+    if (!(await limiter.hit(`consult:${ip}`, 10, 600_000))) {
       throw new HttpError(429, 'تم استلام عدة طلبات مؤخرًا، انتظر قليلًا قبل المحاولة مجددًا');
     }
     await verifyTurnstileToken(body.turnstileToken || body.captchaToken || body['cf-turnstile-response'], ip, cfg);
@@ -36,13 +36,13 @@ module.exports = (r, app) => {
 
     const refCode = genRef('OF-CON');
     const now = nowIso();
-    const info = q(`
+    const info = await q(`
       INSERT INTO service_requests
         (user_id, ref_code, service_key, service_title, name, phone, store_name, platforms, monthly_orders, notes, status, created_at)
       VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?)
     `).run(refCode, svc.key, svc.title, name, contactPhone, storeName, platforms, monthlyOrders, notes, now);
 
-    notifyOwners(
+    await notifyOwners(
       'info',
       `طلب استشارة جديد: ${svc.short} (${refCode})`,
       `من ${name}${storeName ? ` — ${storeName}` : ''} (${contactPhone})`,
@@ -51,13 +51,13 @@ module.exports = (r, app) => {
 
     return {
       ok: true,
-      request: q('SELECT * FROM service_requests WHERE id = ?').get(info.lastInsertRowid)
+      request: await q('SELECT * FROM service_requests WHERE id = ?').get(info.lastInsertRowid)
     };
   }, { auth: false });
 
   // قائمة طلبات خدمات الخبراء الخاصة بالتاجر المسجّل
-  r.get('/api/services/requests', ({ user }) => {
-    const requests = q('SELECT * FROM service_requests WHERE user_id = ? ORDER BY id DESC LIMIT 40').all(user.id);
+  r.get('/api/services/requests', async ({ user }) => {
+    const requests = await q('SELECT * FROM service_requests WHERE user_id = ? ORDER BY id DESC LIMIT 40').all(user.id);
     return {
       services: Object.values(EXPERT_SERVICES),
       requests
@@ -65,9 +65,9 @@ module.exports = (r, app) => {
   });
 
   // تقديم طلب خدمة إدارة حساب أو PPC أو A+ من داخل لوحة التحكم
-  r.post('/api/services/requests', ({ user, body }) => {
+  r.post('/api/services/requests', async ({ user, body }) => {
     noDemo(user);
-    if (!limiter.hit(`svc:${user.id}`, 12, 600_000)) {
+    if (!(await limiter.hit(`svc:${user.id}`, 12, 600_000))) {
       throw new HttpError(429, 'طلبات كثيرة، انتظر قليلًا قبل إرسال طلب جديد');
     }
     const serviceKey = oneOf(body.serviceKey, Object.keys(EXPERT_SERVICES), 'نوع الخدمة');
@@ -79,13 +79,13 @@ module.exports = (r, app) => {
 
     const refCode = genRef('OF-SRV');
     const now = nowIso();
-    const info = q(`
+    const info = await q(`
       INSERT INTO service_requests
         (user_id, ref_code, service_key, service_title, name, phone, store_name, platforms, monthly_orders, notes, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
     `).run(user.id, refCode, svc.key, svc.title, user.store_name, contactPhone, user.store_name, platforms, monthlyOrders, notes, now);
 
-    notify(
+    await notify(
       user.id,
       'success',
       `تم استلام طلب خدمة: ${svc.short} (${refCode})`,
@@ -95,7 +95,7 @@ module.exports = (r, app) => {
 
     return {
       ok: true,
-      request: q('SELECT * FROM service_requests WHERE id = ?').get(info.lastInsertRowid)
+      request: await q('SELECT * FROM service_requests WHERE id = ?').get(info.lastInsertRowid)
     };
   });
 };

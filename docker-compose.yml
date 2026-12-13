@@ -1,6 +1,11 @@
 services:
-  # Required in .env before running in production:
-  # DOMAIN=app.orderflow.eg (or localhost for local TLS)
+  # Required in .env before running in production (Hostinger VPS + Supabase):
+  # DOMAIN=app.yourdomain.com
+  # APP_URL=https://app.yourdomain.com
+  # ALLOWED_ORIGINS=https://app.yourdomain.com
+  # DATABASE_URL=postgresql://postgres.<ref>:<password>@aws-0-eu-central-1.pooler.supabase.com:6543/postgres
+  # SUPABASE_URL=https://<ref>.supabase.co
+  # SUPABASE_SERVICE_ROLE_KEY=<service_role_or_secret_key>
   # SESSION_SECRET (>= 32 chars), DATA_ENCRYPTION_KEY (>= 32 chars), OWNER_PASSWORD (>= 12 chars)
   caddy:
     image: caddy:2-alpine
@@ -38,6 +43,14 @@ services:
       DATA_DIR: /app/data
       DB_FILE: /app/data/omniarab.db
       DB_PATH: /app/data/omniarab.db
+      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_SSL: ${DATABASE_SSL:-}
+      PG_POOL_MAX: ${PG_POOL_MAX:-10}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      SUPABASE_STORAGE_BUCKET: ${SUPABASE_STORAGE_BUCKET:-product-images}
+      SUPABASE_BACKUP_BUCKET: ${SUPABASE_BACKUP_BUCKET:-orderflow-backups}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://localhost}
       APP_URL: ${APP_URL:-https://localhost}
       FRONTEND_ROUTING: ${FRONTEND_ROUTING:-path}
@@ -61,6 +74,10 @@ services:
     build:
       context: ./web
       dockerfile: Dockerfile
+      args:
+        API_ORIGIN: http://api:3000
+        APP_URL: ${APP_URL:-https://localhost}
+        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-${APP_URL:-https://localhost}}
     container_name: orderflow-web
     restart: unless-stopped
     depends_on:
@@ -71,6 +88,8 @@ services:
     environment:
       NODE_ENV: production
       API_ORIGIN: http://api:3000
+      APP_URL: ${APP_URL:-https://localhost}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-${APP_URL:-https://localhost}}
       ALLOW_IFRAME: ${ALLOW_IFRAME:-0}
     security_opt:
       - no-new-privileges:true

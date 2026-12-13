@@ -1149,7 +1149,16 @@ function backupDatabase(db, backupDir, keepCount = 7, opts = {}) {
   };
 }
 
-function openDb(file) {
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { openPgDb } = require('./db-pg');
+
+function openDb(file, opts = {}) {
+  const databaseUrl = String(opts.databaseUrl || '').trim();
+  const pgUrl = databaseUrl || (/^postgres(?:ql)?:\/\//i.test(String(file || '').trim()) ? String(file).trim() : '');
+  if (pgUrl) {
+    return openPgDb(pgUrl, opts);
+  }
+
   let db;
   try {
     db = initDb(file);
@@ -1174,22 +1183,80 @@ function openDb(file) {
   /** عبارة SQL مُجهَّزة ومخزّنة مؤقتًا */
   const q = (sql) => { let s = cache.get(sql); if (!s) cache.set(sql, (s = db.prepare(sql))); return s; };
 
-  let depth = 0;
-  /** ينفّذ fn داخل معاملة ذرّية متزامنة (كلها أو لا شيء) */
+  const txStorage = new AsyncLocalStorage();
+  let syncDepth = 0;
+  let savepointSeq = 0;
+  let txChain = Promise.resolve();
+  let asyncTxActive = false;
+
+  const runAsyncTx = (fn) => {
+    const runBody = async () => {
+      asyncTxActive = true;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const out = await txStorage.run({ active: true }, () => fn());
+        db.exec('COMMIT');
+        return out;
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch (_) {}
+        throw e;
+      } finally {
+        asyncTxActive = false;
+      }
+    };
+    const next = txChain.then(runBody, runBody);
+    txChain = next.catch(() => {});
+    return next;
+  };
+
+  /** ينفّذ fn داخل معاملة ذرّية (يدعم الدوال المتزامنة وغير المتزامنة async بأمان دون تداخل) */
   const tx = (fn) => {
-    if (depth) {
+    const ctx = txStorage.getStore();
+    if (ctx && ctx.active) {
+      const sp = `sp_${++savepointSeq}`;
+      db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const out = fn();
+        if (out && typeof out.then === 'function') {
+          return out.then(
+            (val) => { db.exec(`RELEASE SAVEPOINT ${sp}`); return val; },
+            (err) => { try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); } catch (_) {} throw err; }
+          );
+        }
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return out;
+      } catch (e) {
+        try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`); } catch (_) {}
+        throw e;
+      }
+    }
+    if (syncDepth) {
       const out = fn();
       if (out && typeof out.then === 'function') {
-        throw new TypeError('tx() لا يدعم الدوال غير المتزامنة (async/Promise)');
+        return out;
       }
       return out;
     }
+    if (asyncTxActive) {
+      return runAsyncTx(fn);
+    }
+    if (fn && fn.constructor && fn.constructor.name === 'AsyncFunction') {
+      return runAsyncTx(fn);
+    }
+
     db.exec('BEGIN IMMEDIATE');
-    depth = 1;
+    syncDepth = 1;
     try {
-      const out = fn();
+      const out = txStorage.run({ active: true }, () => fn());
       if (out && typeof out.then === 'function') {
-        throw new TypeError('tx() لا يدعم الدوال غير المتزامنة (async/Promise)');
+        syncDepth = 0;
+        asyncTxActive = true;
+        const p = out.then(
+          (val) => { db.exec('COMMIT'); asyncTxActive = false; return val; },
+          (err) => { try { db.exec('ROLLBACK'); } catch (_) {} asyncTxActive = false; throw err; }
+        );
+        txChain = p.catch(() => {});
+        return p;
       }
       db.exec('COMMIT');
       return out;
@@ -1197,11 +1264,20 @@ function openDb(file) {
       try { db.exec('ROLLBACK'); } catch (_) {}
       throw e;
     } finally {
-      depth = 0;
+      syncDepth = 0;
     }
   };
 
-  return { db, q, tx, close: () => db.close() };
+  return {
+    isPg: false,
+    dialect: 'sqlite',
+    db,
+    pool: null,
+    q,
+    tx,
+    ready: Promise.resolve(),
+    close: () => db.close()
+  };
 }
 
 module.exports = { openDb, backupDatabase, listBackups, encryptBackupFile, decryptBackupFile, uploadBackupToS3, testS3Connection };

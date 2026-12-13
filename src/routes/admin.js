@@ -10,7 +10,7 @@ module.exports = (r, app) => {
   const { q, tx, cipher, session, notify, logAudit, logPiiAccess, model } = app;
   const dec = (v) => (cipher ? cipher.decrypt(v) : String(v || ''));
 
-  const clientRowOf = (u) => ({
+  const clientRowOf = async (u) => ({
     id: u.id,
     storeName: u.store_name,
     phone: u.phone,
@@ -25,60 +25,61 @@ module.exports = (r, app) => {
     taxId: dec(u.tax_id),
     instaPayHandle: dec(u.instapay),
     isDemo: Boolean(u.is_demo),
-    productsCount: u.products_count ?? q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id).n,
-    approvedProductsCount: u.approved_products_count ?? q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id).n,
-    ordersCount: u.orders_count ?? q('SELECT COUNT(*) n FROM orders WHERE user_id = ?').get(u.id).n,
-    totalPaid: round2(u.total_paid ?? q("SELECT COALESCE(SUM(amount), 0) s FROM plan_payments WHERE user_id = ? AND status = 'paid'").get(u.id).s),
+    productsCount: u.products_count ?? (await q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id)).n,
+    approvedProductsCount: u.approved_products_count ?? (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id)).n,
+    ordersCount: u.orders_count ?? (await q('SELECT COUNT(*) n FROM orders WHERE user_id = ?').get(u.id)).n,
+    totalPaid: round2(u.total_paid ?? (await q("SELECT COALESCE(SUM(amount), 0) s FROM plan_payments WHERE user_id = ? AND status = 'paid'").get(u.id)).s),
     createdAt: u.created_at,
     lastSyncAt: u.last_sync_at || null
   });
 
-  const findClient = (id) => {
-    const u = q("SELECT * FROM users WHERE id = ? AND role = 'client'").get(Number(id) || 0);
+  const findClient = async (id) => {
+    const u = await q("SELECT * FROM users WHERE id = ? AND role = 'client'").get(Number(id) || 0);
     if (!u) throw new HttpError(404, 'العميل غير موجود');
     return u;
   };
 
   // 1. لوحة تحكم الإدارة والإحصاءات الشاملة
-  r.get('/api/admin/dashboard', () => {
-    const stats = q(`SELECT
-        COUNT(*) totalUsers,
-        COALESCE(SUM(role = 'client' AND is_demo = 0), 0) totalClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'pending'), 0) pendingClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'active'), 0) activeClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'rejected'), 0) rejectedClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'suspended'), 0) suspendedClients,
-        COALESCE(SUM(is_demo = 1), 0) demoUsers,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND plan = 'free'), 0) freeCount,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND plan = 'pro'), 0) proCount,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND plan = 'business'), 0) businessCount
+  r.get('/api/admin/dashboard', async () => {
+    const stats = await q(`SELECT
+        COUNT(*) AS "totalUsers",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 THEN 1 ELSE 0 END), 0) AS "totalClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'suspended' THEN 1 ELSE 0 END), 0) AS "suspendedClients",
+        COALESCE(SUM(CASE WHEN is_demo = 1 THEN 1 ELSE 0 END), 0) AS "demoUsers",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'free' THEN 1 ELSE 0 END), 0) AS "freeCount",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'pro' THEN 1 ELSE 0 END), 0) AS "proCount",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'business' THEN 1 ELSE 0 END), 0) AS "businessCount"
       FROM users`).get();
 
-    const prodStats = q(`SELECT
-        COUNT(*) totalProducts,
-        COALESCE(SUM(approval_status = 'pending'), 0) pendingProducts,
-        COALESCE(SUM(approval_status = 'approved'), 0) approvedProducts,
-        COALESCE(SUM(approval_status = 'rejected'), 0) rejectedProducts
+    const prodStats = await q(`SELECT
+        COUNT(*) AS "totalProducts",
+        COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingProducts",
+        COALESCE(SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END), 0) AS "approvedProducts",
+        COALESCE(SUM(CASE WHEN approval_status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedProducts"
       FROM products WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
 
-    const ordStats = q(`SELECT
-        COUNT(*) totalOrders,
-        COALESCE(SUM(approval_status = 'pending'), 0) pendingOrders,
-        COALESCE(SUM(approval_status = 'approved'), 0) approvedOrders,
-        COALESCE(SUM(approval_status = 'rejected'), 0) rejectedOrders,
-        COALESCE(SUM(CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total ELSE 0 END), 0) totalGmv
+    const ordStats = await q(`SELECT
+        COUNT(*) AS "totalOrders",
+        COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingOrders",
+        COALESCE(SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END), 0) AS "approvedOrders",
+        COALESCE(SUM(CASE WHEN approval_status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedOrders",
+        COALESCE(SUM(CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total ELSE 0 END), 0) AS "totalGmv"
       FROM orders WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
 
-    const payStats = q(`SELECT
-        COUNT(*) totalPayments,
-        COALESCE(SUM(status = 'paid'), 0) paidCount,
-        COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0) totalRevenue
+    const payStats = await q(`SELECT
+        COUNT(*) AS "totalPayments",
+        COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS "paidCount",
+        COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0) AS "totalRevenue"
       FROM plan_payments WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
 
-    const recentClients = q("SELECT * FROM users WHERE role = 'client' AND is_demo = 0 ORDER BY id DESC LIMIT 6").all().map(clientRowOf);
-    const recentAudit = q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
+    const recentClientRows = await q("SELECT * FROM users WHERE role = 'client' AND is_demo = 0 ORDER BY id DESC LIMIT 6").all();
+    const recentClients = await Promise.all(recentClientRows.map(clientRowOf));
+    const recentAudit = (await q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
       FROM audit_log a LEFT JOIN users u ON u.id = a.admin_id
-      ORDER BY a.id DESC LIMIT 10`).all().map(model.auditOf);
+      ORDER BY a.id DESC LIMIT 10`).all()).map(model.auditOf);
 
     const kpis = {
       totalClients: stats.totalClients,
@@ -94,7 +95,7 @@ module.exports = (r, app) => {
       approvedProducts: prodStats.approvedProducts,
       approvedOrders: ordStats.approvedOrders,
       totalProducts: prodStats.totalProducts,
-      totalOrders: prodStats.totalOrders,
+      totalOrders: ordStats.totalOrders,
       totalGmv: round2(ordStats.totalGmv),
       totalRevenue: round2(payStats.totalRevenue),
       totalSubscriptionsEGP: round2(payStats.totalRevenue),
@@ -115,7 +116,7 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   // 2. قائمة وبحث التجار/العملاء (لا تشمل المالك أو المشرفين أبدًا)
-  r.get('/api/admin/clients', ({ query }) => {
+  r.get('/api/admin/clients', async ({ query }) => {
     const where = ['u.is_demo = 0', "u.role = 'client'"];
     const args = [];
     if (query.status && ['pending', 'active', 'rejected', 'suspended'].includes(query.status)) {
@@ -139,11 +140,11 @@ module.exports = (r, app) => {
       }
     }
     const perPage = Math.min(100, Math.max(5, Number(query.limit) || 25));
-    const total = q(`SELECT COUNT(*) n FROM users u WHERE ${where.join(' AND ')}`).get(...args).n;
+    const total = (await q(`SELECT COUNT(*) n FROM users u WHERE ${where.join(' AND ')}`).get(...args)).n;
     const pages = Math.max(1, Math.ceil(total / perPage));
     const page = Math.min(pages, Math.max(1, Number(query.page) || 1));
 
-    const rows = q(`SELECT u.*,
+    const rows = await q(`SELECT u.*,
         (SELECT COUNT(*) FROM products p WHERE p.user_id = u.id) AS products_count,
         (SELECT COUNT(*) FROM products p WHERE p.user_id = u.id AND p.approval_status = 'approved') AS approved_products_count,
         (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS orders_count,
@@ -152,28 +153,28 @@ module.exports = (r, app) => {
       WHERE ${where.join(' AND ')}
       ORDER BY u.id DESC LIMIT ? OFFSET ?`).all(...args, perPage, (page - 1) * perPage);
 
-    return { clients: rows.map(clientRowOf), total, page, pages };
+    return { clients: await Promise.all(rows.map(clientRowOf)), total, page, pages };
   }, { owner: true });
 
   // 3. تفاصيل عميل محدد
-  r.get('/api/admin/clients/:id', ({ user, params, ip }) => {
-    const u = findClient(params.id);
-    const products = q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id).map(model.productOf);
-    const orders = q('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id).map(model.orderOf);
+  r.get('/api/admin/clients/:id', async ({ user, params, ip }) => {
+    const u = await findClient(params.id);
+    const products = (await q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id)).map(model.productOf);
+    const orders = (await q('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id)).map(model.orderOf);
     if (orders.length > 0 && logPiiAccess) {
-      logPiiAccess({ actorId: user.id, ownerUserId: u.id, action: 'owner_view_client_orders', targetType: 'order', count: orders.length, ip });
+      await logPiiAccess({ actorId: user.id, ownerUserId: u.id, action: 'owner_view_client_orders', targetType: 'order', count: orders.length, ip });
     }
-    const payments = model.paymentsOf(u.id);
-    const auditLogs = q(`SELECT a.*, adm.store_name AS admin_name, adm.phone AS admin_phone
+    const payments = await model.paymentsOf(u.id);
+    const auditLogs = (await q(`SELECT a.*, adm.store_name AS admin_name, adm.phone AS admin_phone
       FROM audit_log a LEFT JOIN users adm ON adm.id = a.admin_id
       WHERE a.target_type = 'user' AND a.target_id = ?
-      ORDER BY a.id DESC LIMIT 30`).all(u.id).map(model.auditOf);
+      ORDER BY a.id DESC LIMIT 30`).all(u.id)).map(model.auditOf);
 
     return {
-      client: clientRowOf(u),
+      client: await clientRowOf(u),
       settings: model.settingsOf(u),
-      plan: model.planOf(u),
-      counts: model.counts(u.id),
+      plan: await model.planOf(u),
+      counts: await model.counts(u.id),
       products,
       orders,
       payments,
@@ -182,78 +183,78 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   // 4. تعليق أو إعادة تفعيل حساب عميل
-  const setClientStatus = (adminUser, targetId, nextStatus, reason, ip) => {
-    const u = findClient(targetId);
+  const setClientStatus = async (adminUser, targetId, nextStatus, reason, ip) => {
+    const u = await findClient(targetId);
     if (u.id === adminUser.id) throw bad('لا يمكنك تعليق حسابك الشخصي');
     const st = oneOf(nextStatus, ['active', 'suspended', 'rejected', 'pending'], 'حالة الحساب');
     if (st === 'suspended' || st === 'rejected') {
-      q('UPDATE users SET status = ?, reject_reason = ?, token_ver = token_ver + 1, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
+      await q('UPDATE users SET status = ?, reject_reason = ?, token_ver = token_ver + 1, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
         .run(st, reason || '', adminUser.id, nowIso(), u.id);
     } else {
-      q('UPDATE users SET status = ?, reject_reason = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
+      await q('UPDATE users SET status = ?, reject_reason = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
         .run(st, '', adminUser.id, nowIso(), u.id);
     }
     const action = st === 'suspended' ? 'client.suspend' : st === 'rejected' ? 'client.reject' : 'client.reactivate';
-    logAudit(adminUser.id, action, 'user', u.id, { status: st, reason: reason || '', storeName: u.store_name }, ip);
-    notify(
+    await logAudit(adminUser.id, action, 'user', u.id, { status: st, reason: reason || '', storeName: u.store_name }, ip);
+    await notify(
       u.id,
       st === 'suspended' ? 'warning' : 'ok',
       st === 'suspended' ? 'تم تعليق الحساب مؤقتًا' : 'تمت إعادة تفعيل حسابك بنجاح ✓',
       reason || (st === 'suspended' ? 'تواصل مع الإدارة لمزيد من التفاصيل.' : 'يمكنك الآن متابعة إدارة متجرك بشكل طبيعي.')
     );
-    return clientRowOf(findClient(u.id));
+    return await clientRowOf(await findClient(u.id));
   };
 
-  r.post('/api/admin/clients/:id/status', ({ user, params, body, ip }) => {
-    const client = setClientStatus(user, params.id, body.status, body.reason, ip);
+  r.post('/api/admin/clients/:id/status', async ({ user, params, body, ip }) => {
+    const client = await setClientStatus(user, params.id, body.status, body.reason, ip);
     return { ok: true, client };
   }, { admin: true });
 
-  r.post('/api/admin/clients/:id/suspend', ({ user, params, body, ip }) => {
-    const client = setClientStatus(user, params.id, 'suspended', body.reason, ip);
+  r.post('/api/admin/clients/:id/suspend', async ({ user, params, body, ip }) => {
+    const client = await setClientStatus(user, params.id, 'suspended', body.reason, ip);
     return { ok: true, client };
   }, { admin: true });
 
-  r.post('/api/admin/clients/:id/reactivate', ({ user, params, body, ip }) => {
-    const client = setClientStatus(user, params.id, 'active', body.reason, ip);
+  r.post('/api/admin/clients/:id/reactivate', async ({ user, params, body, ip }) => {
+    const client = await setClientStatus(user, params.id, 'active', body.reason, ip);
     return { ok: true, client };
   }, { admin: true });
 
   // 5. تغيير باقة العميل من الإدارة
-  const updateClientPlan = ({ user, params, body, ip }) => {
-    const u = findClient(params.id);
+  const updateClientPlan = async ({ user, params, body, ip }) => {
+    const u = await findClient(params.id);
     const normalizedPlan = body.plan === 'ent' ? 'business' : body.plan;
     const targetPlan = PLANS[oneOf(normalizedPlan, Object.keys(PLANS), 'الباقة')];
     const cycle = body.cycle === 'yearly' ? 'yearly' : 'monthly';
     const expiresAt = targetPlan.id === 'free' ? null : new Date(Date.now() + (cycle === 'yearly' ? 365 : 30) * DAY_MS).toISOString();
     const prevPlan = u.plan;
-    q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ? WHERE id = ?').run(targetPlan.id, cycle, expiresAt, u.id);
-    logAudit(user.id, 'client.change_plan', 'user', u.id, { from: prevPlan, to: targetPlan.id, cycle, storeName: u.store_name }, ip);
-    notify(u.id, 'ok', `تم تحديث باقة متجرك إلى «${targetPlan.name}»`, `تم تفعيل ${targetPlan.name} (${cycle === 'yearly' ? 'سنوي' : 'شهري'}) بواسطة إدارة المنصة.`, '#/pay');
-    const fresh = findClient(u.id);
-    return { ok: true, client: clientRowOf(fresh), plan: model.planOf(fresh) };
+    await q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ? WHERE id = ?').run(targetPlan.id, cycle, expiresAt, u.id);
+    await logAudit(user.id, 'client.change_plan', 'user', u.id, { from: prevPlan, to: targetPlan.id, cycle, storeName: u.store_name }, ip);
+    await notify(u.id, 'ok', `تم تحديث باقة متجرك إلى «${targetPlan.name}»`, `تم تفعيل ${targetPlan.name} (${cycle === 'yearly' ? 'سنوي' : 'شهري'}) بواسطة إدارة المنصة.`, '#/pay');
+    const fresh = await findClient(u.id);
+    return { ok: true, client: await clientRowOf(fresh), plan: await model.planOf(fresh) };
   };
 
   r.post('/api/admin/clients/:id/plan', updateClientPlan, { admin: true });
   r.put('/api/admin/clients/:id/plan', updateClientPlan, { admin: true });
 
   // 6. معاينة حساب العميل بوضع القراءة فقط (Read-Only Impersonation — مسجّلة في سجل المراجعة)
-  r.post('/api/admin/clients/:id/impersonate', ({ user, params, ip }) => {
-    const u = findClient(params.id);
+  r.post('/api/admin/clients/:id/impersonate', async ({ user, params, ip }) => {
+    const u = await findClient(params.id);
     const token = session.issueImpersonation(user, u);
-    logAudit(user.id, 'client.impersonate', 'user', u.id, { storeName: u.store_name, phone: u.phone, readOnly: true }, ip);
+    await logAudit(user.id, 'client.impersonate', 'user', u.id, { storeName: u.store_name, phone: u.phone, readOnly: true }, ip);
     return {
       ok: true,
       token,
       impersonationToken: token,
       readOnly: true,
-      client: clientRowOf(u),
-      me: model.meOf({ ...u, _impersonatedBy: user.id, _readOnly: true })
+      client: await clientRowOf(u),
+      me: await model.meOf({ ...u, _impersonatedBy: user.id, _readOnly: true })
     };
   }, { admin: true });
 
   // 7. طابور الاعتمادات (المنتجات والطلبات)
-  r.get('/api/admin/approvals', ({ user, query, ip }) => {
+  r.get('/api/admin/approvals', async ({ user, query, ip }) => {
     const statusFilter = ['pending', 'approved', 'rejected', 'all'].includes(query.status) ? query.status : 'pending';
     const typeFilter = ['all', 'product', 'order'].includes(query.type) ? query.type : 'all';
     const search = String(query.q ?? '').trim().slice(0, 60);
@@ -273,9 +274,9 @@ module.exports = (r, app) => {
     let products = [];
     if (typeFilter === 'all' || typeFilter === 'product') {
       const pw = buildWhere('p', 'name');
-      products = q(`SELECT p.*, u.store_name, u.phone AS user_phone
+      products = (await q(`SELECT p.*, u.store_name, u.phone AS user_phone
         FROM products p JOIN users u ON u.id = p.user_id
-        WHERE ${pw.sql} ORDER BY p.id DESC LIMIT 100`).all(...pw.args).map((p) => ({
+        WHERE ${pw.sql} ORDER BY p.id DESC LIMIT 100`).all(...pw.args)).map((p) => ({
         ...model.productOf(p),
         userId: p.user_id,
         storeName: p.store_name,
@@ -286,9 +287,9 @@ module.exports = (r, app) => {
     let orders = [];
     if (typeFilter === 'all' || typeFilter === 'order') {
       const ow = buildWhere('o', 'customer');
-      orders = q(`SELECT o.*, u.store_name, u.phone AS user_phone
+      orders = (await q(`SELECT o.*, u.store_name, u.phone AS user_phone
         FROM orders o JOIN users u ON u.id = o.user_id
-        WHERE ${ow.sql} ORDER BY o.id DESC LIMIT 100`).all(...ow.args).map((o) => ({
+        WHERE ${ow.sql} ORDER BY o.id DESC LIMIT 100`).all(...ow.args)).map((o) => ({
         ...model.orderOf(o),
         userId: o.user_id,
         storeName: o.store_name,
@@ -296,11 +297,11 @@ module.exports = (r, app) => {
       }));
     }
     if (orders.length > 0 && logPiiAccess) {
-      logPiiAccess({ actorId: user.id, ownerUserId: null, action: 'owner_view_approvals_orders', targetType: 'order', count: orders.length, ip });
+      await logPiiAccess({ actorId: user.id, ownerUserId: null, action: 'owner_view_approvals_orders', targetType: 'order', count: orders.length, ip });
     }
 
-    const pendingProducts = q("SELECT COUNT(*) n FROM products p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0 AND p.approval_status = 'pending'").get().n;
-    const pendingOrders = q("SELECT COUNT(*) n FROM orders o JOIN users u ON u.id = o.user_id WHERE u.is_demo = 0 AND o.approval_status = 'pending'").get().n;
+    const pendingProducts = (await q("SELECT COUNT(*) n FROM products p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0 AND p.approval_status = 'pending'").get()).n;
+    const pendingOrders = (await q("SELECT COUNT(*) n FROM orders o JOIN users u ON u.id = o.user_id WHERE u.is_demo = 0 AND o.approval_status = 'pending'").get()).n;
 
     return {
       products,
@@ -314,69 +315,69 @@ module.exports = (r, app) => {
   }, { admin: true });
 
   // تنفيذ الاعتماد أو الرفض مع السبب والتوثيق في سجل المراجعة
-  function handleApprovalDecision({ adminUser, rawType, itemId, decision, reasonText, ip }) {
+  async function handleApprovalDecision({ adminUser, rawType, itemId, decision, reasonText, ip }) {
     const isProd = rawType === 'product' || rawType === 'products';
     const isOrd = rawType === 'order' || rawType === 'orders';
     if (!isProd && !isOrd) throw bad('نوع العنصر غير صالح (product أو order)');
     const id = integer(itemId, 'المعرّف', { min: 1 });
     const reason = decision === 'rejected' ? text(reasonText, 'سبب الرفض', { min: 2, max: 300 }) : '';
 
-    return tx(() => {
+    return await tx(async () => {
       if (isProd) {
-        const p = q('SELECT * FROM products WHERE id = ?').get(id);
+        const p = await q('SELECT * FROM products WHERE id = ?').get(id);
         if (!p) throw new HttpError(404, 'المنتج غير موجود');
-        q('UPDATE products SET approval_status = ?, reject_reason = ?, updated_at = ? WHERE id = ?')
+        await q('UPDATE products SET approval_status = ?, reject_reason = ?, updated_at = ? WHERE id = ?')
           .run(decision, reason, nowIso(), p.id);
         const action = decision === 'approved' ? 'product.approve' : 'product.reject';
-        logAudit(adminUser.id, action, 'product', p.id, { name: p.name, sku: p.sku, userId: p.user_id, reason }, ip);
-        notify(
+        await logAudit(adminUser.id, action, 'product', p.id, { name: p.name, sku: p.sku, userId: p.user_id, reason }, ip);
+        await notify(
           p.user_id,
           decision === 'approved' ? 'ok' : 'warning',
           decision === 'approved' ? `تم اعتماد منتجك «${p.name}» ✓` : `تم رفض منتجك «${p.name}»`,
           decision === 'approved' ? 'المنتج الآن نشط ويدخل ضمن المخزون المتزامن مع الأسواق.' : `سبب الرفض: ${reason}`,
           '#/prod'
         );
-        return { ok: true, type: 'product', item: model.productOf(q('SELECT * FROM products WHERE id = ?').get(p.id)) };
+        return { ok: true, type: 'product', item: model.productOf(await q('SELECT * FROM products WHERE id = ?').get(p.id)) };
       }
 
-      const o = q('SELECT * FROM orders WHERE id = ?').get(id);
+      const o = await q('SELECT * FROM orders WHERE id = ?').get(id);
       if (!o) throw new HttpError(404, 'الطلب غير موجود');
       const prevApproval = o.approval_status;
-      q('UPDATE orders SET approval_status = ?, reject_reason = ? WHERE id = ?')
+      await q('UPDATE orders SET approval_status = ?, reject_reason = ? WHERE id = ?')
         .run(decision, reason, o.id);
 
       // إذا رُفض الطلب وكان قد خُصم من المخزون، نُعيد الكميات ودُفعات FIFO للمنتجات
       if (decision === 'rejected' && prevApproval !== 'rejected' && o.status !== 3 && o.status !== 4) {
-        for (const it of q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id)) {
-          q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
+        for (const it of await q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id)) {
+          await q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
         }
-        try { restoreFifoBatches(q, { userId: o.user_id, orderId: o.id }); } catch (_) {}
+        try { await restoreFifoBatches(q, { userId: o.user_id, orderId: o.id }); } catch (_) {}
       } else if (decision === 'approved' && prevApproval === 'rejected' && o.status !== 3 && o.status !== 4) {
-        const ordItems = q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id);
+        const ordItems = await q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id);
         let costTotal = 0;
         for (const it of ordItems) {
-          q('UPDATE products SET stock = MAX(0, stock - ?), updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
+          await q('UPDATE products SET stock = CASE WHEN stock > ? THEN stock - ? ELSE 0 END, updated_at = ? WHERE id = ?').run(it.qty, it.qty, nowIso(), it.product_id);
           try {
-            const fifo = consumeFifoCost(q, { userId: o.user_id, productId: it.product_id, qty: it.qty, orderId: o.id });
+            const fifo = await consumeFifoCost(q, { userId: o.user_id, productId: it.product_id, qty: it.qty, orderId: o.id });
             costTotal += fifo.totalCost;
           } catch (_) {}
         }
         if (ordItems.length > 0 && costTotal > 0) {
-          q('UPDATE orders SET cost_total = ? WHERE id = ?').run(round2(costTotal), o.id);
+          await q('UPDATE orders SET cost_total = ? WHERE id = ?').run(round2(costTotal), o.id);
         }
       }
 
       const action = decision === 'approved' ? 'order.approve' : 'order.reject';
       const custPlain = model.dec(o.customer);
-      logAudit(adminUser.id, action, 'order', o.id, { no: o.no, userId: o.user_id, reason }, ip);
-      notify(
+      await logAudit(adminUser.id, action, 'order', o.id, { no: o.no, userId: o.user_id, reason }, ip);
+      await notify(
         o.user_id,
         decision === 'approved' ? 'ok' : 'warning',
         decision === 'approved' ? `تم اعتماد الطلب #${o.no} ✓` : `تم رفض الطلب #${o.no}`,
         decision === 'approved' ? `الطلب الخاص بالعميل ${custPlain} معتمد وجاهز للمزامنة والشحن.` : `سبب الرفض: ${reason}`,
         '#/ord'
       );
-      return { ok: true, type: 'order', item: model.orderOf(q('SELECT * FROM orders WHERE id = ?').get(o.id)) };
+      return { ok: true, type: 'order', item: model.orderOf(await q('SELECT * FROM orders WHERE id = ?').get(o.id)) };
     });
   }
 
@@ -399,7 +400,7 @@ module.exports = (r, app) => {
     handleApprovalDecision({ adminUser: user, rawType: 'order', itemId: params.id, decision: 'rejected', reasonText: body.reason, ip }), { admin: true });
 
   // 8. نظرة عامة على المدفوعات والاشتراكات
-  r.get('/api/admin/payments', ({ query }) => {
+  r.get('/api/admin/payments', async ({ query }) => {
     const where = ['u.is_demo = 0'];
     const args = [];
     if (query.status && ['paid', 'pending', 'failed', 'cancelled', 'review'].includes(query.status)) {
@@ -413,18 +414,18 @@ module.exports = (r, app) => {
       args.push(like, like, like, like);
     }
 
-    const payments = q(`SELECT p.*, u.store_name, u.phone AS user_phone
+    const payments = (await q(`SELECT p.*, u.store_name, u.phone AS user_phone
       FROM plan_payments p JOIN users u ON u.id = p.user_id
       WHERE ${where.join(' AND ')}
-      ORDER BY p.id DESC LIMIT 100`).all(...args).map(model.paymentOf);
+      ORDER BY p.id DESC LIMIT 100`).all(...args)).map(model.paymentOf);
 
-    const summary = q(`SELECT
-        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.amount ELSE 0 END), 0) totalPaid,
-        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.vat ELSE 0 END), 0) totalVat,
-        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.discount ELSE 0 END), 0) totalDiscount,
-        COALESCE(SUM(p.status = 'paid'), 0) countPaid,
-        COALESCE(SUM(p.status = 'pending'), 0) countPending,
-        COALESCE(SUM(p.status IN ('failed', 'cancelled', 'review')), 0) countFailed
+    const summary = await q(`SELECT
+        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.amount ELSE 0 END), 0) AS "totalPaid",
+        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.vat ELSE 0 END), 0) AS "totalVat",
+        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.discount ELSE 0 END), 0) AS "totalDiscount",
+        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN 1 ELSE 0 END), 0) AS "countPaid",
+        COALESCE(SUM(CASE WHEN p.status = 'pending' THEN 1 ELSE 0 END), 0) AS "countPending",
+        COALESCE(SUM(CASE WHEN p.status IN ('failed', 'cancelled', 'review') THEN 1 ELSE 0 END), 0) AS "countFailed"
       FROM plan_payments p JOIN users u ON u.id = p.user_id
       WHERE u.is_demo = 0`).get();
 
@@ -444,12 +445,12 @@ module.exports = (r, app) => {
   }, { admin: true });
 
   // 9. إدارة الكوبونات (CRUD كامل في قاعدة البيانات)
-  r.get('/api/admin/coupons', () => {
-    const coupons = q('SELECT * FROM coupons ORDER BY id DESC').all().map(model.couponOf);
+  r.get('/api/admin/coupons', async () => {
+    const coupons = (await q('SELECT * FROM coupons ORDER BY id DESC').all()).map(model.couponOf);
     return { coupons };
   }, { admin: true });
 
-  r.post('/api/admin/coupons', ({ user, body, ip }) => {
+  r.post('/api/admin/coupons', async ({ user, body, ip }) => {
     const code = latin(text(body.code, 'كود الكوبون', { min: 2, max: 30 })).toUpperCase().replace(/\s+/g, '');
     if (!/^[A-Z0-9_-]{2,30}$/.test(code)) throw bad('كود الكوبون يجب أن يتكون من حروف إنجليزية وأرقام فقط');
     const type = oneOf(body.type || 'pct', ['pct', 'fixed'], 'نوع الخصم');
@@ -463,18 +464,18 @@ module.exports = (r, app) => {
 
     let id;
     try {
-      id = Number(q('INSERT INTO coupons (code, type, value, desc, once_per_user, active, max_uses, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, nowIso()).lastInsertRowid);
+      id = Number((await q('INSERT INTO coupons (code, type, value, "desc", once_per_user, active, max_uses, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, nowIso())).lastInsertRowid);
     } catch (e) {
       if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
       throw e;
     }
-    logAudit(user.id, 'coupon.create', 'coupon', id, { code, type, value }, ip);
-    return { ok: true, coupon: model.couponOf(q('SELECT * FROM coupons WHERE id = ?').get(id)) };
+    await logAudit(user.id, 'coupon.create', 'coupon', id, { code, type, value }, ip);
+    return { ok: true, coupon: model.couponOf(await q('SELECT * FROM coupons WHERE id = ?').get(id)) };
   }, { admin: true });
 
-  r.put('/api/admin/coupons/:id', ({ user, params, body, ip }) => {
-    const cur = q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
+  r.put('/api/admin/coupons/:id', async ({ user, params, body, ip }) => {
+    const cur = await q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
     if (!cur) throw new HttpError(404, 'الكوبون غير موجود');
     const code = body.code !== undefined ? latin(text(body.code, 'كود الكوبون', { min: 2, max: 30 })).toUpperCase().replace(/\s+/g, '') : cur.code;
     if (!/^[A-Z0-9_-]{2,30}$/.test(code)) throw bad('كود الكوبون يجب أن يتكون من حروف إنجليزية وأرقام فقط');
@@ -488,26 +489,26 @@ module.exports = (r, app) => {
     const expiresAt = body.expiresAt !== undefined ? (body.expiresAt ? String(body.expiresAt).trim() : null) : cur.expires_at;
 
     try {
-      q('UPDATE coupons SET code = ?, type = ?, value = ?, desc = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
+      await q('UPDATE coupons SET code = ?, type = ?, value = ?, "desc" = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
         .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, cur.id);
     } catch (e) {
       if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
       throw e;
     }
-    logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code, type, value, active: Boolean(active) }, ip);
-    return { ok: true, coupon: model.couponOf(q('SELECT * FROM coupons WHERE id = ?').get(cur.id)) };
+    await logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code, type, value, active: Boolean(active) }, ip);
+    return { ok: true, coupon: model.couponOf(await q('SELECT * FROM coupons WHERE id = ?').get(cur.id)) };
   }, { admin: true });
 
-  r.delete('/api/admin/coupons/:id', ({ user, params, ip }) => {
-    const cur = q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
+  r.delete('/api/admin/coupons/:id', async ({ user, params, ip }) => {
+    const cur = await q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
     if (!cur) throw new HttpError(404, 'الكوبون غير موجود');
-    q('DELETE FROM coupons WHERE id = ?').run(cur.id);
-    logAudit(user.id, 'coupon.delete', 'coupon', cur.id, { code: cur.code }, ip);
+    await q('DELETE FROM coupons WHERE id = ?').run(cur.id);
+    await logAudit(user.id, 'coupon.delete', 'coupon', cur.id, { code: cur.code }, ip);
     return { ok: true };
   }, { admin: true });
 
   // 10. سجل المراجعة الإدارية (Audit Log)
-  const getAuditLogs = ({ query }) => {
+  const getAuditLogs = async ({ query }) => {
     const where = ['1 = 1'];
     const args = [];
     if (query.action) {
@@ -521,10 +522,10 @@ module.exports = (r, app) => {
       args.push(like, like, like);
     }
     const limit = Math.min(200, Math.max(10, Number(query.limit) || 100));
-    const logs = q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone
+    const logs = (await q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone
       FROM audit_log a LEFT JOIN users u ON u.id = a.admin_id
       WHERE ${where.join(' AND ')}
-      ORDER BY a.id DESC LIMIT ?`).all(...args, limit).map(model.auditOf);
+      ORDER BY a.id DESC LIMIT ?`).all(...args, limit)).map(model.auditOf);
     return { logs, items: logs };
   };
 

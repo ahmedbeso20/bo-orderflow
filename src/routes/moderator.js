@@ -23,38 +23,38 @@ module.exports = (r, app) => {
     createdAt: u.created_at
   });
 
-  const findClientOnly = (id) => {
-    const u = q("SELECT * FROM users WHERE id = ? AND role = 'client' AND is_demo = 0").get(Number(id) || 0);
+  const findClientOnly = async (id) => {
+    const u = await q("SELECT * FROM users WHERE id = ? AND role = 'client' AND is_demo = 0").get(Number(id) || 0);
     if (!u) throw new HttpError(404, 'طلب العميل غير موجود');
     assertNotOwnerTarget(u);
     return u;
   };
 
   // 1. لوحة المشرف: إحصاءات طلبات العملاء + صلاحياته المفعّلة + سجل قراراته الشخصية فقط
-  r.get('/api/moderator/dashboard', ({ user }) => {
+  r.get('/api/moderator/dashboard', async ({ user }) => {
     const perms = normalizePermissions(user.permissions);
-    const counts = q(`SELECT
-        COALESCE(SUM(status = 'pending'), 0) pendingClients,
-        COALESCE(SUM(status = 'active'), 0) activeClients,
-        COALESCE(SUM(status = 'rejected'), 0) rejectedClients,
-        COUNT(*) totalClients
+    const counts = await q(`SELECT
+        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
+        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
+        COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
+        COUNT(*) AS "totalClients"
       FROM users WHERE role = 'client' AND is_demo = 0`).get();
 
-    const myStats = q(`SELECT
-        COALESCE(SUM(action = 'client.approve'), 0) myApproved,
-        COALESCE(SUM(action = 'client.reject'), 0) myRejected
+    const myStats = await q(`SELECT
+        COALESCE(SUM(CASE WHEN action = 'client.approve' THEN 1 ELSE 0 END), 0) AS "myApproved",
+        COALESCE(SUM(CASE WHEN action = 'client.reject' THEN 1 ELSE 0 END), 0) AS "myRejected"
       FROM audit_log WHERE admin_id = ?`).get(user.id);
 
-    const myRecentActions = q(`SELECT a.*
+    const myRecentActions = (await q(`SELECT a.*
       FROM audit_log a
       WHERE a.admin_id = ?
-      ORDER BY a.id DESC LIMIT 10`).all(user.id).map(model.auditOf);
+      ORDER BY a.id DESC LIMIT 10`).all(user.id)).map(model.auditOf);
 
     const pendingProducts = perms.review_products_orders
-      ? q("SELECT COUNT(*) n FROM products p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0 AND p.approval_status = 'pending'").get().n
+      ? (await q("SELECT COUNT(*) n FROM products p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0 AND p.approval_status = 'pending'").get()).n
       : 0;
     const pendingOrders = perms.review_products_orders
-      ? q("SELECT COUNT(*) n FROM orders o JOIN users u ON u.id = o.user_id WHERE u.is_demo = 0 AND o.approval_status = 'pending'").get().n
+      ? (await q("SELECT COUNT(*) n FROM orders o JOIN users u ON u.id = o.user_id WHERE u.is_demo = 0 AND o.approval_status = 'pending'").get()).n
       : 0;
 
     return {
@@ -80,7 +80,7 @@ module.exports = (r, app) => {
   }, { moderator: true });
 
   // 2. جدول طلبات العملاء الجدد (Pending Accounts) مع البحث — مقتصر على طابور قيد المراجعة فقط ولا يعرض المالك أو المشرفين
-  r.get('/api/moderator/clients', ({ query }) => {
+  r.get('/api/moderator/clients', async ({ query }) => {
     const where = ["role = 'client'", 'is_demo = 0', "status = 'pending'"];
     const args = [];
     const search = String(query.q ?? '').trim().slice(0, 60);
@@ -90,14 +90,14 @@ module.exports = (r, app) => {
       args.push(like, like, like, like);
     }
 
-    const clients = q(`SELECT * FROM users WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT 100`)
-      .all(...args)
+    const clients = (await q(`SELECT * FROM users WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT 100`)
+      .all(...args))
       .map(pendingClientRowOf);
 
-    const counts = q(`SELECT
-        COALESCE(SUM(status = 'pending'), 0) pending,
-        COALESCE(SUM(status = 'active'), 0) active,
-        COALESCE(SUM(status = 'rejected'), 0) rejected
+    const counts = await q(`SELECT
+        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) pending,
+        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) active,
+        COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) rejected
       FROM users WHERE role = 'client' AND is_demo = 0`).get();
 
     return { clients, counts };
@@ -105,7 +105,7 @@ module.exports = (r, app) => {
 
   // 3. قبول حساب العميل (Approve) -> تحويل الحالة إلى active + توثيق في سجل المراقبة (لطلبات pending فقط)
   r.post('/api/moderator/clients/:id/approve', async ({ user, params, ip }) => {
-    const u = findClientOnly(params.id);
+    const u = await findClientOnly(params.id);
     if (u.status === 'suspended') {
       throw new HttpError(403, 'هذا الحساب موقوف بقرار من مالك المنصة، ولا يمكن تفعيله إلا عبر المالك.');
     }
@@ -113,18 +113,18 @@ module.exports = (r, app) => {
       throw new HttpError(409, 'يمكن اعتماد طلبات التسجيل قيد المراجعة فقط.', { code: 'INVALID_STATUS' });
     }
     const now = nowIso();
-    const upd = q("UPDATE users SET status = 'active', reject_reason = '', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'")
+    const upd = await q("UPDATE users SET status = 'active', reject_reason = '', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'")
       .run(user.id, now, u.id);
     if (upd.changes !== 1) {
       throw new HttpError(409, 'تغيّرت حالة هذا الطلب بالفعل، أعد تحميل القائمة.', { code: 'INVALID_STATUS' });
     }
-    logAudit(user.id, 'client.approve', 'user', u.id, {
+    await logAudit(user.id, 'client.approve', 'user', u.id, {
       storeName: u.store_name,
       fullName: u.full_name || u.store_name,
       email: u.email || '',
       phone: u.phone
     }, ip);
-    notify(
+    await notify(
       u.id,
       'ok',
       'تم تفعيل حسابك بنجاح ✓',
@@ -141,12 +141,12 @@ module.exports = (r, app) => {
         text: `مرحبًا ${u.store_name}، تمت الموافقة على حسابك في OrderFlow ويمكنك الآن تسجيل الدخول.`
       });
     }
-    return { ok: true, client: pendingClientRowOf(findClientOnly(u.id)) };
+    return { ok: true, client: pendingClientRowOf(await findClientOnly(u.id)) };
   }, { moderator: true, permission: 'approve_clients' });
 
   // 4. رفض حساب العميل (Reject) مع إمكانية إضافة سبب الرفض + توثيق في سجل المراقبة (لطلبات pending فقط)
   r.post('/api/moderator/clients/:id/reject', async ({ user, params, body, ip }) => {
-    const u = findClientOnly(params.id);
+    const u = await findClientOnly(params.id);
     if (u.status === 'suspended') {
       throw new HttpError(403, 'هذا الحساب موقوف بقرار من مالك المنصة.');
     }
@@ -155,12 +155,12 @@ module.exports = (r, app) => {
     }
     const reason = text(body.reason || '', 'سبب الرفض', { max: 300, optional: true });
     const now = nowIso();
-    const upd = q("UPDATE users SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, token_ver = token_ver + 1 WHERE id = ? AND status = 'pending'")
+    const upd = await q("UPDATE users SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, token_ver = token_ver + 1 WHERE id = ? AND status = 'pending'")
       .run(reason, user.id, now, u.id);
     if (upd.changes !== 1) {
       throw new HttpError(409, 'تغيّرت حالة هذا الطلب بالفعل، أعد تحميل القائمة.', { code: 'INVALID_STATUS' });
     }
-    logAudit(user.id, 'client.reject', 'user', u.id, {
+    await logAudit(user.id, 'client.reject', 'user', u.id, {
       storeName: u.store_name,
       fullName: u.full_name || u.store_name,
       email: u.email || '',
@@ -177,91 +177,91 @@ module.exports = (r, app) => {
         text: `مرحبًا ${u.store_name}، نعتذر لعدم قبول طلب تسجيلك حاليًا.${reason ? ` السبب: ${reason}` : ''}`
       });
     }
-    return { ok: true, client: pendingClientRowOf(findClientOnly(u.id)) };
+    return { ok: true, client: pendingClientRowOf(await findClientOnly(u.id)) };
   }, { moderator: true, permission: 'reject_clients' });
 
   // 5. مراجعة المنتجات والطلبات (متاحة فقط إذا فعّل المالك صلاحية review_products_orders للمشرف)
-  r.get('/api/moderator/approvals', ({ user, query, ip }) => {
+  r.get('/api/moderator/approvals', async ({ user, query, ip }) => {
     const statusFilter = ['pending', 'approved', 'rejected', 'all'].includes(query.status) ? query.status : 'pending';
     const whereSql = statusFilter === 'all'
       ? "u.role = 'client' AND u.is_demo = 0"
       : "u.role = 'client' AND u.is_demo = 0 AND x.approval_status = ?";
     const args = statusFilter === 'all' ? [] : [statusFilter];
-    const products = q(`SELECT x.*, u.store_name, u.phone AS user_phone
+    const products = (await q(`SELECT x.*, u.store_name, u.phone AS user_phone
       FROM products x JOIN users u ON u.id = x.user_id
-      WHERE ${whereSql} ORDER BY x.id DESC LIMIT 60`).all(...args).map((p) => ({
+      WHERE ${whereSql} ORDER BY x.id DESC LIMIT 60`).all(...args)).map((p) => ({
       ...model.productOf(p), userId: p.user_id, storeName: p.store_name, storePhone: p.user_phone
     }));
-    const orders = q(`SELECT x.*, u.store_name, u.phone AS user_phone
+    const orders = (await q(`SELECT x.*, u.store_name, u.phone AS user_phone
       FROM orders x JOIN users u ON u.id = x.user_id
-      WHERE ${whereSql} ORDER BY x.id DESC LIMIT 60`).all(...args).map((o) => ({
+      WHERE ${whereSql} ORDER BY x.id DESC LIMIT 60`).all(...args)).map((o) => ({
       ...model.orderOf(o), userId: o.user_id, storeName: o.store_name, storePhone: o.user_phone
     }));
     if (orders.length > 0 && logPiiAccess) {
-      logPiiAccess({ actorId: user.id, ownerUserId: null, action: 'moderator_view_approvals_orders', targetType: 'order', count: orders.length, ip });
+      await logPiiAccess({ actorId: user.id, ownerUserId: null, action: 'moderator_view_approvals_orders', targetType: 'order', count: orders.length, ip });
     }
     return { products, orders };
   }, { moderator: true, permission: 'review_products_orders' });
 
-  const handleModItemDecision = ({ modUser, rawType, itemId, decision, reasonText, ip }) => {
+  const handleModItemDecision = async ({ modUser, rawType, itemId, decision, reasonText, ip }) => {
     const isProd = rawType === 'product' || rawType === 'products';
     const isOrd = rawType === 'order' || rawType === 'orders';
     if (!isProd && !isOrd) throw bad('نوع العنصر غير صالح');
     const id = integer(itemId, 'المعرّف', { min: 1 });
     const reason = decision === 'rejected' ? text(reasonText, 'سبب الرفض', { min: 2, max: 300 }) : '';
 
-    return tx(() => {
+    return await tx(async () => {
       if (isProd) {
-        const p = q("SELECT p.* FROM products p JOIN users u ON u.id = p.user_id WHERE p.id = ? AND u.role = 'client' AND u.is_demo = 0").get(id);
+        const p = await q("SELECT p.* FROM products p JOIN users u ON u.id = p.user_id WHERE p.id = ? AND u.role = 'client' AND u.is_demo = 0").get(id);
         if (!p) throw new HttpError(404, 'المنتج غير موجود');
-        q('UPDATE products SET approval_status = ?, reject_reason = ?, updated_at = ? WHERE id = ?')
+        await q('UPDATE products SET approval_status = ?, reject_reason = ?, updated_at = ? WHERE id = ?')
           .run(decision, reason, nowIso(), p.id);
-        logAudit(modUser.id, decision === 'approved' ? 'product.approve' : 'product.reject', 'product', p.id, { name: p.name, sku: p.sku, userId: p.user_id, reason }, ip);
-        notify(
+        await logAudit(modUser.id, decision === 'approved' ? 'product.approve' : 'product.reject', 'product', p.id, { name: p.name, sku: p.sku, userId: p.user_id, reason }, ip);
+        await notify(
           p.user_id,
           decision === 'approved' ? 'ok' : 'warning',
           decision === 'approved' ? `تم اعتماد منتجك «${p.name}» ✓` : `تم رفض منتجك «${p.name}»`,
           decision === 'approved' ? 'المنتج الآن نشط ويدخل ضمن المخزون المتزامن مع الأسواق.' : `سبب الرفض: ${reason}`,
           '#/prod'
         );
-        return { ok: true, type: 'product', item: model.productOf(q('SELECT * FROM products WHERE id = ?').get(p.id)) };
+        return { ok: true, type: 'product', item: model.productOf(await q('SELECT * FROM products WHERE id = ?').get(p.id)) };
       }
-      const o = q("SELECT o.* FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ? AND u.role = 'client' AND u.is_demo = 0").get(id);
+      const o = await q("SELECT o.* FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ? AND u.role = 'client' AND u.is_demo = 0").get(id);
       if (!o) throw new HttpError(404, 'الطلب غير موجود');
       const prevApproval = o.approval_status;
-      q('UPDATE orders SET approval_status = ?, reject_reason = ? WHERE id = ?').run(decision, reason, o.id);
+      await q('UPDATE orders SET approval_status = ?, reject_reason = ? WHERE id = ?').run(decision, reason, o.id);
 
       // استعادة كميات المخزون ودُفعات FIFO تلقائيًا عند رفض الطلب (وخصمها مجددًا عند إعادة الاعتماد بعد الرفض)
       if (decision === 'rejected' && prevApproval !== 'rejected' && o.status !== 3 && o.status !== 4) {
-        for (const it of q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id)) {
-          q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
+        for (const it of await q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id)) {
+          await q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
         }
-        try { restoreFifoBatches(q, { userId: o.user_id, orderId: o.id }); } catch (_) {}
+        try { await restoreFifoBatches(q, { userId: o.user_id, orderId: o.id }); } catch (_) {}
       } else if (decision === 'approved' && prevApproval === 'rejected' && o.status !== 3 && o.status !== 4) {
-        const ordItems = q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id);
+        const ordItems = await q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(o.id);
         let costTotal = 0;
         for (const it of ordItems) {
-          q('UPDATE products SET stock = MAX(0, stock - ?), updated_at = ? WHERE id = ?').run(it.qty, nowIso(), it.product_id);
+          await q('UPDATE products SET stock = CASE WHEN stock > ? THEN stock - ? ELSE 0 END, updated_at = ? WHERE id = ?').run(it.qty, it.qty, nowIso(), it.product_id);
           try {
-            const fifo = consumeFifoCost(q, { userId: o.user_id, productId: it.product_id, qty: it.qty, orderId: o.id });
+            const fifo = await consumeFifoCost(q, { userId: o.user_id, productId: it.product_id, qty: it.qty, orderId: o.id });
             costTotal += fifo.totalCost;
           } catch (_) {}
         }
         if (ordItems.length > 0 && costTotal > 0) {
-          q('UPDATE orders SET cost_total = ? WHERE id = ?').run(Math.round(costTotal * 100) / 100, o.id);
+          await q('UPDATE orders SET cost_total = ? WHERE id = ?').run(Math.round(costTotal * 100) / 100, o.id);
         }
       }
 
       const custPlain = model.dec(o.customer);
-      logAudit(modUser.id, decision === 'approved' ? 'order.approve' : 'order.reject', 'order', o.id, { no: o.no, userId: o.user_id, reason }, ip);
-      notify(
+      await logAudit(modUser.id, decision === 'approved' ? 'order.approve' : 'order.reject', 'order', o.id, { no: o.no, userId: o.user_id, reason }, ip);
+      await notify(
         o.user_id,
         decision === 'approved' ? 'ok' : 'warning',
         decision === 'approved' ? `تم اعتماد الطلب #${o.no} ✓` : `تم رفض الطلب #${o.no}`,
         decision === 'approved' ? `الطلب الخاص بالعميل ${custPlain} معتمد وجاهز للمزامنة والشحن.` : `سبب الرفض: ${reason} — تم استرجاع كميات المخزون تلقائيًا.`,
         '#/ord'
       );
-      return { ok: true, type: 'order', item: model.orderOf(q('SELECT * FROM orders WHERE id = ?').get(o.id)) };
+      return { ok: true, type: 'order', item: model.orderOf(await q('SELECT * FROM orders WHERE id = ?').get(o.id)) };
     });
   };
 

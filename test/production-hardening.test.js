@@ -495,7 +495,7 @@ describe('٧. البريد الإلكتروني الحقيقي (HTTP API) وان
       s.app.q("UPDATE users SET plan = 'pro', plan_expires_at = ? WHERE id = ?").run(soon, uid2);
 
       // تشغيل purge() التلقائي
-      s.app.runPurge();
+      await s.app.runPurge();
       await new Promise((r) => setTimeout(r, 20));
 
       const u1 = s.app.q('SELECT * FROM users WHERE id = ?').get(uid1);
@@ -513,7 +513,7 @@ describe('٧. البريد الإلكتروني الحقيقي (HTTP API) وان
       // التحقق أيضًا من أن model.planOf يفرض التخفيض الفوري حتى قبل تشغيل purge
       s.app.q("UPDATE users SET plan = 'business', plan_expires_at = ? WHERE id = ?").run(past, uid1);
       const freshU1 = s.app.q('SELECT * FROM users WHERE id = ?').get(uid1);
-      const planInfo = s.app.model.planOf(freshU1);
+      const planInfo = await s.app.model.planOf(freshU1);
       assert.equal(planInfo.id, 'free');
     } finally {
       await s.cleanup();

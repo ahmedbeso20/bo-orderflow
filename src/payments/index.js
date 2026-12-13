@@ -66,17 +66,17 @@ function createPayments(app) {
     testCards: provider && provider.testCards ? provider.testCards : undefined
   });
 
-  const find = (txRef) => q('SELECT * FROM plan_payments WHERE tx_ref = ?').get(txRef);
+  const find = async (txRef) => q('SELECT * FROM plan_payments WHERE tx_ref = ?').get(txRef);
 
   /** نقطة التفعيل الوحيدة — آمنة للتكرار (idempotent) */
-  function settle(txRef, ev) {
-    return tx(() => {
-      const row = find(txRef);
+  async function settle(txRef, ev) {
+    return tx(async () => {
+      const row = await find(txRef);
       if (!row) throw new HttpError(404, 'العملية غير موجودة');
       const iso = new Date().toISOString();
 
       if (ev.eventId) {
-        const ins = q('INSERT OR IGNORE INTO payment_events (provider, event_id, tx_ref, created_at) VALUES (?,?,?,?)').run(row.provider, ev.eventId, txRef, iso);
+        const ins = await q('INSERT INTO payment_events (provider, event_id, tx_ref, created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING').run(row.provider, ev.eventId, txRef, iso);
         if (ins.changes === 0) return { row, changed: false, duplicate: true };
       }
       if (row.status !== 'pending') return { row, changed: false };
@@ -86,10 +86,10 @@ function createPayments(app) {
         const currencyOk = Boolean(ev.currency) && ev.currency === row.currency;
         if (!amountOk || !currencyOk) {
           // لا نفعّل الباقة عند أي تعارض — تُراجَع يدويًا وتُسجَّل في سجل المراقبة
-          q("UPDATE plan_payments SET status = 'review', provider_ref = COALESCE(NULLIF(?, ''), provider_ref), updated_at = ? WHERE id = ?").run(ev.providerRef || '', iso, row.id);
+          await q("UPDATE plan_payments SET status = 'review', provider_ref = COALESCE(NULLIF(?, ''), provider_ref), updated_at = ? WHERE id = ?").run(ev.providerRef || '', iso, row.id);
           pendingRedirectUrls.delete(txRef);
           if (typeof app.logAudit === 'function') {
-            app.logAudit(row.user_id, 'payment.amount_mismatch', 'payment', row.id, {
+            await app.logAudit(row.user_id, 'payment.amount_mismatch', 'payment', row.id, {
               txRef,
               expectedAmount: row.amount,
               receivedAmount: ev.amount,
@@ -98,31 +98,31 @@ function createPayments(app) {
             });
           }
           console.error(`[payments] تعارض مبلغ/عملة للعملية ${txRef}: المتوقع ${row.amount} ${row.currency} والمستلم ${ev.amount} ${ev.currency}`);
-          return { row: q('SELECT * FROM plan_payments WHERE id = ?').get(row.id), changed: true, mismatch: true };
+          return { row: await q('SELECT * FROM plan_payments WHERE id = ?').get(row.id), changed: true, mismatch: true };
         }
-        const user = q('SELECT * FROM users WHERE id = ?').get(row.user_id);
+        const user = await q('SELECT * FROM users WHERE id = ?').get(row.user_id);
         const days = row.cycle === 'yearly' ? 365 : 30;
         // التجديد المبكر يضيف على المدة المتبقية بدلًا من إهدارها
         const current = user.plan === row.plan && user.plan_expires_at ? Date.parse(user.plan_expires_at) : 0;
         const start = Math.max(Date.now(), current || 0);
         const startIso = new Date(start).toISOString();
         const endIso = new Date(start + days * DAY_MS).toISOString();
-        const nextReceiptNo = row.receipt_no || Number(q('SELECT COALESCE(MAX(receipt_no), 0) + 1 AS n FROM plan_payments').get().n);
-        q("UPDATE plan_payments SET status = 'paid', receipt_no = ?, provider_ref = COALESCE(NULLIF(?, ''), provider_ref), period_start = ?, period_end = ?, updated_at = ? WHERE id = ?")
+        const nextReceiptNo = row.receipt_no || Number((await q('SELECT COALESCE(MAX(receipt_no), 0) + 1 AS n FROM plan_payments').get()).n);
+        await q("UPDATE plan_payments SET status = 'paid', receipt_no = ?, provider_ref = COALESCE(NULLIF(?, ''), provider_ref), period_start = ?, period_end = ?, updated_at = ? WHERE id = ?")
           .run(nextReceiptNo, ev.providerRef || '', startIso, endIso, iso, row.id);
         const autoRenewVal = provider && provider.autoRenewSupported ? 1 : 0;
-        q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ?, default_pay_method = ?, auto_renew = ? WHERE id = ?')
+        await q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ?, default_pay_method = ?, auto_renew = ? WHERE id = ?')
           .run(row.plan, row.cycle, endIso, row.method, autoRenewVal, row.user_id);
         pendingRedirectUrls.delete(txRef);
       } else {
         const next = ev.status === 'cancelled' ? 'cancelled' : 'failed';
-        const upd = q("UPDATE plan_payments SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending'").run(next, iso, row.id);
+        const upd = await q("UPDATE plan_payments SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending'").run(next, iso, row.id);
         if (upd.changes > 0 && row.coupon) {
-          q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(row.coupon);
+          await q('UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END WHERE code = ?').run(row.coupon);
         }
         pendingRedirectUrls.delete(txRef);
       }
-      return { row: q('SELECT * FROM plan_payments WHERE id = ?').get(row.id), changed: true };
+      return { row: await q('SELECT * FROM plan_payments WHERE id = ?').get(row.id), changed: true };
     });
   }
 
@@ -140,23 +140,23 @@ function createPayments(app) {
     const days = cycle === 'yearly' ? 365 : 30;
 
     // معاملة ذرّية واحدة: فحص idempotency + إلغاء العمليات المعلّقة المنتهية + حجز الكوبون + إدراج العملية قبل أي اتصال شبكي
-    const init = tx(() => {
+    const init = await tx(async () => {
       if (idem) {
-        const existing = q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem);
+        const existing = await q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem);
         if (existing && (existing.status === 'pending' || existing.status === 'paid')) return { row: existing, reused: true, reservedCouponCode: '' };
         // محاولة فاشلة/ملغاة: تُفرَج عن المفتاح ليعاد استخدامه بمحاولة جديدة
-        if (existing) q('UPDATE plan_payments SET idem_key = NULL WHERE id = ?').run(existing.id);
+        if (existing) await q('UPDATE plan_payments SET idem_key = NULL WHERE id = ?').run(existing.id);
       }
 
       const staleCutoff = new Date(now - PENDING_TTL_MS).toISOString();
-      const staleRows = q("SELECT id, tx_ref, coupon FROM plan_payments WHERE user_id = ? AND status = 'pending' AND created_at < ?")
+      const staleRows = await q("SELECT id, tx_ref, coupon FROM plan_payments WHERE user_id = ? AND status = 'pending' AND created_at < ?")
         .all(user.id, staleCutoff);
       if (staleRows.length) {
-        q("UPDATE plan_payments SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status = 'pending' AND created_at < ?")
+        await q("UPDATE plan_payments SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status = 'pending' AND created_at < ?")
           .run(iso, user.id, staleCutoff);
         for (const sr of staleRows) {
           if (sr.coupon) {
-            q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(sr.coupon);
+            await q('UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END WHERE code = ?').run(sr.coupon);
           }
           pendingRedirectUrls.delete(sr.tx_ref);
         }
@@ -165,7 +165,7 @@ function createPayments(app) {
       let activeQuote = quote;
       let reservedCouponCode = '';
       if (typeof reserveCoupon === 'function') {
-        const resv = reserveCoupon();
+        const resv = await reserveCoupon();
         if (resv && resv.quote) activeQuote = resv.quote;
         if (resv && resv.reservedCode) reservedCouponCode = resv.reservedCode;
       }
@@ -173,17 +173,18 @@ function createPayments(app) {
       const txRef = `OF-PAY-${new Date(now).getUTCFullYear()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
       let rowId;
       try {
-        rowId = q(`INSERT INTO plan_payments (user_id, tx_ref, plan, cycle, method, amount, vat, discount, coupon, payer_info, status, period_start, period_end, created_at, provider, currency, idem_key, updated_at)
+        // Savepoint-protected insert so catching a duplicate idem_key does not abort the outer PostgreSQL transaction
+        rowId = await tx(async () => (await q(`INSERT INTO plan_payments (user_id, tx_ref, plan, cycle, method, amount, vat, discount, coupon, payer_info, status, period_start, period_end, created_at, provider, currency, idem_key, updated_at)
           VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`).run(
           user.id, txRef, target.id, cycle, method, activeQuote.total, activeQuote.vat, activeQuote.discount, activeQuote.coupon, checked.payerInfo || '',
           iso, new Date(now + days * DAY_MS).toISOString(), iso, provider.id, cfg.payments.currency, idem, iso
-        ).lastInsertRowid;
+        )).lastInsertRowid);
       } catch (e) {
         if (idem && /UNIQUE/i.test(String(e.message))) {
           if (reservedCouponCode) {
-            q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(reservedCouponCode);
+            await q('UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END WHERE code = ?').run(reservedCouponCode);
           }
-          return { row: q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem), reused: true, reservedCouponCode: '' };
+          return { row: await q('SELECT * FROM plan_payments WHERE user_id = ? AND idem_key = ?').get(user.id, idem), reused: true, reservedCouponCode: '' };
         }
         throw e;
       }
@@ -199,12 +200,12 @@ function createPayments(app) {
     }
 
     const { rowId, txRef, reservedCouponCode } = init;
-    const releaseCoupon = () => {
+    const releaseCoupon = async () => {
       if (!reservedCouponCode) return;
-      try { q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(reservedCouponCode); } catch (_) {}
+      try { await q('UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END WHERE code = ?').run(reservedCouponCode); } catch (_) {}
     };
 
-    const payment = q('SELECT * FROM plan_payments WHERE id = ?').get(rowId);
+    const payment = await q('SELECT * FROM plan_payments WHERE id = ?').get(rowId);
     let result;
     try {
       const returnUrl = cfg.frontendRouting === 'path'
@@ -216,29 +217,29 @@ function createPayments(app) {
         webhookUrl: `${baseUrl}/api/billing/webhook/${provider.id}`
       });
     } catch (e) {
-      q("UPDATE plan_payments SET status = 'failed', updated_at = ? WHERE id = ?").run(new Date().toISOString(), rowId);
-      releaseCoupon();
+      await q("UPDATE plan_payments SET status = 'failed', updated_at = ? WHERE id = ?").run(new Date().toISOString(), rowId);
+      await releaseCoupon();
       throw e;
     }
-    if (result.providerRef) q('UPDATE plan_payments SET provider_ref = ? WHERE id = ?').run(String(result.providerRef).slice(0, 120), rowId);
+    if (result.providerRef) await q('UPDATE plan_payments SET provider_ref = ? WHERE id = ?').run(String(result.providerRef).slice(0, 120), rowId);
 
     if (result.status === 'paid') {
-      settle(txRef, { status: 'paid', amount: payment.amount, currency: payment.currency, providerRef: result.providerRef });
+      await settle(txRef, { status: 'paid', amount: payment.amount, currency: payment.currency, providerRef: result.providerRef });
     } else if (result.status === 'failed') {
-      settle(txRef, { status: 'failed' });
+      await settle(txRef, { status: 'failed' });
       throw new HttpError(402, result.message || 'فشلت عملية الدفع، جرّب وسيلة أخرى.');
     } else if (result.redirectUrl) {
       cacheRedirectUrl(txRef, result.redirectUrl);
     }
-    return { row: q('SELECT * FROM plan_payments WHERE id = ?').get(rowId), redirectUrl: result.redirectUrl };
+    return { row: await q('SELECT * FROM plan_payments WHERE id = ?').get(rowId), redirectUrl: result.redirectUrl };
   }
 
   /** استقبال خطاف من البوابة: توقيع صحيح ← تسوية آمنة */
-  function handleWebhook(name, rawBody, headers) {
+  async function handleWebhook(name, rawBody, headers) {
     if (!provider || name !== provider.id) throw new HttpError(404, 'مزوّد غير معروف');
     const ev = provider.parseWebhook({ rawBody, headers });
     if (ev.status === 'ignore' || !ev.txRef) return { ok: true, ignored: true };
-    const out = settle(ev.txRef, ev);
+    const out = await settle(ev.txRef, ev);
     if (out.mismatch) {
       if (typeof app.sendSecurityAlert === 'function') {
         app.sendSecurityAlert({
@@ -256,14 +257,14 @@ function createPayments(app) {
   async function reconcilePendingPayments() {
     if (!provider || typeof provider.queryPaymentStatus !== 'function') return { checked: 0, settled: 0 };
     const cutoff = new Date(Date.now() - 30 * 60_000).toISOString();
-    const pending = q("SELECT * FROM plan_payments WHERE status = 'pending' AND provider = ? AND created_at < ? LIMIT 25")
+    const pending = await q("SELECT * FROM plan_payments WHERE status = 'pending' AND provider = ? AND created_at < ? LIMIT 25")
       .all(provider.id, cutoff);
     let settled = 0;
     for (const row of pending) {
       try {
         const res = await provider.queryPaymentStatus({ txRef: row.tx_ref, providerRef: row.provider_ref });
         if (res && (res.status === 'paid' || res.status === 'failed' || res.status === 'cancelled')) {
-          const out = settle(row.tx_ref, res);
+          const out = await settle(row.tx_ref, res);
           if (out.changed) settled++;
         }
       } catch (_) {}

@@ -22,7 +22,7 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
 
   let eventId = null;
   try {
-    const info = app.q(
+    const info = await app.q(
       'INSERT INTO security_events (severity, title, details, created_at) VALUES (?, ?, ?, ?)'
     ).run(sev, safeTitle, JSON.stringify(safeDetails), ts);
     eventId = Number(info.lastInsertRowid);
@@ -30,7 +30,7 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
     console.error('[alerts] failed to insert security_event:', err?.message || err);
   }
 
-  const owner = app.q("SELECT id, email, store_name, full_name FROM users WHERE role = 'owner' LIMIT 1").get();
+  const owner = await app.q("SELECT id, email, store_name, full_name FROM users WHERE role = 'owner' LIMIT 1").get();
   if (owner) {
     const notifType = SEVERITY_RANK[sev] >= 3 ? 'error' : 'warning';
     const summaryText = Object.entries(safeDetails)
@@ -38,7 +38,7 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
       .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
       .join(' · ');
     if (typeof app.notify === 'function') {
-      app.notify(owner.id, notifType, `تنبيه أمني (${sev}): ${safeTitle}`, summaryText || 'راجع صفحة الأمان في لوحة المالك.', '#/owner/security');
+      await app.notify(owner.id, notifType, `تنبيه أمني (${sev}): ${safeTitle}`, summaryText || 'راجع صفحة الأمان في لوحة المالك.', '#/owner/security');
     }
 
     if (SEVERITY_RANK[sev] >= SEVERITY_RANK.high && owner.email && app.mailer) {
@@ -82,27 +82,27 @@ async function sendSecurityAlert(app, { severity = 'medium', title = 'تنبيه
 }
 
 /** يتتبع آخر 10 عناوين IP لكل مالك ويرفع تنبيهًا عند تسجيل الدخول من IP جديد */
-function trackOwnerLoginIp(app, ownerUser, ip) {
+async function trackOwnerLoginIp(app, ownerUser, ip) {
   if (!ownerUser || ownerUser.role !== 'owner' || !ip) return { isNew: false };
   const cleanIp = String(ip).trim();
-  const existing = app.q('SELECT id FROM owner_login_ips WHERE user_id = ? AND ip = ?').get(ownerUser.id, cleanIp);
-  const countBefore = Number(app.q('SELECT COUNT(*) AS c FROM owner_login_ips WHERE user_id = ?').get(ownerUser.id)?.c || 0);
+  const existing = await app.q('SELECT id FROM owner_login_ips WHERE user_id = ? AND ip = ?').get(ownerUser.id, cleanIp);
+  const countBefore = Number((await app.q('SELECT COUNT(*) AS c FROM owner_login_ips WHERE user_id = ?').get(ownerUser.id))?.c || 0);
   const ts = nowIso();
 
   if (existing) {
-    app.q('UPDATE owner_login_ips SET last_seen_at = ? WHERE id = ?').run(ts, existing.id);
+    await app.q('UPDATE owner_login_ips SET last_seen_at = ? WHERE id = ?').run(ts, existing.id);
     return { isNew: false };
   }
 
-  app.q('INSERT INTO owner_login_ips (user_id, ip, last_seen_at) VALUES (?, ?, ?)').run(ownerUser.id, cleanIp, ts);
+  await app.q('INSERT INTO owner_login_ips (user_id, ip, last_seen_at) VALUES (?, ?, ?)').run(ownerUser.id, cleanIp, ts);
   // الاحتفاظ بآخر 10 عناوين IP فقط
-  app.q(`DELETE FROM owner_login_ips WHERE user_id = ? AND id NOT IN (
+  await app.q(`DELETE FROM owner_login_ips WHERE user_id = ? AND id NOT IN (
     SELECT id FROM owner_login_ips WHERE user_id = ? ORDER BY last_seen_at DESC LIMIT 10
   )`).run(ownerUser.id, ownerUser.id);
 
   // أول تسجيل دخول على الإطلاق يسجّل الـ IP كخط أساس؛ أي IP جديد بعد ذلك يرفع تنبيهًا
   if (countBefore > 0) {
-    sendSecurityAlert(app, {
+    await sendSecurityAlert(app, {
       severity: 'high',
       title: 'تسجيل دخول لحساب المالك من عنوان IP جديد',
       details: { ownerId: ownerUser.id, email: ownerUser.email || '', ip: cleanIp }

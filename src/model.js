@@ -28,18 +28,18 @@ function createModel(q, cipher = null, opts = {}) {
   };
 
   /** يتحقق من انتهاء صلاحية الباقة المدفوعة ويُخفض الحساب تلقائيًا إلى المجانية */
-  function enforcePlanExpiry(u) {
+  async function enforcePlanExpiry(u) {
     if (!u || !u.id || u.is_demo) return u;
     if (u.plan && u.plan !== 'free' && u.plan_expires_at && u.plan_expires_at <= nowIso()) {
       const prevPlan = u.plan;
       const expiredAt = u.plan_expires_at;
-      const res = q("UPDATE users SET plan = 'free', plan_cycle = 'monthly', plan_expires_at = NULL, plan_reminded_at = NULL WHERE id = ? AND plan <> 'free' AND plan_expires_at IS NOT NULL AND plan_expires_at <= ?")
+      const res = await q("UPDATE users SET plan = 'free', plan_cycle = 'monthly', plan_expires_at = NULL, plan_reminded_at = NULL WHERE id = ? AND plan <> 'free' AND plan_expires_at IS NOT NULL AND plan_expires_at <= ?")
         .run(u.id, nowIso());
       u.plan = 'free';
       u.plan_cycle = 'monthly';
       u.plan_expires_at = null;
       if (res.changes > 0 && onPlanExpired) {
-        try { onPlanExpired({ ...u, prevPlan, expiredAt }); } catch (_) {}
+        try { await onPlanExpired({ ...u, prevPlan, expiredAt }); } catch (_) {}
       }
     }
     return u;
@@ -49,7 +49,7 @@ function createModel(q, cipher = null, opts = {}) {
    * ينشئ أو يحدّث سجل العميل في جدول customers للطلب الجديد:
    * تُشفَّر حقول (name, phone, address) أثناء السكون وتُجرى المطابقة برقم الهاتف عبر الفهرس الأعمى phone_hash.
    */
-  function upsertCustomerForOrder({ userId, name, phone = '', gov = '', address = '', now = nowIso() }) {
+  async function upsertCustomerForOrder({ userId, name, phone = '', gov = '', address = '', now = nowIso() }) {
     const cleanPhone = String(phone || '').trim();
     const cleanName = String(name || '').trim() || 'عميل';
     const cleanGov = String(gov || '').trim();
@@ -58,13 +58,13 @@ function createModel(q, cipher = null, opts = {}) {
 
     let existing = null;
     if (pHash) {
-      existing = q('SELECT * FROM customers WHERE user_id = ? AND phone_hash = ?').get(userId, pHash);
+      existing = await q('SELECT * FROM customers WHERE user_id = ? AND phone_hash = ?').get(userId, pHash);
     } else {
       // عند غياب رقم الهاتف، نفحص عملاء التاجر بعد فك التشفير في الذاكرة لمطابقة الاسم بدقة
-      const candidates = q("SELECT * FROM customers WHERE user_id = ? AND (phone_hash = '' OR phone_hash IS NULL) ORDER BY id ASC LIMIT 1000").all(userId);
+      const candidates = await q("SELECT * FROM customers WHERE user_id = ? AND (phone_hash = '' OR phone_hash IS NULL) ORDER BY id ASC LIMIT 1000").all(userId);
       existing = candidates.find((c) => dec(c.name) === cleanName) || null;
       if (!existing) {
-        const recent = q('SELECT * FROM customers WHERE user_id = ? ORDER BY id DESC LIMIT 200').all(userId);
+        const recent = await q('SELECT * FROM customers WHERE user_id = ? ORDER BY id DESC LIMIT 200').all(userId);
         existing = recent.find((c) => dec(c.name) === cleanName) || null;
       }
     }
@@ -73,7 +73,7 @@ function createModel(q, cipher = null, opts = {}) {
       const nextNameEnc = cleanName ? enc(cleanName) : existing.name;
       const nextAddrEnc = cleanAddr ? enc(cleanAddr) : existing.address;
       const nextGov = cleanGov || existing.gov;
-      q(`UPDATE customers
+      await q(`UPDATE customers
          SET name = ?,
              gov = ?,
              address = ?,
@@ -84,7 +84,7 @@ function createModel(q, cipher = null, opts = {}) {
       return existing.id;
     }
 
-    const info = q(`INSERT INTO customers (user_id, name, phone, phone_hash, email, gov, address, notes, tags, created_at, updated_at)
+    const info = await q(`INSERT INTO customers (user_id, name, phone, phone_hash, email, gov, address, notes, tags, created_at, updated_at)
       VALUES (?, ?, ?, ?, '', ?, ?, '', '', ?, ?)`)
       .run(userId, enc(cleanName), enc(cleanPhone), pHash, cleanGov, enc(cleanAddr), now, now);
     return Number(info.lastInsertRowid);
@@ -181,8 +181,8 @@ function createModel(q, cipher = null, opts = {}) {
     };
   };
 
-  const meOf = (u) => {
-    enforcePlanExpiry(u);
+  const meOf = async (u) => {
+    await enforcePlanExpiry(u);
     const { normalizePermissions, ROLES } = require('./rbac');
     return {
       id: u.id,
@@ -228,19 +228,19 @@ function createModel(q, cipher = null, opts = {}) {
   });
 
   // العناصر المعتمدة فقط تُحتسب ضمن المخزون النشط وتنبيهاته والمزامنة
-  const counts = (uid) => ({
-    lowStock: q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved' AND stock <= 5").get(uid).n,
-    approvedStock: q("SELECT COALESCE(SUM(stock), 0) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(uid).n,
-    approvedProducts: q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(uid).n,
-    pendingOrders: q("SELECT COUNT(*) n FROM orders WHERE user_id = ? AND status = 0 AND approval_status != 'rejected'").get(uid).n,
-    unreadNotifications: q('SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(uid).n
+  const counts = async (uid) => ({
+    lowStock: (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved' AND stock <= 5").get(uid)).n,
+    approvedStock: (await q("SELECT COALESCE(SUM(stock), 0) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(uid)).n,
+    approvedProducts: (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(uid)).n,
+    pendingOrders: (await q("SELECT COUNT(*) n FROM orders WHERE user_id = ? AND status = 0 AND approval_status != 'rejected'").get(uid)).n,
+    unreadNotifications: (await q('SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(uid)).n
   });
 
-  const planOf = (u) => {
-    enforcePlanExpiry(u);
+  const planOf = async (u) => {
+    await enforcePlanExpiry(u);
     const p = PLANS[u.plan] || PLANS.free;
     const day = new Date().toISOString().slice(0, 10);
-    const aiUsedRow = q('SELECT n FROM ai_usage WHERE user_id = ? AND day = ?').get(u.id, day);
+    const aiUsedRow = await q('SELECT n FROM ai_usage WHERE user_id = ? AND day = ?').get(u.id, day);
     return {
       id: p.id,
       name: p.name,
@@ -255,8 +255,8 @@ function createModel(q, cipher = null, opts = {}) {
       autoRenew: u.auto_renew === undefined ? false : Boolean(u.auto_renew),
       autoRenewSupported: false,
       defaultPayMethod: u.default_pay_method || 'card',
-      used: q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id).n,
-      approvedUsed: q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id).n
+      used: (await q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id)).n,
+      approvedUsed: (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id)).n
     };
   };
 
@@ -328,13 +328,13 @@ function createModel(q, cipher = null, opts = {}) {
     createdAt: a.created_at
   });
 
-  const paymentsOf = (uid) => q('SELECT * FROM plan_payments WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(uid).map(paymentOf);
-  const meta = (u) => ({ counts: counts(u.id), plan: planOf(u) });
-  const productsOf = (uid) => q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC').all(uid).map(productOf);
+  const paymentsOf = async (uid) => (await q('SELECT * FROM plan_payments WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(uid)).map(paymentOf);
+  const meta = async (u) => ({ counts: await counts(u.id), plan: await planOf(u) });
+  const productsOf = async (uid) => (await q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC').all(uid)).map(productOf);
 
   /** أرصدة الدفع عند الاستلام لكل شركة شحن: محصّل (تم التسليم ولم يُسوَّ) / قيد التوصيل / رسوم */
-  function codBalances(uid) {
-    const rows = q(`SELECT courier,
+  async function codBalances(uid) {
+    const rows = await q(`SELECT courier,
         COALESCE(SUM(CASE WHEN status = 2 AND settled_at IS NULL THEN total END), 0) collected,
         COALESCE(SUM(CASE WHEN status = 2 AND settled_at IS NULL THEN ship_fee END), 0) fees,
         COALESCE(SUM(CASE WHEN status = 1 THEN total END), 0) pending

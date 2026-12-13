@@ -21,16 +21,16 @@ module.exports = (r, app) => {
   const dummyHash = hashPassword(crypto.randomBytes(12).toString('hex'));
   const otpKey = deriveSubkey(cfg.secret, 'phone-otp-hmac-v1', 32);
 
-  const cleanupUploadFilesForUsers = (userIds) => {
+  const cleanupUploadFilesForUsers = async (userIds) => {
     const ids = (Array.isArray(userIds) ? userIds : [userIds]).map(Number).filter((n) => Number.isInteger(n) && n > 0);
     if (!ids.length) return;
     if (typeof app.deleteUserUploadFiles === 'function') {
-      try { app.deleteUserUploadFiles(ids); return; } catch (_) {}
+      try { await app.deleteUserUploadFiles(ids); return; } catch (_) {}
     }
     try {
       const uploadsDir = path.resolve(cfg.uploadsDir);
       const phs = ids.map(() => '?').join(',');
-      const rows = q(`SELECT filename FROM user_uploads WHERE user_id IN (${phs})`).all(...ids);
+      const rows = await q(`SELECT filename FROM user_uploads WHERE user_id IN (${phs})`).all(...ids);
       for (const row of rows) {
         const name = String(row.filename || '');
         if (!/^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp|gif)$/i.test(name)) continue;
@@ -42,10 +42,10 @@ module.exports = (r, app) => {
     } catch (_) {}
   };
 
-  const notifyOwners = (type, title, message, link) => {
+  const notifyOwners = async (type, title, message, link) => {
     try {
-      const owners = q("SELECT id FROM users WHERE role = 'owner' AND status = 'active'").all();
-      for (const owner of owners) notify(owner.id, type, title, message, link);
+      const owners = await q("SELECT id FROM users WHERE role = 'owner' AND status = 'active'").all();
+      for (const owner of owners) await notify(owner.id, type, title, message, link);
     } catch (_) {}
   };
 
@@ -56,25 +56,25 @@ module.exports = (r, app) => {
     res.setHeader('Set-Cookie', Array.isArray(existing) ? [...existing, clearOauth] : [existing, clearOauth].filter(Boolean));
   };
 
-  const issueOneTimeToken = (userId, type, ttlMs, target = '') => {
+  const issueOneTimeToken = async (userId, type, ttlMs, target = '') => {
     const rawToken = crypto.randomBytes(24).toString('hex');
     const tokenHash = sha256(rawToken);
     const now = Date.now();
     const expiresAt = new Date(now + ttlMs).toISOString();
-    q('INSERT INTO auth_tokens (user_id, type, token_hash, target, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)')
+    await q('INSERT INTO auth_tokens (user_id, type, token_hash, target, attempts, expires_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)')
       .run(userId, type, tokenHash, target, expiresAt, new Date(now).toISOString());
     return { token: rawToken, expiresAt };
   };
 
-  const consumeOneTimeToken = (rawToken, type, validateFn = null) => {
+  const consumeOneTimeToken = async (rawToken, type, validateFn = null) => {
     const tokenStr = clean(rawToken);
     if (!tokenStr) throw bad('الرمز غير صالح أو منتهي الصلاحية');
-    const row = q('SELECT * FROM auth_tokens WHERE token_hash = ? AND type = ?').get(sha256(tokenStr), type);
+    const row = await q('SELECT * FROM auth_tokens WHERE token_hash = ? AND type = ?').get(sha256(tokenStr), type);
     if (!row || row.used_at || row.expires_at <= nowIso()) {
       throw bad('الرمز غير صالح أو منتهي الصلاحية');
     }
-    if (typeof validateFn === 'function') validateFn(row);
-    const upd = q('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), row.id);
+    if (typeof validateFn === 'function') await validateFn(row);
+    const upd = await q('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), row.id);
     if (upd.changes !== 1) throw bad('الرمز غير صالح أو منتهي الصلاحية');
     return row;
   };
@@ -83,10 +83,10 @@ module.exports = (r, app) => {
     if (!sms || !sms.configured) {
       throw new HttpError(503, 'خدمة الرسائل النصية (SMS) غير مفعّلة حاليًا.');
     }
-    if (!limiter.hit(`otp-cool:${phoneNum}`, 1, 60_000)) {
+    if (!(await limiter.hit(`otp-cool:${phoneNum}`, 1, 60_000))) {
       throw new HttpError(429, 'انتظر ٦٠ ثانية قبل طلب رمز تحقق جديد.', { code: 'OTP_COOLDOWN' });
     }
-    if (!limiter.hit(`otp-day:${phoneNum}`, 5, 86400_000)) {
+    if (!(await limiter.hit(`otp-day:${phoneNum}`, 5, 86400_000))) {
       throw new HttpError(429, 'تجاوزت الحد اليومي لرسائل التحقق (٥ رسائل يوميًا).', { code: 'OTP_DAILY_LIMIT' });
     }
     const code = String(crypto.randomInt(100000, 1000000));
@@ -96,9 +96,9 @@ module.exports = (r, app) => {
     const now = Date.now();
     const expiresAt = new Date(now + 10 * 60_000).toISOString();
     // إبطال الرموز السابقة غير المستخدمة لنفس الرقم
-    q("UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND type = 'phone_otp' AND target = ? AND used_at IS NULL")
+    await q("UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND type = 'phone_otp' AND target = ? AND used_at IS NULL")
       .run(new Date(now).toISOString(), userId, phoneNum);
-    const ins = q("INSERT INTO auth_tokens (user_id, type, token_hash, target, attempts, expires_at, created_at) VALUES (?, 'phone_otp', ?, ?, 0, ?, ?)")
+    const ins = await q("INSERT INTO auth_tokens (user_id, type, token_hash, target, attempts, expires_at, created_at) VALUES (?, 'phone_otp', ?, ?, 0, ?, ?)")
       .run(userId, tokenHash, phoneNum, expiresAt, new Date(now).toISOString());
 
     const msgText = `${purposeText}: ${code} (صالح لمدة ١٠ دقائق)`;
@@ -108,19 +108,19 @@ module.exports = (r, app) => {
       message: msgText
     });
     if (!sent || !sent.delivered) {
-      q('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso(), Number(ins.lastInsertRowid));
-      limiter.reset(`otp-cool:${phoneNum}`);
+      await q('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso(), Number(ins.lastInsertRowid));
+      await limiter.reset(`otp-cool:${phoneNum}`);
       throw new HttpError(502, sent?.error || 'تعذر إرسال رسالة التحقق SMS حاليًا');
     }
     return { code, expiresAt };
   };
 
-  const verifyPhoneOtp = (phoneNum, rawCode, expectedUserId = null, validateFn = null) => {
+  const verifyPhoneOtp = async (phoneNum, rawCode, expectedUserId = null, validateFn = null) => {
     const codeStr = latin(clean(rawCode)).replace(/\s+/g, '');
     if (!/^\d{6}$/.test(codeStr)) throw new HttpError(401, 'رمز التحقق يجب أن يتكون من ٦ أرقام');
     const row = expectedUserId
-      ? q("SELECT * FROM auth_tokens WHERE user_id = ? AND type = 'phone_otp' AND target = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1").get(expectedUserId, phoneNum)
-      : q("SELECT * FROM auth_tokens WHERE type = 'phone_otp' AND target = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1").get(phoneNum);
+      ? await q("SELECT * FROM auth_tokens WHERE user_id = ? AND type = 'phone_otp' AND target = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1").get(expectedUserId, phoneNum)
+      : await q("SELECT * FROM auth_tokens WHERE type = 'phone_otp' AND target = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1").get(phoneNum);
     if (!row || row.expires_at <= nowIso()) {
       throw new HttpError(401, 'رمز التحقق غير صالح أو منتهي الصلاحية');
     }
@@ -144,23 +144,23 @@ module.exports = (r, app) => {
     }
     if (!matched) {
       const nextAttempts = (row.attempts || 0) + 1;
-      q('UPDATE auth_tokens SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+      await q('UPDATE auth_tokens SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
       if (nextAttempts >= 5) {
-        q('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso(), row.id);
+        await q('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso(), row.id);
         throw new HttpError(429, 'تم إيقاف الرمز بعد ٥ محاولات خاطئة؛ اطلب رمزًا جديدًا.', { code: 'OTP_LOCKED' });
       }
       throw new HttpError(401, 'رمز التحقق غير صحيح');
     }
-    if (typeof validateFn === 'function') validateFn(row);
-    const upd = q('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), row.id);
+    if (typeof validateFn === 'function') await validateFn(row);
+    const upd = await q('UPDATE auth_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), row.id);
     if (upd.changes !== 1) throw new HttpError(401, 'رمز التحقق غير صالح أو منتهي الصلاحية');
     return row;
   };
 
   async function verify2faOrRecovery(u, rawInput, ip) {
     // حد أقصى ٥ محاولات فاشلة لكل مستخدم خلال ١٥ دقيقة — المحاولة السادسة تُرجع 429 وتطلق تنبيهًا أمنيًا
-    if (!limiter.hit(`2fa-user:${u.id}`, 5, 900_000)) {
-      try { logAudit(u.id, 'security.2fa_locked', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
+    if (!(await limiter.hit(`2fa-user:${u.id}`, 5, 900_000))) {
+      try { await logAudit(u.id, 'security.2fa_locked', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
       if (app.sendSecurityAlert) {
         await app.sendSecurityAlert({
           severity: 'high',
@@ -174,31 +174,31 @@ module.exports = (r, app) => {
     const secret = cipher.decrypt(u.totp_secret_enc);
     const step = verifyTotpCode(secret, rawInput);
     if (step) {
-      const upd = q('UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?').run(step, u.id, step);
+      const upd = await q('UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?').run(step, u.id, step);
       if (upd.changes !== 1) {
-        try { logAudit(u.id, 'security.2fa_replay', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
+        try { await logAudit(u.id, 'security.2fa_replay', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
         throw new HttpError(401, 'تم استخدام رمز المصادقة الثنائية هذا بالفعل؛ انتظر الرمز التالي.', { code: 'REPLAY_2FA' });
       }
-      limiter.reset(`2fa-user:${u.id}`);
+      await limiter.reset(`2fa-user:${u.id}`);
       return { ok: true, usedRecovery: false };
     }
 
     // التحقق من أكواد الاسترداد ذات الاستخدام الواحد (تحديث ذرّي لمنع إعادة التشغيل المتزامنة)
     const normalizedRecovery = normalizeRecoveryCode(rawInput);
     if (normalizedRecovery.length >= 8) {
-      const recoveryRows = q('SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').all(u.id);
+      const recoveryRows = await q('SELECT id, code_hash FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL').all(u.id);
       for (const rec of recoveryRows) {
         if (await verifyPassword(normalizedRecovery, rec.code_hash)) {
-          const upd = q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), rec.id);
+          const upd = await q('UPDATE totp_recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL').run(nowIso(), rec.id);
           if (upd.changes !== 1) continue;
-          limiter.reset(`2fa-user:${u.id}`);
-          try { logAudit(u.id, 'security.2fa_recovery_used', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
+          await limiter.reset(`2fa-user:${u.id}`);
+          try { await logAudit(u.id, 'security.2fa_recovery_used', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
           return { ok: true, usedRecovery: true };
         }
       }
     }
 
-    try { logAudit(u.id, 'security.2fa_failed', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
+    try { await logAudit(u.id, 'security.2fa_failed', 'auth', u.id, { role: u.role }, ip); } catch (_) {}
     throw new HttpError(401, 'رمز المصادقة الثنائية أو كود الاسترداد غير صحيح أو منتهي الصلاحية', { code: 'INVALID_2FA' });
   }
 
@@ -208,8 +208,8 @@ module.exports = (r, app) => {
   app.verifyPhoneOtp = verifyPhoneOtp;
 
   // إعدادات المصادقة العامة للواجهة
-  r.get('/api/auth/config', () => {
-    const plat = getPlatformSettings();
+  r.get('/api/auth/config', async () => {
+    const plat = await getPlatformSettings();
     return {
       smsEnabled: Boolean(sms && sms.configured),
       requireEmailVerification: plat.require_email_verification === '1',
@@ -221,16 +221,16 @@ module.exports = (r, app) => {
   }, { auth: false });
 
   // فحص صامت لحالة الجلسة عبر كوكي HttpOnly بدون أخطاء 401 في الصفحات العامة
-  r.get('/api/auth/session', ({ req }) => {
-    const uid = session.read(req);
+  r.get('/api/auth/session', async ({ req }) => {
+    const uid = await session.read(req);
     return { authenticated: Boolean(uid), setup2faRequired: Boolean(uid && uid._setup2fa) };
   }, { auth: false });
 
   // تسجيل حساب عميل جديد — يُحفظ تلقائيًا بحالة قيد المراجعة (pending) ولا يُمنح جلسة دخول حتى تتم الموافقة
   r.post('/api/auth/register', async ({ body, res, ip }) => {
-    if (!limiter.hit(`reg:${ip}`, 15, 3600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول لاحقًا');
+    if (!(await limiter.hit(`reg:${ip}`, 15, 3600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول لاحقًا');
     await verifyTurnstileToken(body.turnstileToken || body.captchaToken || body['cf-turnstile-response'], ip, cfg);
-    const platSettings = getPlatformSettings();
+    const platSettings = await getPlatformSettings();
     if (platSettings.registration_open === '0') {
       throw new HttpError(403, 'التسجيل الجديد متوقف مؤقتًا من قِبل إدارة المنصة.');
     }
@@ -248,8 +248,8 @@ module.exports = (r, app) => {
       throw bad('البريد الإلكتروني مطلوب لإتمام التسجيل وتأكيد الحساب');
     }
 
-    if (q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مسجّل بالفعل، جرّب تسجيل الدخول');
-    if (mail && q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مسجّل بالفعل');
+    if (await q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مسجّل بالفعل، جرّب تسجيل الدخول');
+    if (mail && (await q('SELECT 1 FROM users WHERE email = ?').get(mail))) throw new HttpError(409, 'البريد الإلكتروني مسجّل بالفعل');
 
     const requireApproval = platSettings.require_client_approval !== '0';
     const initialStatus = requireApproval ? 'pending' : 'active';
@@ -257,16 +257,16 @@ module.exports = (r, app) => {
     const now = nowIso();
     let id;
     try {
-      id = Number(q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, terms_accepted_at, terms_version, created_at)
+      id = Number((await q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, terms_accepted_at, terms_version, created_at)
         VALUES (?, ?, ?, ?, ?, 'client', ?, ?, ?, ?)`)
-        .run(ph, mail, hash, store, fullName, initialStatus, now, TERMS_VERSION, now).lastInsertRowid);
+        .run(ph, mail, hash, store, fullName, initialStatus, now, TERMS_VERSION, now)).lastInsertRowid);
     } catch (e) {
-      if (/UNIQUE/.test(e.message)) throw new HttpError(409, 'الحساب مسجّل بالفعل');
+      if (/UNIQUE/i.test(String(e?.message || '')) || e?.code === '23505') throw new HttpError(409, 'الحساب مسجّل بالفعل');
       throw e;
     }
 
     if (mail) {
-      const { token } = issueOneTimeToken(id, 'verify_email', 24 * 3600_000, mail);
+      const { token } = await issueOneTimeToken(id, 'verify_email', 24 * 3600_000, mail);
       await mailer.send({
         to: mail,
         subject: 'تأكيد البريد الإلكتروني — OrderFlow',
@@ -277,10 +277,10 @@ module.exports = (r, app) => {
       });
     }
 
-    const user = q('SELECT * FROM users WHERE id = ?').get(id);
+    const user = await q('SELECT * FROM users WHERE id = ?').get(id);
 
     if (initialStatus === 'pending') {
-      notify(id, 'info', 'طلب تسجيلك قيد المراجعة', 'شكرًا لتسجيلك في OrderFlow. سيقوم فريق الإشراف بمراجعة حسابك وتفعيله قريبًا.', '#/');
+      await notify(id, 'info', 'طلب تسجيلك قيد المراجعة', 'شكرًا لتسجيلك في OrderFlow. سيقوم فريق الإشراف بمراجعة حسابك وتفعيله قريبًا.', '#/');
       return {
         ok: true,
         pending: true,
@@ -290,9 +290,9 @@ module.exports = (r, app) => {
       };
     }
 
-    notify(id, 'info', 'مرحبًا بك في OrderFlow!', 'ابدأ بإضافة منتجاتك الأولى وسيتم مراجعتها واعتمادها للمزامنة مع الأسواق.', '#/prod');
+    await notify(id, 'info', 'مرحبًا بك في OrderFlow!', 'ابدأ بإضافة منتجاتك الأولى وسيتم مراجعتها واعتمادها للمزامنة مع الأسواق.', '#/prod');
     session.issue(res, user);
-    return { ok: true, pending: false, status: 'active', me: model.meOf(user), redirectTo: getLoginRedirect(user) };
+    return { ok: true, pending: false, status: 'active', me: await model.meOf(user), redirectTo: getLoginRedirect(user) };
   }, { auth: false });
 
   // تسجيل الدخول الموحّد لجميع الأدوار (Owner / Moderator / Client) مع توجيه تلقائي وحماية من التخمين
@@ -306,17 +306,17 @@ module.exports = (r, app) => {
 
     // حماية مزدوجة: حد صارم لكل (IP + حساب) لمنع قفل الحساب بهجوم DoS + سقف أوسع للحساب
     if (
-      !limiter.hit(`login-ip:${ip}`, 25, 600_000) ||
-      !limiter.hit(`login-ip-id:${ip}:${ident}`, 5, 900_000) ||
-      !limiter.hit(`login-id:${ident}`, 20, 900_000)
+      !(await limiter.hit(`login-ip:${ip}`, 25, 600_000)) ||
+      !(await limiter.hit(`login-ip-id:${ip}:${ident}`, 5, 900_000)) ||
+      !(await limiter.hit(`login-id:${ident}`, 20, 900_000))
     ) {
-      try { logAudit(null, 'security.login_rate_limited', 'auth', null, { ident: String(ident).slice(0, 60) }, ip); } catch (_) {}
+      try { await logAudit(null, 'security.login_rate_limited', 'auth', null, { ident: String(ident).slice(0, 60) }, ip); } catch (_) {}
       throw new HttpError(429, 'تم تجاوز الحد الأقصى لمحاولات تسجيل الدخول الفاشلة. انتظر ١٥ دقيقة ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
     }
 
     // التحقق عبر Cloudflare Turnstile عند تمرير التوكن أو بعد فشل محاولتين لنفس (IP + حساب)
     const loginCaptchaTok = body.turnstileToken || body.captchaToken || body['cf-turnstile-response'];
-    const failRow = q('SELECT n, reset_at FROM rate_limits WHERE key = ?').get(`login-fail:${ip}:${ident}`);
+    const failRow = await q('SELECT n, reset_at FROM rate_limits WHERE key = ?').get(`login-fail:${ip}:${ident}`);
     const priorFails = (failRow && Number(failRow.reset_at) > Date.now()) ? Number(failRow.n || 0) : 0;
     if (cfg.turnstileSecretKey && (loginCaptchaTok || priorFails >= 2)) {
       if (!loginCaptchaTok) {
@@ -332,12 +332,12 @@ module.exports = (r, app) => {
       }
     }
 
-    const u = q(`SELECT * FROM users WHERE ${byMail ? 'email' : 'phone'} = ? AND is_demo = 0`).get(ident);
+    const u = await q(`SELECT * FROM users WHERE ${byMail ? 'email' : 'phone'} = ? AND is_demo = 0`).get(ident);
     const ok = await verifyPassword(pw, u ? u.pass_hash : await dummyHash);
     if (!u || !ok) {
-      limiter.hit(`login-fail:${ip}:${ident}`, 100, 900_000);
+      await limiter.hit(`login-fail:${ip}:${ident}`, 100, 900_000);
       // تنبيه أمني عند تجاوز ٢٠ محاولة فاشلة لحساب أو ١٠٠ من نفس الـ IP خلال ساعة
-      if (!limiter.hit(`alert-fail-id:${ident}`, 20, 3600_000) && limiter.hit(`alert-sent-id:${ident}`, 1, 3600_000)) {
+      if (!(await limiter.hit(`alert-fail-id:${ident}`, 20, 3600_000)) && (await limiter.hit(`alert-sent-id:${ident}`, 1, 3600_000))) {
         if (app.sendSecurityAlert) {
           await app.sendSecurityAlert({
             severity: 'high',
@@ -346,7 +346,7 @@ module.exports = (r, app) => {
           });
         }
       }
-      if (!limiter.hit(`alert-fail-ip:${ip}`, 100, 3600_000) && limiter.hit(`alert-sent-ip:${ip}`, 1, 3600_000)) {
+      if (!(await limiter.hit(`alert-fail-ip:${ip}`, 100, 3600_000)) && (await limiter.hit(`alert-sent-ip:${ip}`, 1, 3600_000))) {
         if (app.sendSecurityAlert) {
           await app.sendSecurityAlert({
             severity: 'high',
@@ -371,21 +371,21 @@ module.exports = (r, app) => {
     if (needsPasswordRehash(u.pass_hash)) {
       try {
         const upgraded = await hashPassword(pw);
-        q('UPDATE users SET pass_hash = ? WHERE id = ?').run(upgraded, u.id);
+        await q('UPDATE users SET pass_hash = ? WHERE id = ?').run(upgraded, u.id);
         u.pass_hash = upgraded;
       } catch (_) {}
     }
 
     // المصادقة الثنائية إلزامية للمالك والمشرفين: إذا لم تكن مفعّلة نُصدر جلسة إعداد مقيدة
     if ((u.role === 'owner' || u.role === 'moderator') && u.totp_enabled !== 1) {
-      limiter.reset(`login-ip-id:${ip}:${ident}`);
-      limiter.reset(`login-fail:${ip}:${ident}`);
-      limiter.reset(`login-id:${ident}`);
+      await limiter.reset(`login-ip-id:${ip}:${ident}`);
+      await limiter.reset(`login-fail:${ip}:${ident}`);
+      await limiter.reset(`login-id:${ident}`);
       session.issue(res, u, { setup2fa: true });
       return {
         ok: true,
         setup2faRequired: true,
-        me: model.meOf({ ...u, _setup2fa: true }),
+        me: await model.meOf({ ...u, _setup2fa: true }),
         redirectTo: '#/setup-2fa',
         message: 'المصادقة الثنائية (2FA) إلزامية لحسابك. يرجى تفعيلها الآن قبل متابعة العمل.'
       };
@@ -407,26 +407,26 @@ module.exports = (r, app) => {
       await verify2faOrRecovery(u, otpInput, ip);
     }
 
-    limiter.reset(`login-ip-id:${ip}:${ident}`);
-    limiter.reset(`login-fail:${ip}:${ident}`);
-    limiter.reset(`login-id:${ident}`);
+    await limiter.reset(`login-ip-id:${ip}:${ident}`);
+    await limiter.reset(`login-fail:${ip}:${ident}`);
+    await limiter.reset(`login-id:${ident}`);
     session.issue(res, u);
     if (u.role === 'owner' && app.trackOwnerLoginIp) {
       await app.trackOwnerLoginIp(u, ip);
     }
-    return { ok: true, me: model.meOf(u), redirectTo: getLoginRedirect(u) };
+    return { ok: true, me: await model.meOf(u), redirectTo: getLoginRedirect(u) };
   }, { auth: false });
 
   // استكمال تسجيل الدخول عبر رمز المصادقة الثنائية (TOTP 2FA أو كود استرداد)
   r.post('/api/auth/login/2fa', async ({ body, res, ip }) => {
-    if (!limiter.hit(`login-2fa:${ip}`, 20, 600_000)) {
+    if (!(await limiter.hit(`login-2fa:${ip}`, 20, 600_000))) {
       throw new HttpError(429, 'محاولات كثيرة للتحقق الثنائي، انتظر قليلًا ثم حاول مجددًا', { code: 'RATE_LIMITED' });
     }
     const challengeToken = clean(body.challengeToken);
     const code = clean(body.code || body.totpCode || body.otp || '');
     if (!challengeToken || !code) throw bad('أدخل رمز المصادقة الثنائية لإتمام تسجيل الدخول');
 
-    const u = session.verify2faChallenge(challengeToken);
+    const u = await session.verify2faChallenge(challengeToken);
     if (!u) {
       throw new HttpError(401, 'انتهت صلاحية جلسة التحقق الثنائي، سجّل الدخول مجددًا', { code: 'EXPIRED_2FA_CHALLENGE' });
     }
@@ -443,19 +443,19 @@ module.exports = (r, app) => {
     if (u.role === 'owner' && app.trackOwnerLoginIp) {
       await app.trackOwnerLoginIp(u, ip);
     }
-    return { ok: true, me: model.meOf(u), redirectTo: getLoginRedirect(u) };
+    return { ok: true, me: await model.meOf(u), redirectTo: getLoginRedirect(u) };
   }, { auth: false });
 
   // فحص فوري لصلاحية الجلسة — يكتشف الإبطال الفوري لحظة إيقاف أو حذف المشرف
-  r.get('/api/auth/session-check', ({ user }) => ({
+  r.get('/api/auth/session-check', async ({ user }) => ({
     ok: true,
-    me: model.meOf(user),
+    me: await model.meOf(user),
     redirectTo: user._setup2fa ? '#/setup-2fa' : getLoginRedirect(user)
   }));
 
   // طلب رمز استعادة كلمة المرور (عبر البريد الإلكتروني أو SMS OTP للحسابات بدون بريد)
   r.post('/api/auth/forgot-password', async ({ body, ip }) => {
-    if (!limiter.hit(`forgot-ip:${ip}`, 15, 600_000)) throw new HttpError(429, 'طلبات كثيرة، حاول بعد قليل');
+    if (!(await limiter.hit(`forgot-ip:${ip}`, 15, 600_000))) throw new HttpError(429, 'طلبات كثيرة، حاول بعد قليل');
     await verifyTurnstileToken(body.turnstileToken || body.captchaToken || body['cf-turnstile-response'], ip, cfg);
     const raw = clean(body.id || body.email || body.phone);
     if (!raw) throw bad('أدخل رقم الموبايل أو البريد الإلكتروني المسجّل');
@@ -472,9 +472,9 @@ module.exports = (r, app) => {
     }
 
     if (ident) {
-      const u = q(`SELECT * FROM users WHERE ${byMail ? 'email' : 'phone'} = ? AND is_demo = 0`).get(ident);
+      const u = await q(`SELECT * FROM users WHERE ${byMail ? 'email' : 'phone'} = ? AND is_demo = 0`).get(ident);
       // نمنع استعادة كلمة المرور العامة لحسابات المالك والمشرفين (دون كشف وجود الحساب)
-      if (u && u.status === 'active' && u.role === 'client' && limiter.hit(`forgot-id:${u.id}`, 5, 3600_000)) {
+      if (u && u.status === 'active' && u.role === 'client' && (await limiter.hit(`forgot-id:${u.id}`, 5, 3600_000))) {
         const useSms = Boolean(body.viaSms) || (!byMail && !u.email);
         const trySendOtp = async () => {
           try {
@@ -490,7 +490,7 @@ module.exports = (r, app) => {
         if (useSms && u.phone && sms && sms.configured) {
           await trySendOtp();
         } else if (u.email) {
-          const { token } = issueOneTimeToken(u.id, 'reset_password', 30 * 60_000, u.email);
+          const { token } = await issueOneTimeToken(u.id, 'reset_password', 30 * 60_000, u.email);
           await mailer.send({
             to: u.email,
             subject: 'إعادة تعيين كلمة المرور — OrderFlow',
@@ -518,18 +518,18 @@ module.exports = (r, app) => {
 
   // استعادة كلمة المرور عبر رمز البريد الإلكتروني
   r.post('/api/auth/reset-password', async ({ body, res, ip }) => {
-    if (!limiter.hit(`reset-ip:${ip}`, 15, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+    if (!(await limiter.hit(`reset-ip:${ip}`, 15, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
     let u;
     let nextPw;
-    consumeOneTimeToken(body.token, 'reset_password', (row) => {
-      u = q('SELECT * FROM users WHERE id = ?').get(row.user_id);
+    await consumeOneTimeToken(body.token, 'reset_password', async (row) => {
+      u = await q('SELECT * FROM users WHERE id = ?').get(row.user_id);
       if (!u || u.status !== 'active' || u.role !== 'client') throw new HttpError(403, 'الحساب غير متاح');
       nextPw = password(body.password, u.phone);
     });
     const hash = await hashPassword(nextPw);
-    q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, u.id);
-    const fresh = q('SELECT * FROM users WHERE id = ?').get(u.id);
-    logAudit(u.id, 'security.password_reset', 'user', u.id, { method: 'email', totpEnabled: Boolean(fresh.totp_enabled) }, ip);
+    await q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, u.id);
+    const fresh = await q('SELECT * FROM users WHERE id = ?').get(u.id);
+    await logAudit(u.id, 'security.password_reset', 'user', u.id, { method: 'email', totpEnabled: Boolean(fresh.totp_enabled) }, ip);
     if (fresh.totp_enabled === 1) {
       session.clear(res);
       const challengeToken = session.issue2faChallenge(fresh);
@@ -543,26 +543,26 @@ module.exports = (r, app) => {
       };
     }
     session.issue(res, fresh);
-    return { ok: true, me: model.meOf(fresh), redirectTo: getLoginRedirect(fresh) };
+    return { ok: true, me: await model.meOf(fresh), redirectTo: getLoginRedirect(fresh) };
   }, { auth: false });
 
   // استعادة كلمة المرور عبر رمز SMS OTP
   r.post('/api/auth/reset-password/otp', async ({ body, res, ip }) => {
-    if (!limiter.hit(`reset-otp-ip:${ip}`, 15, 600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
+    if (!(await limiter.hit(`reset-otp-ip:${ip}`, 15, 600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول بعد قليل');
     const ph = phone(body.phone);
     let u;
     let nextPw;
-    verifyPhoneOtp(ph, body.code || body.otp, null, (row) => {
-      u = q('SELECT * FROM users WHERE id = ? AND is_demo = 0').get(row.user_id);
+    await verifyPhoneOtp(ph, body.code || body.otp, null, async (row) => {
+      u = await q('SELECT * FROM users WHERE id = ? AND is_demo = 0').get(row.user_id);
       if (!u || u.status !== 'active' || u.role !== 'client') throw new HttpError(403, 'الحساب غير متاح');
       nextPw = password(body.password, u.phone);
     });
     const hash = await hashPassword(nextPw);
     const now = nowIso();
-    q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1, phone_verified_at = COALESCE(phone_verified_at, ?) WHERE id = ?')
+    await q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1, phone_verified_at = COALESCE(phone_verified_at, ?) WHERE id = ?')
       .run(hash, now, u.id);
-    const fresh = q('SELECT * FROM users WHERE id = ?').get(u.id);
-    logAudit(u.id, 'security.password_reset', 'user', u.id, { method: 'sms_otp', totpEnabled: Boolean(fresh.totp_enabled) }, ip);
+    const fresh = await q('SELECT * FROM users WHERE id = ?').get(u.id);
+    await logAudit(u.id, 'security.password_reset', 'user', u.id, { method: 'sms_otp', totpEnabled: Boolean(fresh.totp_enabled) }, ip);
     if (fresh.totp_enabled === 1) {
       session.clear(res);
       const challengeToken = session.issue2faChallenge(fresh);
@@ -576,28 +576,28 @@ module.exports = (r, app) => {
       };
     }
     session.issue(res, fresh);
-    return { ok: true, me: model.meOf(fresh), redirectTo: getLoginRedirect(fresh) };
+    return { ok: true, me: await model.meOf(fresh), redirectTo: getLoginRedirect(fresh) };
   }, { auth: false });
 
-  r.post('/api/auth/verify-email', ({ body, ip }) => {
-    if (!limiter.hit(`verify-email:${ip}`, 30, 900_000)) {
+  r.post('/api/auth/verify-email', async ({ body, ip }) => {
+    if (!(await limiter.hit(`verify-email:${ip}`, 30, 900_000))) {
       throw new HttpError(429, 'محاولات كثيرة، حاول لاحقًا', { code: 'RATE_LIMITED' });
     }
-    const tokenRow = consumeOneTimeToken(body.token, 'verify_email', (row) => {
-      const u = q('SELECT id, email FROM users WHERE id = ?').get(row.user_id);
+    const tokenRow = await consumeOneTimeToken(body.token, 'verify_email', async (row) => {
+      const u = await q('SELECT id, email FROM users WHERE id = ?').get(row.user_id);
       if (!row.target || !u || !u.email || u.email.toLowerCase() !== row.target.toLowerCase()) {
         throw bad('الرمز لم يعد مطابقًا لبريدك الإلكتروني الحالي');
       }
     });
     const now = nowIso();
-    q('UPDATE users SET email_verified_at = ? WHERE id = ?').run(now, tokenRow.user_id);
-    notify(tokenRow.user_id, 'ok', 'تم توثيق بريدك الإلكتروني بنجاح ✓', 'شكراً لتأكيد بريدك الإلكتروني الرسمي على منصة OrderFlow.', '#/set');
+    await q('UPDATE users SET email_verified_at = ? WHERE id = ?').run(now, tokenRow.user_id);
+    await notify(tokenRow.user_id, 'ok', 'تم توثيق بريدك الإلكتروني بنجاح ✓', 'شكراً لتأكيد بريدك الإلكتروني الرسمي على منصة OrderFlow.', '#/set');
     return { ok: true, verified: true, emailVerifiedAt: now };
   }, { auth: false });
 
   // حالة المنصة العامة غير الحساسة (للصفحات العامة وبانر الصيانة)
-  r.get('/api/public/status', () => {
-    const plat = getPlatformSettings();
+  r.get('/api/public/status', async () => {
+    const plat = await getPlatformSettings();
     return {
       maintenanceNotice: plat.maintenance_notice || '',
       registrationOpen: plat.registration_open !== '0',
@@ -613,10 +613,10 @@ module.exports = (r, app) => {
     if (user.is_demo) throw new HttpError(403, 'هذا الإجراء غير متاح في الحساب التجريبي');
     if (!user.email) throw bad('أضف بريدك الإلكتروني أولًا في إعدادات المتجر');
     if (user.email_verified_at) return { ok: true, alreadyVerified: true };
-    if (!limiter.hit(`verify-resend:${user.id}`, 3, 3600_000)) {
+    if (!(await limiter.hit(`verify-resend:${user.id}`, 3, 3600_000))) {
       throw new HttpError(429, 'تجاوزت الحد المسموح لإعادة الإرسال (٣ مرات في الساعة). انتظر قليلًا.', { code: 'RATE_LIMITED' });
     }
-    const { token } = issueOneTimeToken(user.id, 'verify_email', 24 * 3600_000, user.email);
+    const { token } = await issueOneTimeToken(user.id, 'verify_email', 24 * 3600_000, user.email);
     await mailer.send({
       to: user.email,
       subject: 'تأكيد البريد الإلكتروني — OrderFlow',
@@ -629,17 +629,17 @@ module.exports = (r, app) => {
   });
 
   r.post('/api/contact', async ({ body, user, ip }) => {
-    if (!limiter.hit(`contact:${ip}`, 10, 600_000)) throw new HttpError(429, 'طلبات كثيرة، حاول بعد قليل');
+    if (!(await limiter.hit(`contact:${ip}`, 10, 600_000))) throw new HttpError(429, 'طلبات كثيرة، حاول بعد قليل');
     await verifyTurnstileToken(body.turnstileToken || body.captchaToken || body['cf-turnstile-response'], ip, cfg);
     const name = text(body.name, 'الاسم', { min: 2, max: 80 });
     const contact = text(body.contact || body.email || body.phone, 'وسيلة التواصل', { min: 4, max: 120 });
     const subject = text(body.subject || 'استفسار عام', 'الموضوع', { min: 2, max: 140 });
     const message = text(body.message, 'الرسالة', { min: 5, max: 2000 });
-    const info = q('INSERT INTO support_tickets (user_id, name, contact, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const info = await q('INSERT INTO support_tickets (user_id, name, contact, subject, message, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(user ? user.id : null, name, contact, subject, message, 'open', nowIso());
-    notifyOwners('info', `رسالة تواصل جديدة: ${subject}`, `من ${name} (${contact}): ${message.slice(0, 180)}`, '#/owner');
+    await notifyOwners('info', `رسالة تواصل جديدة: ${subject}`, `من ${name} (${contact}): ${message.slice(0, 180)}`, '#/owner');
     await mailer.send({
-      to: getPlatformSettings().support_email || 'support@orderflow.eg',
+      to: (await getPlatformSettings()).support_email || 'support@orderflow.eg',
       subject: `[تواصل معنا] ${subject} — ${name}`,
       type: 'contact',
       text: `من: ${name} (${contact})\n${message}`
@@ -649,36 +649,36 @@ module.exports = (r, app) => {
 
   // حساب تجريبي مؤقت ببيانات جاهزة (يُحذف بعد ٢٤ ساعة)
   r.post('/api/auth/demo', async ({ body, res, ip }) => {
-    if (!limiter.hit(`demo:${ip}`, 15, 3600_000)) throw new HttpError(429, 'محاولات كثيرة، حاول لاحقًا', { code: 'RATE_LIMITED' });
+    if (!(await limiter.hit(`demo:${ip}`, 15, 3600_000))) throw new HttpError(429, 'محاولات كثيرة، حاول لاحقًا', { code: 'RATE_LIMITED' });
     await verifyTurnstileToken(body.turnstileToken || body.captchaToken || body['cf-turnstile-response'], ip, cfg);
-    const demoCount = q('SELECT COUNT(*) n FROM users WHERE is_demo = 1').get().n;
+    const demoCount = (await q('SELECT COUNT(*) n FROM users WHERE is_demo = 1').get()).n;
     if (demoCount >= cfg.maxDemos) {
       try {
-        const evictIds = q('SELECT id FROM users WHERE is_demo = 1 ORDER BY created_at ASC LIMIT 10').all().map((row) => row.id);
+        const evictIds = (await q('SELECT id FROM users WHERE is_demo = 1 ORDER BY created_at ASC LIMIT 10').all()).map((row) => row.id);
         if (evictIds.length) {
-          cleanupUploadFilesForUsers(evictIds);
+          await cleanupUploadFilesForUsers(evictIds);
           const phs = evictIds.map(() => '?').join(',');
-          q(`DELETE FROM users WHERE is_demo = 1 AND id IN (${phs})`).run(...evictIds);
+          await q(`DELETE FROM users WHERE is_demo = 1 AND id IN (${phs})`).run(...evictIds);
         }
       } catch (_) {}
     }
-    const id = tx(() => {
+    const id = await tx(async () => {
       const tag = crypto.randomBytes(6).toString('hex');
-      const info = q(`INSERT INTO users (phone,pass_hash,store_name,full_name,role,status,plan,is_demo,integrations,tax_id,tax_id_hash,instapay,created_at)
+      const info = await q(`INSERT INTO users (phone,pass_hash,store_name,full_name,role,status,plan,is_demo,integrations,tax_id,tax_id_hash,instapay,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(`demo-${tag}`, '!', 'متجر النور للإلكترونيات', 'متجر النور للإلكترونيات', 'client', 'active', 'pro', 1,
         JSON.stringify({ a: 1, n: 1, j: 1, bs: 1, ar: 1, my: 0 }), cipher.encrypt('412-890-115'), cipher.blindIndex('412-890-115'), cipher.encrypt('elnoor.store@instapay'), nowIso());
-      seedDemo(app, Number(info.lastInsertRowid));
+      await seedDemo(app, Number(info.lastInsertRowid));
       return info.lastInsertRowid;
     });
-    const user = q('SELECT * FROM users WHERE id = ?').get(id);
+    const user = await q('SELECT * FROM users WHERE id = ?').get(id);
     session.issue(res, user);
-    return { ok: true, me: model.meOf(user), redirectTo: '#/dash' };
+    return { ok: true, me: await model.meOf(user), redirectTo: '#/dash' };
   }, { auth: false });
 
-  r.post('/api/auth/logout', ({ req, res, user }) => {
+  r.post('/api/auth/logout', async ({ req, res, user }) => {
     // إبطال الجلسة على مستوى الخادم فورًا لمنع إعادة استخدام الكوكي المسروق بعد تسجيل الخروج
     if (user && !user._readOnly && !user.is_demo) {
-      q('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?').run(user.id);
+      await q('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?').run(user.id);
     }
     session.clear(res);
     if (String(req.headers.cookie || '').includes('of_amz_state=')) {
@@ -687,21 +687,21 @@ module.exports = (r, app) => {
     return { ok: true };
   }, { auth: false });
 
-  r.post('/api/auth/logout-all', ({ res, user, ip }) => {
+  r.post('/api/auth/logout-all', async ({ res, user, ip }) => {
     if (!user._readOnly) {
-      q('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?').run(user.id);
-      logAudit(user.id, 'security.logout_all', 'user', user.id, { role: user.role }, ip);
+      await q('UPDATE users SET token_ver = token_ver + 1 WHERE id = ?').run(user.id);
+      await logAudit(user.id, 'security.logout_all', 'user', user.id, { role: user.role }, ip);
     }
     session.clear(res);
     clearOauthStateCookie(res);
     return { ok: true };
   });
 
-  r.get('/api/auth/me', ({ user }) => ({
+  r.get('/api/auth/me', async ({ user }) => ({
     ok: true,
     authenticated: true,
     setup2faRequired: Boolean(user._setup2fa),
-    me: model.meOf(user),
+    me: await model.meOf(user),
     redirectTo: user._setup2fa ? '#/setup-2fa' : getLoginRedirect(user)
   }));
 };

@@ -45,17 +45,17 @@ function mapAmazonFeeLabel(feeType) {
  * - للكمية المتبقية دون دُفعات، يعتمد على product.cost كبديل واضح
  * - يسجل التخصيص في order_item_batches إذا تم تمرير orderId لتمكين الاستعادة الدقيقة عند الإلغاء/المرتجع
  */
-function consumeFifoCost(q, { userId, productId, qty, orderId = null, fallbackUnitCost = null, packagingPerUnit = null }) {
+async function consumeFifoCost(q, { userId, productId, qty, orderId = null, fallbackUnitCost = null, packagingPerUnit = null }) {
   const needQty = Math.max(0, Math.floor(Number(qty) || 0));
   if (!needQty || !productId) {
     return { totalCost: 0, unitCostAvg: 0, packagingTotal: 0, allocations: [], usedFallback: false, costMissing: true };
   }
 
-  const prod = q('SELECT id, cost, packaging_cost FROM products WHERE id = ? AND user_id = ?').get(productId, userId);
+  const prod = await q('SELECT id, cost, packaging_cost FROM products WHERE id = ? AND user_id = ?').get(productId, userId);
   const baseUnitCost = fallbackUnitCost != null ? Math.max(0, Number(fallbackUnitCost) || 0) : Math.max(0, Number(prod?.cost || 0));
   const pkgUnit = packagingPerUnit != null ? Math.max(0, Number(packagingPerUnit) || 0) : Math.max(0, Number(prod?.packaging_cost || 0));
 
-  const batches = q(`SELECT id, qty_remaining, unit_cost, inbound_ship_per_unit, customs_other_per_unit
+  const batches = await q(`SELECT id, qty_remaining, unit_cost, inbound_ship_per_unit, customs_other_per_unit
     FROM inventory_batches
     WHERE user_id = ? AND product_id = ? AND qty_remaining > 0
     ORDER BY purchased_at ASC, id ASC`).all(userId, productId);
@@ -70,10 +70,10 @@ function consumeFifoCost(q, { userId, productId, qty, orderId = null, fallbackUn
     if (!avail) continue;
     const take = Math.min(avail, remaining);
     const landed = round2(Number(b.unit_cost || 0) + Number(b.inbound_ship_per_unit || 0) + Number(b.customs_other_per_unit || 0));
-    q('UPDATE inventory_batches SET qty_remaining = qty_remaining - ? WHERE id = ? AND user_id = ?')
+    await q('UPDATE inventory_batches SET qty_remaining = qty_remaining - ? WHERE id = ? AND user_id = ?')
       .run(take, b.id, userId);
     if (orderId) {
-      q('INSERT INTO order_item_batches (order_id, product_id, batch_id, qty, unit_landed_cost) VALUES (?, ?, ?, ?, ?)')
+      await q('INSERT INTO order_item_batches (order_id, product_id, batch_id, qty, unit_landed_cost) VALUES (?, ?, ?, ?, ?)')
         .run(orderId, productId, b.id, take, landed);
     }
     allocations.push({ batchId: b.id, qty: take, unitLandedCost: landed });
@@ -105,19 +105,19 @@ function consumeFifoCost(q, { userId, productId, qty, orderId = null, fallbackUn
 /**
  * استعادة دُفعات المخزون FIFO عند إلغاء طلب أو استرجاعه سليمًا
  */
-function restoreFifoBatches(q, { userId, orderId }) {
+async function restoreFifoBatches(q, { userId, orderId }) {
   if (!orderId) return 0;
-  const rows = q('SELECT id, batch_id, qty FROM order_item_batches WHERE order_id = ?').all(orderId);
+  const rows = await q('SELECT id, batch_id, qty FROM order_item_batches WHERE order_id = ?').all(orderId);
   let restoredUnits = 0;
   for (const row of rows) {
-    q(`UPDATE inventory_batches
-       SET qty_remaining = MIN(qty_initial, qty_remaining + ?)
+    await q(`UPDATE inventory_batches
+       SET qty_remaining = CASE WHEN qty_remaining + ? > qty_initial THEN qty_initial ELSE qty_remaining + ? END
        WHERE id = ? AND user_id = ?`)
-      .run(row.qty, row.batch_id, userId);
+      .run(row.qty, row.qty, row.batch_id, userId);
     restoredUnits += Number(row.qty || 0);
   }
   if (rows.length) {
-    q('DELETE FROM order_item_batches WHERE order_id = ?').run(orderId);
+    await q('DELETE FROM order_item_batches WHERE order_id = ?').run(orderId);
   }
   return restoredUnits;
 }
@@ -563,12 +563,12 @@ function cairoMidnightUtcMs(year, month1, day) {
 /**
  * حساب لوحة ربحية المتجر الكاملة (Sellerboard-Grade P&L) لفترات متعددة وجدول ربحية المنتجات
  */
-function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all', nowMs = Date.now() }) {
+async function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all', nowMs = Date.now() }) {
   const mkt = market && MARKETS[market] ? market : 'all';
-  const rulesRows = q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(userId);
+  const rulesRows = await q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(userId);
   const feeRulesMap = new Map(rulesRows.map((r) => [`${r.market}:${r.cat || 'all'}`, r]));
 
-  const expenses = q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC').all(userId);
+  const expenses = await q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC').all(userId);
 
   // تقسيم الفترات اليومية والشهرية بتوقيت القاهرة (Africa/Cairo) مع مراعاة التوقيت الصيفي
   const cp = getCairoDateParts(nowMs);
@@ -593,12 +593,12 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
 
   const earliestMs = Math.min(startOfLastMonth, startOfLast7d, customFromMs ?? startOfLastMonth);
   const earliestIso = new Date(earliestMs - DAY_MS).toISOString();
-  const rawOrders = q(`SELECT * FROM orders
+  const rawOrders = await q(`SELECT * FROM orders
     WHERE user_id = ? AND created_at >= ?
     ORDER BY created_at DESC, id DESC`)
     .all(userId, earliestIso);
 
-  const feeLinesRows = q(`SELECT fl.* FROM order_fee_lines fl
+  const feeLinesRows = await q(`SELECT fl.* FROM order_fee_lines fl
     INNER JOIN orders o ON o.id = fl.order_id
     WHERE fl.user_id = ? AND o.user_id = ? AND o.created_at >= ?`).all(userId, userId, earliestIso);
   const feeLinesByOrder = new Map();
@@ -608,10 +608,10 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
     feeLinesByOrder.get(fl.order_id).push(fl);
   }
 
-  const prodRows = q('SELECT id, sku, name, cat, price, cost, packaging_cost, cost_is_estimated, stock FROM products WHERE user_id = ?').all(userId);
+  const prodRows = await q('SELECT id, sku, name, cat, price, cost, packaging_cost, cost_is_estimated, stock FROM products WHERE user_id = ?').all(userId);
   const prodMap = new Map(prodRows.map((p) => [p.id, p]));
 
-  const allOrderItems = q(`SELECT oi.order_id, oi.product_id, oi.name, oi.qty, oi.price, oi.cost
+  const allOrderItems = await q(`SELECT oi.order_id, oi.product_id, oi.name, oi.qty, oi.price, oi.cost
     FROM order_items oi
     INNER JOIN orders o ON o.id = oi.order_id
     WHERE o.user_id = ? AND o.created_at >= ?`).all(userId, earliestIso);
@@ -748,7 +748,7 @@ function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all',
   });
 
   const missingCogsCount = Number(
-    q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND (cost <= 0 OR cost_is_estimated = 1)').get(userId)?.n || 0
+    (await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND (cost <= 0 OR cost_is_estimated = 1)').get(userId))?.n || 0
   );
 
   return {

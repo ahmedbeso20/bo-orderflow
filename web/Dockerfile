@@ -6,6 +6,12 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 FROM node:22-alpine AS builder
 WORKDIR /web
+ARG API_ORIGIN=http://api:3000
+ARG APP_URL=https://localhost
+ARG NEXT_PUBLIC_APP_URL=https://localhost
+ENV API_ORIGIN=${API_ORIGIN}
+ENV APP_URL=${APP_URL}
+ENV NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL}
 ENV NEXT_TELEMETRY_DISABLED=1
 COPY --from=deps /web/node_modules ./node_modules
 COPY . .

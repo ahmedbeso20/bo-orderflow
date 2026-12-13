@@ -209,16 +209,16 @@ const requireAdmin = requireOwner;
 function createSession(cfg, q) {
   const signingKey = cfg.sessionKey || cfg.secret;
 
-  const inspectToken = (token) => {
+  const inspectToken = async (token) => {
     if (!token) return { user: null, revoked: false, reason: 'missing' };
     const p = verifyToken(signingKey, token);
     if (!p || p.purpose === '2fa_challenge') return { user: null, revoked: false, reason: 'invalid' };
-    const u = q('SELECT * FROM users WHERE id = ?').get(p.u);
+    const u = await q('SELECT * FROM users WHERE id = ?').get(p.u);
     if (!u) return { user: null, revoked: true, reason: 'deleted' };
     if (u.token_ver !== p.v) return { user: null, revoked: true, reason: 'revoked' };
     if (p.r && u.role !== p.r) return { user: null, revoked: true, reason: 'role_changed' };
     if (p.impBy) {
-      const owner = q('SELECT id, role, status, token_ver FROM users WHERE id = ?').get(p.impBy);
+      const owner = await q('SELECT id, role, status, token_ver FROM users WHERE id = ?').get(p.impBy);
       if (!owner || owner.role !== ROLES.OWNER || owner.status !== 'active' || p.impV === undefined || owner.token_ver !== p.impV) {
         return { user: null, revoked: true, reason: 'impersonator_revoked' };
       }
@@ -243,13 +243,13 @@ function createSession(cfg, q) {
     return tokens;
   };
 
-  const inspect = (req) => {
+  const inspect = async (req) => {
     if (req.headers['x-impersonate-token'] !== undefined) {
       const impToken = String(req.headers['x-impersonate-token'] || '').trim();
       if (!impToken) {
         return { user: null, revoked: true, reason: 'impersonation_invalid', isImpersonation: true };
       }
-      const impRes = inspectToken(impToken);
+      const impRes = await inspectToken(impToken);
       if (impRes.user && impRes.user._impersonatedBy) return { ...impRes, isImpersonation: true };
       return {
         user: null,
@@ -260,7 +260,7 @@ function createSession(cfg, q) {
     }
     let sawRevoked = null;
     for (const token of extractTokens(req)) {
-      const res = inspectToken(token);
+      const res = await inspectToken(token);
       if (res.user) return res;
       if (res.revoked && !sawRevoked) sawRevoked = res;
     }
@@ -297,10 +297,10 @@ function createSession(cfg, q) {
         e: nowSec + 300
       });
     },
-    verify2faChallenge(token) {
+    async verify2faChallenge(token) {
       const p = verifyToken(signingKey, token);
       if (!p || p.purpose !== '2fa_challenge') return null;
-      const u = q('SELECT * FROM users WHERE id = ?').get(p.u);
+      const u = await q('SELECT * FROM users WHERE id = ?').get(p.u);
       if (!u || u.token_ver !== p.v || u.status !== 'active') return null;
       return u;
     },
@@ -322,8 +322,8 @@ function createSession(cfg, q) {
       res.setHeader('Set-Cookie', cookie(cfg.cookieName, '', { maxAge: 0, secure: cfg.secureCookie, production: cfg.production, enforcedProd: cfg.enforcedProd, allowIframe: cfg.allowIframe }));
     },
     inspect,
-    read(req) {
-      return inspect(req).user;
+    async read(req) {
+      return (await inspect(req)).user;
     }
   };
 }

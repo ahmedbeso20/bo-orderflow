@@ -458,7 +458,7 @@ const ADAPTERS = {
 
 function createCouriers(app) {
   const { q, tx, cfg, cipher } = app;
-  const runTx = typeof tx === 'function' ? tx : (fn) => fn();
+  const runTx = typeof tx === 'function' ? tx : async (fn) => fn();
   const guardedFetch = createGuardedFetch(cfg.fetch, cfg.dnsLookup, 'رابط شركة الشحن');
   const mylerzTokenCache = new Map();
 
@@ -493,44 +493,44 @@ function createCouriers(app) {
     };
   }
 
-  const getRow = (userId, courier) => {
+  const getRow = async (userId, courier) => {
     if (!COURIER_KEYS.includes(courier)) throw bad('شركة شحن غير مدعومة');
-    return q('SELECT * FROM courier_connections WHERE user_id = ? AND courier = ?').get(userId, courier);
+    return await q('SELECT * FROM courier_connections WHERE user_id = ? AND courier = ?').get(userId, courier);
   };
 
-  const listForUser = (userId) => {
-    const rows = q('SELECT * FROM courier_connections WHERE user_id = ?').all(userId);
+  const listForUser = async (userId) => {
+    const rows = await q('SELECT * FROM courier_connections WHERE user_id = ?').all(userId);
     const map = new Map(rows.map((r) => [r.courier, r]));
     return COURIER_KEYS.map((k) => formatRow(k, map.get(k)));
   };
 
-  function saveConnection(userId, courier, { credentials, environment = 'production', enabled = true }) {
+  async function saveConnection(userId, courier, { credentials, environment = 'production', enabled = true }) {
     if (!COURIER_KEYS.includes(courier)) throw bad('شركة شحن غير مدعومة');
     const env = environment === 'sandbox' ? 'sandbox' : 'production';
-    const existing = getRow(userId, courier);
+    const existing = await getRow(userId, courier);
     const merged = validateAndMergeCourierCredentials(courier, credentials, decryptCreds(existing), { cfg });
     const enc = cipher.encrypt(JSON.stringify(merged));
     const now = nowIso();
     if (courier === 'mylerz') clearMylerzTokensForUser(userId);
     if (existing) {
-      q("UPDATE courier_connections SET enabled = ?, environment = ?, creds_enc = ?, status = 'configured', last_error = '', updated_at = ? WHERE user_id = ? AND courier = ?")
+      await q("UPDATE courier_connections SET enabled = ?, environment = ?, creds_enc = ?, status = 'configured', last_error = '', updated_at = ? WHERE user_id = ? AND courier = ?")
         .run(enabled ? 1 : 0, env, enc, now, userId, courier);
     } else {
-      q("INSERT INTO courier_connections (user_id, courier, enabled, environment, creds_enc, status, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'configured', '', ?, ?)")
+      await q("INSERT INTO courier_connections (user_id, courier, enabled, environment, creds_enc, status, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'configured', '', ?, ?)")
         .run(userId, courier, enabled ? 1 : 0, env, enc, now, now);
     }
-    return formatRow(courier, getRow(userId, courier));
+    return formatRow(courier, await getRow(userId, courier));
   }
 
-  function deleteConnection(userId, courier) {
+  async function deleteConnection(userId, courier) {
     if (!COURIER_KEYS.includes(courier)) throw bad('شركة شحن غير مدعومة');
     if (courier === 'mylerz') clearMylerzTokensForUser(userId);
-    q('DELETE FROM courier_connections WHERE user_id = ? AND courier = ?').run(userId, courier);
+    await q('DELETE FROM courier_connections WHERE user_id = ? AND courier = ?').run(userId, courier);
     return formatRow(courier, null);
   }
 
   async function testConnection(userId, courier) {
-    const row = getRow(userId, courier);
+    const row = await getRow(userId, courier);
     if (!row || !row.creds_enc) throw bad(`أضف بيانات API الخاصة بشركة ${COURIER_SCHEMAS[courier]?.label || courier} أولًا.`);
     const creds = decryptCreds(row);
     const now = nowIso();
@@ -540,14 +540,14 @@ function createCouriers(app) {
         tokenCache: mylerzTokenCache,
         cfg
       });
-      q("UPDATE courier_connections SET status = 'connected', last_tested_at = ?, last_error = '', updated_at = ? WHERE user_id = ? AND courier = ?")
+      await q("UPDATE courier_connections SET status = 'connected', last_tested_at = ?, last_error = '', updated_at = ? WHERE user_id = ? AND courier = ?")
         .run(now, now, userId, courier);
-      return { ok: true, message: res.message, connection: formatRow(courier, getRow(userId, courier)) };
+      return { ok: true, message: res.message, connection: formatRow(courier, await getRow(userId, courier)) };
     } catch (err) {
       const msg = String(err?.message || 'فشل الاتصال بشركة الشحن').slice(0, 300);
-      q("UPDATE courier_connections SET status = 'error', last_tested_at = ?, last_error = ?, updated_at = ? WHERE user_id = ? AND courier = ?")
+      await q("UPDATE courier_connections SET status = 'error', last_tested_at = ?, last_error = ?, updated_at = ? WHERE user_id = ? AND courier = ?")
         .run(now, msg, now, userId, courier);
-      return { ok: false, message: msg, connection: formatRow(courier, getRow(userId, courier)) };
+      return { ok: false, message: msg, connection: formatRow(courier, await getRow(userId, courier)) };
     }
   }
 
@@ -568,7 +568,7 @@ function createCouriers(app) {
       throw new HttpError(409, 'لا يمكن إصدار بوليصة شحن لطلب مرفوض أو مسلّم أو مرتجع أو ملغي.');
     }
     const key = inferCourierKey(order, courierKey);
-    const row = getRow(user.id, key);
+    const row = await getRow(user.id, key);
     if (!row || !row.creds_enc) {
       throw bad(`اربط مفاتيح API لشركة ${COURIER_SCHEMAS[key]?.label || key} أولًا من شاشة الشحن لإصدار بوليصة حقيقية.`);
     }
@@ -581,7 +581,7 @@ function createCouriers(app) {
       tokenCache: mylerzTokenCache,
       cfg
     });
-    const upd = q(`UPDATE orders
+    const upd = await q(`UPDATE orders
       SET awb_number = ?, tracking_url = ?, courier_status = ?, status = CASE WHEN status = 0 THEN 1 ELSE status END
       WHERE id = ? AND user_id = ? AND COALESCE(awb_number, '') = '' AND COALESCE(approval_status, '') <> 'rejected' AND status IN (0, 1)`)
       .run(res.awbNumber, res.trackingUrl || '', res.courierStatus || 'created', order.id, user.id);
@@ -594,7 +594,7 @@ function createCouriers(app) {
   async function trackShipment(user, order, courierKey) {
     if (!order.awb_number) throw bad('لا يوجد رقم بوليصة (AWB) مسجّل لهذا الطلب بعد.');
     const key = inferCourierKey(order, courierKey);
-    const row = getRow(user.id, key);
+    const row = await getRow(user.id, key);
     if (!row || !row.creds_enc) throw bad(`اربط مفاتيح API لشركة ${COURIER_SCHEMAS[key]?.label || key} أولًا لتتبع الشحنة.`);
     if (Number(row.enabled) !== 1) {
       throw new HttpError(400, `تكامل شركة ${COURIER_SCHEMAS[key]?.label || key} معطّل حاليًا؛ فعّله أولًا لتتبع الشحنة.`);
@@ -607,42 +607,43 @@ function createCouriers(app) {
     });
     const now = nowIso();
     const restockedProductIds = [];
-    runTx(() => {
+    await runTx(async () => {
       if (res.mappedOrderStatus === 2) {
-        const upd = q('UPDATE orders SET courier_status = ?, status = 2, delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND user_id = ? AND status = 1')
+        const upd = await q('UPDATE orders SET courier_status = ?, status = 2, delivered_at = COALESCE(delivered_at, ?) WHERE id = ? AND user_id = ? AND status = 1')
           .run(res.courierStatus, now, order.id, user.id);
         if (upd.changes !== 1) {
-          q('UPDATE orders SET courier_status = ? WHERE id = ? AND user_id = ?').run(res.courierStatus, order.id, user.id);
+          await q('UPDATE orders SET courier_status = ? WHERE id = ? AND user_id = ?').run(res.courierStatus, order.id, user.id);
         }
       } else if (res.mappedOrderStatus === 3) {
-        const upd = q("UPDATE orders SET courier_status = ?, status = 3, return_reason = COALESCE(NULLIF(return_reason, ''), ?) WHERE id = ? AND user_id = ? AND status = 1")
+        const upd = await q("UPDATE orders SET courier_status = ?, status = 3, return_reason = COALESCE(NULLIF(return_reason, ''), ?) WHERE id = ? AND user_id = ? AND status = 1")
           .run(res.courierStatus, res.courierStatus || 'مرتجع عبر شركة الشحن', order.id, user.id);
         if (upd.changes === 1) {
-          const curOrder = q('SELECT approval_status FROM orders WHERE id = ? AND user_id = ?').get(order.id, user.id);
+          const curOrder = await q('SELECT approval_status FROM orders WHERE id = ? AND user_id = ?').get(order.id, user.id);
           if ((curOrder ? curOrder.approval_status : order.approval_status) !== 'rejected') {
             if (typeof restoreFifoBatches === 'function') {
-              restoreFifoBatches(q, { userId: user.id, orderId: order.id });
+              await restoreFifoBatches(q, { userId: user.id, orderId: order.id });
             }
-            for (const it of q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(order.id)) {
-              q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?').run(it.qty, now, it.product_id, user.id);
+            const restockItems = await q('SELECT * FROM order_items WHERE order_id = ? AND product_id IS NOT NULL').all(order.id);
+            for (const it of restockItems) {
+              await q('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ? AND user_id = ?').run(it.qty, now, it.product_id, user.id);
               restockedProductIds.push(Number(it.product_id));
             }
           }
         } else {
-          q('UPDATE orders SET courier_status = ? WHERE id = ? AND user_id = ?').run(res.courierStatus, order.id, user.id);
+          await q('UPDATE orders SET courier_status = ? WHERE id = ? AND user_id = ?').run(res.courierStatus, order.id, user.id);
         }
       } else {
-        q('UPDATE orders SET courier_status = ? WHERE id = ? AND user_id = ?').run(res.courierStatus, order.id, user.id);
+        await q('UPDATE orders SET courier_status = ? WHERE id = ? AND user_id = ?').run(res.courierStatus, order.id, user.id);
       }
     });
     if (restockedProductIds.length && app.connectors) {
       for (const pid of new Set(restockedProductIds)) {
         if (typeof app.connectors.enqueueStockSyncForProduct === 'function') {
-          try { app.connectors.enqueueStockSyncForProduct(user.id, pid, { reason: `courier_return:${key}` }); } catch (_) {}
+          try { await app.connectors.enqueueStockSyncForProduct(user.id, pid, { reason: `courier_return:${key}` }); } catch (_) {}
         } else if (typeof app.connectors.enqueueStockPush === 'function') {
-          const prod = q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(pid, user.id);
+          const prod = await q('SELECT * FROM products WHERE id = ? AND user_id = ?').get(pid, user.id);
           if (prod) {
-            try { app.connectors.enqueueStockPush(user.id, prod); } catch (_) {}
+            try { await app.connectors.enqueueStockPush(user.id, prod); } catch (_) {}
           }
         }
       }
@@ -657,14 +658,14 @@ function createCouriers(app) {
     let checked = 0;
     let updated = 0;
     try {
-      const orders = q(`SELECT o.*, u.store_name, u.phone AS user_phone
+      const orders = await q(`SELECT o.*, u.store_name, u.phone AS user_phone
         FROM orders o
         JOIN users u ON u.id = o.user_id
         WHERE o.status = 1 AND o.awb_number <> '' AND u.status = 'active' AND u.is_demo = 0
         ORDER BY o.id DESC LIMIT ?`).all(Math.min(100, Math.max(1, Number(limit) || 50)));
       for (const ord of orders) {
         const key = inferCourierKey(ord);
-        const conn = q("SELECT * FROM courier_connections WHERE user_id = ? AND courier = ? AND enabled = 1 AND creds_enc <> ''").get(ord.user_id, key);
+        const conn = await q("SELECT * FROM courier_connections WHERE user_id = ? AND courier = ? AND enabled = 1 AND creds_enc <> ''").get(ord.user_id, key);
         if (!conn) continue;
         checked++;
         try {

@@ -210,7 +210,7 @@ test('Phase 1.3: SMS OTP يمرّر النص الفعلي للمزوّد ويُ�
   assert.ok(captured[0].message && captured[0].message.includes('OrderFlow'), 'يجب إرسال نص رسالة غير فارغ لمزوّد SMS');
 
   // إرسال فاشل -> 502 وإبطال الرمز
-  s.app.app.limiter.reset('otp-cool:01034567890');
+  await s.app.app.limiter.reset('otp-cool:01034567890');
   shouldFail = true;
   const failSend = await c.post('/api/account/verify-phone/send');
   assert.equal(failSend.status, 502, JSON.stringify(failSend.data));

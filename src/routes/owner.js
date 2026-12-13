@@ -28,16 +28,25 @@ module.exports = (r, app) => {
   const { q, tx, cfg, cipher, limiter, session, mailer, notify, logAudit, logPiiAccess, model, getPlatformSettings, setPlatformSetting } = app;
   const dec = (v) => (cipher ? cipher.decrypt(v) : String(v || ''));
 
-  const systemStatusOf = () => {
+  const systemStatusOf = async () => {
     const backups = app.listBackups ? app.listBackups().map(sanitizeBackupRow) : [];
     const lastBackup = backups[0] || null;
-    const plat = getPlatformSettings();
-    const unackSecurityEvents = q('SELECT COUNT(*) n FROM security_events WHERE acknowledged_at IS NULL').get().n;
+    const plat = await getPlatformSettings();
+    const unackSecurityEvents = (await q('SELECT COUNT(*) n FROM security_events WHERE acknowledged_at IS NULL').get()).n;
     const s3Configured = Boolean(cfg.backupS3Endpoint && cfg.backupS3Bucket && cfg.backupS3AccessKey && cfg.backupS3Secret);
     const mailProvider = mailer && mailer.activeProvider ? mailer.activeProvider : 'none';
     const mailConfigured = Boolean(mailer && mailer.configured && !isNonDeliveryMailProvider(mailProvider));
     return {
       production: Boolean(cfg.enforcedProd),
+      database: {
+        engine: app.dialect || 'sqlite',
+        isPostgres: Boolean(app.isPg)
+      },
+      storage: {
+        provider: app.storage?.provider || 'local',
+        enabled: Boolean(app.storage?.enabled),
+        productBucket: app.storage?.productBucket || ''
+      },
       mailConfigured,
       mailProvider,
       smsConfigured: Boolean(app.sms && app.sms.configured),
@@ -59,7 +68,7 @@ module.exports = (r, app) => {
     };
   };
 
-  const clientRowOf = (u) => ({
+  const clientRowOf = async (u) => ({
     id: u.id,
     storeName: u.store_name,
     fullName: u.full_name || u.store_name,
@@ -79,15 +88,15 @@ module.exports = (r, app) => {
     taxId: dec(u.tax_id),
     instaPayHandle: dec(u.instapay),
     isDemo: Boolean(u.is_demo),
-    productsCount: u.products_count ?? q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id).n,
-    approvedProductsCount: u.approved_products_count ?? q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id).n,
-    ordersCount: u.orders_count ?? q('SELECT COUNT(*) n FROM orders WHERE user_id = ?').get(u.id).n,
-    totalPaid: round2(u.total_paid ?? q("SELECT COALESCE(SUM(amount), 0) s FROM plan_payments WHERE user_id = ? AND status = 'paid'").get(u.id).s),
+    productsCount: u.products_count ?? (await q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id)).n,
+    approvedProductsCount: u.approved_products_count ?? (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id)).n,
+    ordersCount: u.orders_count ?? (await q('SELECT COUNT(*) n FROM orders WHERE user_id = ?').get(u.id)).n,
+    totalPaid: round2(u.total_paid ?? (await q("SELECT COALESCE(SUM(amount), 0) s FROM plan_payments WHERE user_id = ? AND status = 'paid'").get(u.id)).s),
     createdAt: u.created_at,
     lastSyncAt: u.last_sync_at || null
   });
 
-  const moderatorRowOf = (u) => ({
+  const moderatorRowOf = async (u) => ({
     id: u.id,
     fullName: u.full_name || u.store_name,
     email: u.email || '',
@@ -96,76 +105,77 @@ module.exports = (r, app) => {
     status: u.status,
     totpEnabled: Boolean(u.totp_enabled),
     permissions: normalizePermissions(u.permissions),
-    approvedCount: u.approved_count ?? q("SELECT COUNT(*) n FROM audit_log WHERE admin_id = ? AND action = 'client.approve'").get(u.id).n,
-    rejectedCount: u.rejected_count ?? q("SELECT COUNT(*) n FROM audit_log WHERE admin_id = ? AND action = 'client.reject'").get(u.id).n,
-    totalActions: u.total_actions ?? q('SELECT COUNT(*) n FROM audit_log WHERE admin_id = ?').get(u.id).n,
+    approvedCount: u.approved_count ?? (await q("SELECT COUNT(*) n FROM audit_log WHERE admin_id = ? AND action = 'client.approve'").get(u.id)).n,
+    rejectedCount: u.rejected_count ?? (await q("SELECT COUNT(*) n FROM audit_log WHERE admin_id = ? AND action = 'client.reject'").get(u.id)).n,
+    totalActions: u.total_actions ?? (await q('SELECT COUNT(*) n FROM audit_log WHERE admin_id = ?').get(u.id)).n,
     createdAt: u.created_at
   });
 
-  const findClientStrict = (id) => {
-    const u = q("SELECT * FROM users WHERE id = ? AND role = 'client' AND is_demo = 0").get(Number(id) || 0);
+  const findClientStrict = async (id) => {
+    const u = await q("SELECT * FROM users WHERE id = ? AND role = 'client' AND is_demo = 0").get(Number(id) || 0);
     if (!u) throw new HttpError(404, 'حساب العميل غير موجود');
     assertNotOwnerTarget(u);
     return u;
   };
 
-  const findModeratorStrict = (id) => {
-    const u = q("SELECT * FROM users WHERE id = ? AND role = 'moderator'").get(Number(id) || 0);
+  const findModeratorStrict = async (id) => {
+    const u = await q("SELECT * FROM users WHERE id = ? AND role = 'moderator'").get(Number(id) || 0);
     if (!u) throw new HttpError(404, 'حساب المشرف غير موجود');
     assertNotOwnerTarget(u);
     return u;
   };
 
   // 1. لوحة المالك الرئيسية والإحصاءات الشاملة
-  r.get('/api/owner/dashboard', () => {
-    const stats = q(`SELECT
-        COALESCE(SUM(role = 'client' AND is_demo = 0), 0) totalClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'pending'), 0) pendingClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'active'), 0) activeClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'rejected'), 0) rejectedClients,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND status = 'suspended'), 0) suspendedClients,
-        COALESCE(SUM(role = 'moderator'), 0) totalModerators,
-        COALESCE(SUM(role = 'moderator' AND status = 'active'), 0) activeModerators,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND plan = 'free'), 0) freeCount,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND plan = 'pro'), 0) proCount,
-        COALESCE(SUM(role = 'client' AND is_demo = 0 AND plan = 'business'), 0) businessCount
+  r.get('/api/owner/dashboard', async () => {
+    const stats = await q(`SELECT
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 THEN 1 ELSE 0 END), 0) AS "totalClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'suspended' THEN 1 ELSE 0 END), 0) AS "suspendedClients",
+        COALESCE(SUM(CASE WHEN role = 'moderator' THEN 1 ELSE 0 END), 0) AS "totalModerators",
+        COALESCE(SUM(CASE WHEN role = 'moderator' AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeModerators",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'free' THEN 1 ELSE 0 END), 0) AS "freeCount",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'pro' THEN 1 ELSE 0 END), 0) AS "proCount",
+        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'business' THEN 1 ELSE 0 END), 0) AS "businessCount"
       FROM users`).get();
 
-    const prodStats = q(`SELECT
-        COUNT(*) totalProducts,
-        COALESCE(SUM(approval_status = 'pending'), 0) pendingProducts,
-        COALESCE(SUM(approval_status = 'approved'), 0) approvedProducts
+    const prodStats = await q(`SELECT
+        COUNT(*) AS "totalProducts",
+        COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingProducts",
+        COALESCE(SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END), 0) AS "approvedProducts"
       FROM products WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
 
-    const ordStats = q(`SELECT
-        COUNT(*) totalOrders,
-        COALESCE(SUM(approval_status = 'pending'), 0) pendingOrders,
-        COALESCE(SUM(CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total ELSE 0 END), 0) totalGmv
+    const ordStats = await q(`SELECT
+        COUNT(*) AS "totalOrders",
+        COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingOrders",
+        COALESCE(SUM(CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total ELSE 0 END), 0) AS "totalGmv"
       FROM orders WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
 
-    const payStats = q(`SELECT
-        COALESCE(SUM(status = 'paid'), 0) paidCount,
-        COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0) totalRevenue
+    const payStats = await q(`SELECT
+        COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS "paidCount",
+        COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0) AS "totalRevenue"
       FROM plan_payments WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
 
-    const ticketStats = q(`SELECT
-        COUNT(*) totalTickets,
-        COALESCE(SUM(status IN ('open', 'in_progress')), 0) openTickets
+    const ticketStats = await q(`SELECT
+        COUNT(*) AS "totalTickets",
+        COALESCE(SUM(CASE WHEN status IN ('open', 'in_progress') THEN 1 ELSE 0 END), 0) AS "openTickets"
       FROM support_tickets`).get();
 
-    const serviceStats = q(`SELECT
-        COUNT(*) totalServices,
-        COALESCE(SUM(status IN ('pending', 'scheduled', 'in_progress')), 0) pendingServices
+    const serviceStats = await q(`SELECT
+        COUNT(*) AS "totalServices",
+        COALESCE(SUM(CASE WHEN status IN ('pending', 'scheduled', 'in_progress') THEN 1 ELSE 0 END), 0) AS "pendingServices"
       FROM service_requests`).get();
 
-    const pendingQueue = q(`SELECT u.*, r.full_name AS reviewer_name
+    const pendingRows = await q(`SELECT u.*, r.full_name AS reviewer_name
       FROM users u LEFT JOIN users r ON r.id = u.reviewed_by
       WHERE u.role = 'client' AND u.is_demo = 0 AND u.status = 'pending'
-      ORDER BY u.id DESC LIMIT 10`).all().map(clientRowOf);
+      ORDER BY u.id DESC LIMIT 10`).all();
+    const pendingQueue = await Promise.all(pendingRows.map(clientRowOf));
 
-    const recentAudit = q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
+    const recentAudit = (await q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
       FROM audit_log a LEFT JOIN users u ON u.id = a.admin_id
-      ORDER BY a.id DESC LIMIT 12`).all().map(model.auditOf);
+      ORDER BY a.id DESC LIMIT 12`).all()).map(model.auditOf);
 
     return {
       kpis: {
@@ -196,21 +206,21 @@ module.exports = (r, app) => {
       },
       pendingQueue,
       recentAudit,
-      platformSettings: getPlatformSettings(),
-      systemStatus: systemStatusOf()
+      platformSettings: await getPlatformSettings(),
+      systemStatus: await systemStatusOf()
     };
   }, { owner: true });
 
   // 2. إدارة حسابات المشرفين (بحد أقصى 3 حسابات فقط)
-  r.get('/api/owner/moderators', () => {
-    const rows = q(`SELECT u.*,
+  r.get('/api/owner/moderators', async () => {
+    const rows = await q(`SELECT u.*,
         (SELECT COUNT(*) FROM audit_log a WHERE a.admin_id = u.id AND a.action = 'client.approve') AS approved_count,
         (SELECT COUNT(*) FROM audit_log a WHERE a.admin_id = u.id AND a.action = 'client.reject') AS rejected_count,
         (SELECT COUNT(*) FROM audit_log a WHERE a.admin_id = u.id) AS total_actions
       FROM users u
       WHERE u.role = 'moderator'
       ORDER BY u.id ASC`).all();
-    const moderators = rows.map(moderatorRowOf);
+    const moderators = await Promise.all(rows.map(moderatorRowOf));
     const activeCount = moderators.filter((m) => m.status === 'active').length;
     return {
       moderators,
@@ -223,7 +233,7 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   r.post('/api/owner/moderators', async ({ user, body, ip }) => {
-    const existingCount = q("SELECT COUNT(*) n FROM users WHERE role = 'moderator'").get().n;
+    const existingCount = (await q("SELECT COUNT(*) n FROM users WHERE role = 'moderator'").get()).n;
     assertModeratorLimit(existingCount, MAX_MODERATORS);
 
     const fullName = text(body.fullName || body.name, 'اسم المشرف', { min: 2, max: 80 });
@@ -233,31 +243,31 @@ module.exports = (r, app) => {
     const pw = password(body.password, ph, { minLength: 12 });
     const perms = normalizePermissions(body.permissions);
 
-    if (q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
-    if (q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
+    if (await q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
+    if (await q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
 
     const hash = await hashPassword(pw);
-    const id = tx(() => {
-      const currentCount = q("SELECT COUNT(*) n FROM users WHERE role = 'moderator'").get().n;
+    const id = await tx(async () => {
+      const currentCount = (await q("SELECT COUNT(*) n FROM users WHERE role = 'moderator'").get()).n;
       assertModeratorLimit(currentCount, MAX_MODERATORS);
-      if (q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
-      if (q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
+      if (await q('SELECT 1 FROM users WHERE email = ?').get(mail)) throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
+      if (await q('SELECT 1 FROM users WHERE phone = ?').get(ph)) throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
       try {
-        return Number(q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, permissions, plan, created_at)
+        return Number((await q(`INSERT INTO users (phone, email, pass_hash, store_name, full_name, role, status, permissions, plan, created_at)
           VALUES (?, ?, ?, ?, ?, 'moderator', 'active', ?, 'business', ?)`)
-          .run(ph, mail, hash, fullName, fullName, JSON.stringify(perms), nowIso()).lastInsertRowid);
+          .run(ph, mail, hash, fullName, fullName, JSON.stringify(perms), nowIso())).lastInsertRowid);
       } catch (e) {
         if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'البريد الإلكتروني أو رقم الموبايل مستخدم بالفعل في حساب آخر');
         throw e;
       }
     });
 
-    logAudit(user.id, 'moderator.create', 'moderator', id, { fullName, email: mail, permissions: perms }, ip);
-    return { ok: true, moderator: moderatorRowOf(findModeratorStrict(id)) };
+    await logAudit(user.id, 'moderator.create', 'moderator', id, { fullName, email: mail, permissions: perms }, ip);
+    return { ok: true, moderator: await moderatorRowOf(await findModeratorStrict(id)) };
   }, { owner: true });
 
-  r.put('/api/owner/moderators/:id', ({ user, params, body, ip }) => {
-    const mod = findModeratorStrict(params.id);
+  r.put('/api/owner/moderators/:id', async ({ user, params, body, ip }) => {
+    const mod = await findModeratorStrict(params.id);
     const fullName = body.fullName !== undefined || body.name !== undefined
       ? text(body.fullName ?? body.name, 'اسم المشرف', { min: 2, max: 80 })
       : (mod.full_name || mod.store_name);
@@ -265,10 +275,10 @@ module.exports = (r, app) => {
     if (!mail) throw bad('البريد الإلكتروني للمشرف مطلوب');
     const ph = body.phone !== undefined ? phone(body.phone) : mod.phone;
 
-    if (q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(mail, mod.id)) {
+    if (await q('SELECT 1 FROM users WHERE email = ? AND id <> ?').get(mail, mod.id)) {
       throw new HttpError(409, 'البريد الإلكتروني مستخدم بالفعل في حساب آخر');
     }
-    if (q('SELECT 1 FROM users WHERE phone = ? AND id <> ?').get(ph, mod.id)) {
+    if (await q('SELECT 1 FROM users WHERE phone = ? AND id <> ?').get(ph, mod.id)) {
       throw new HttpError(409, 'رقم الموبايل مستخدم بالفعل في حساب آخر');
     }
 
@@ -276,76 +286,76 @@ module.exports = (r, app) => {
       ? normalizePermissions(body.permissions, normalizePermissions(mod.permissions))
       : normalizePermissions(mod.permissions);
 
-    q('UPDATE users SET full_name = ?, store_name = ?, email = ?, phone = ?, permissions = ? WHERE id = ?')
+    await q('UPDATE users SET full_name = ?, store_name = ?, email = ?, phone = ?, permissions = ? WHERE id = ?')
       .run(fullName, fullName, mail, ph, JSON.stringify(perms), mod.id);
 
-    logAudit(user.id, 'moderator.update', 'moderator', mod.id, { fullName, email: mail, phone: ph, permissions: perms }, ip);
-    return { ok: true, moderator: moderatorRowOf(findModeratorStrict(mod.id)) };
+    await logAudit(user.id, 'moderator.update', 'moderator', mod.id, { fullName, email: mail, phone: ph, permissions: perms }, ip);
+    return { ok: true, moderator: await moderatorRowOf(await findModeratorStrict(mod.id)) };
   }, { owner: true });
 
   // تخصيص صلاحيات ومهام كل مشرف بشكل مستقل
-  r.post('/api/owner/moderators/:id/permissions', ({ user, params, body, ip }) => {
-    const mod = findModeratorStrict(params.id);
+  r.post('/api/owner/moderators/:id/permissions', async ({ user, params, body, ip }) => {
+    const mod = await findModeratorStrict(params.id);
     const perms = normalizePermissions(body.permissions || body, normalizePermissions(mod.permissions));
-    q('UPDATE users SET permissions = ? WHERE id = ?').run(JSON.stringify(perms), mod.id);
-    logAudit(user.id, 'moderator.permissions', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email, permissions: perms }, ip);
-    return { ok: true, moderator: moderatorRowOf(findModeratorStrict(mod.id)) };
+    await q('UPDATE users SET permissions = ? WHERE id = ?').run(JSON.stringify(perms), mod.id);
+    await logAudit(user.id, 'moderator.permissions', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email, permissions: perms }, ip);
+    return { ok: true, moderator: await moderatorRowOf(await findModeratorStrict(mod.id)) };
   }, { owner: true });
 
   // تغيير كلمة مرور المشرف + إبطال جلساته الحالية فورًا
   r.post('/api/owner/moderators/:id/password', async ({ user, params, body, ip }) => {
-    const mod = findModeratorStrict(params.id);
+    const mod = await findModeratorStrict(params.id);
     const nextPw = password(body.password || body.next, mod.phone, { minLength: 12 });
     const hash = await hashPassword(nextPw);
-    q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, mod.id);
-    logAudit(user.id, 'moderator.change_password', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
+    await q('UPDATE users SET pass_hash = ?, token_ver = token_ver + 1 WHERE id = ?').run(hash, mod.id);
+    await logAudit(user.id, 'moderator.change_password', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
     return { ok: true, message: 'تم تحديث كلمة مرور المشرف وإبطال جلساته السابقة فورًا' };
   }, { owner: true });
 
   // إعادة تعيين المصادقة الثنائية لمشرف مقفل + إبطال جلساته لإلزامه بإعادة الإعداد عند الدخول التالي
-  r.post('/api/owner/moderators/:id/reset-2fa', ({ user, params, ip }) => {
-    const mod = findModeratorStrict(params.id);
-    tx(() => {
-      q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0, token_ver = token_ver + 1 WHERE id = ? AND role = 'moderator'")
+  r.post('/api/owner/moderators/:id/reset-2fa', async ({ user, params, ip }) => {
+    const mod = await findModeratorStrict(params.id);
+    await tx(async () => {
+      await q("UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_pending_secret_enc = '', totp_last_step = 0, token_ver = token_ver + 1 WHERE id = ? AND role = 'moderator'")
         .run(mod.id);
-      q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(mod.id);
+      await q('DELETE FROM totp_recovery_codes WHERE user_id = ?').run(mod.id);
     });
-    logAudit(user.id, 'moderator.reset_2fa', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
+    await logAudit(user.id, 'moderator.reset_2fa', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
     return {
       ok: true,
-      moderator: moderatorRowOf(findModeratorStrict(mod.id)),
+      moderator: await moderatorRowOf(await findModeratorStrict(mod.id)),
       message: 'تم إعادة تعيين المصادقة الثنائية للمشرف وإبطال جلساته الحالية؛ سيُطلب منه إعدادها مجددًا عند تسجيل الدخول.'
     };
   }, { owner: true });
 
   // إيقاف مؤقت (مع الإبطال الفوري للجلسة) أو إعادة تفعيل المشرف
-  r.post('/api/owner/moderators/:id/status', ({ user, params, body, ip }) => {
-    const mod = findModeratorStrict(params.id);
+  r.post('/api/owner/moderators/:id/status', async ({ user, params, body, ip }) => {
+    const mod = await findModeratorStrict(params.id);
     const nextStatus = oneOf(body.status, ['active', 'suspended'], 'حالة المشرف');
     if (nextStatus === 'active' && mod.status !== 'active') {
-      const activeCount = q("SELECT COUNT(*) n FROM users WHERE role = 'moderator' AND status = 'active'").get().n;
+      const activeCount = (await q("SELECT COUNT(*) n FROM users WHERE role = 'moderator' AND status = 'active'").get()).n;
       assertActiveModeratorLimit(activeCount, MAX_MODERATORS);
     }
     if (nextStatus === 'suspended') {
-      q("UPDATE users SET status = 'suspended', token_ver = token_ver + 1 WHERE id = ?").run(mod.id);
-      logAudit(user.id, 'moderator.suspend', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email, reason: body.reason || '' }, ip);
+      await q("UPDATE users SET status = 'suspended', token_ver = token_ver + 1 WHERE id = ?").run(mod.id);
+      await logAudit(user.id, 'moderator.suspend', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email, reason: body.reason || '' }, ip);
     } else {
-      q("UPDATE users SET status = 'active' WHERE id = ?").run(mod.id);
-      logAudit(user.id, 'moderator.reactivate', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
+      await q("UPDATE users SET status = 'active' WHERE id = ?").run(mod.id);
+      await logAudit(user.id, 'moderator.reactivate', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email }, ip);
     }
-    return { ok: true, moderator: moderatorRowOf(findModeratorStrict(mod.id)) };
+    return { ok: true, moderator: await moderatorRowOf(await findModeratorStrict(mod.id)) };
   }, { owner: true });
 
   // حذف المشرف نهائيًا من النظام + الإبطال الفوري لجلسته (مع بقاء سجل المراقبة محفوظًا)
-  r.delete('/api/owner/moderators/:id', ({ user, params, ip }) => {
-    const mod = findModeratorStrict(params.id);
-    q("DELETE FROM users WHERE id = ? AND role = 'moderator'").run(mod.id);
-    logAudit(user.id, 'moderator.delete', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email, phone: mod.phone }, ip);
+  r.delete('/api/owner/moderators/:id', async ({ user, params, ip }) => {
+    const mod = await findModeratorStrict(params.id);
+    await q("DELETE FROM users WHERE id = ? AND role = 'moderator'").run(mod.id);
+    await logAudit(user.id, 'moderator.delete', 'moderator', mod.id, { fullName: mod.full_name, email: mod.email, phone: mod.phone }, ip);
     return { ok: true, deletedId: mod.id };
   }, { owner: true });
 
   // 3. إدارة العملاء (قبول / رفض / حظر / تفعيل / تغيير باقة / معاينة)
-  r.get('/api/owner/clients', ({ query }) => {
+  r.get('/api/owner/clients', async ({ query }) => {
     const where = ["u.role = 'client'", 'u.is_demo = 0'];
     const args = [];
     if (query.status && ['pending', 'active', 'rejected', 'suspended'].includes(query.status)) {
@@ -369,15 +379,15 @@ module.exports = (r, app) => {
       }
     }
 
-    const counts = q(`SELECT
-        COUNT(*) allCount,
-        COALESCE(SUM(status = 'pending'), 0) pending,
-        COALESCE(SUM(status = 'active'), 0) active,
-        COALESCE(SUM(status = 'rejected'), 0) rejected,
-        COALESCE(SUM(status = 'suspended'), 0) suspended
+    const counts = await q(`SELECT
+        COUNT(*) AS "allCount",
+        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) pending,
+        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) active,
+        COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) rejected,
+        COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) suspended
       FROM users WHERE role = 'client' AND is_demo = 0`).get();
 
-    const rows = q(`SELECT u.*, r.full_name AS reviewer_name,
+    const rows = await q(`SELECT u.*, r.full_name AS reviewer_name,
         (SELECT COUNT(*) FROM products p WHERE p.user_id = u.id) AS products_count,
         (SELECT COUNT(*) FROM products p WHERE p.user_id = u.id AND p.approval_status = 'approved') AS approved_products_count,
         (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) AS orders_count,
@@ -388,27 +398,27 @@ module.exports = (r, app) => {
       ORDER BY CASE WHEN u.status = 'pending' THEN 0 ELSE 1 END, u.id DESC
       LIMIT 150`).all(...args);
 
-    return { clients: rows.map(clientRowOf), counts, total: rows.length };
+    return { clients: await Promise.all(rows.map(clientRowOf)), counts, total: rows.length };
   }, { owner: true });
 
-  r.get('/api/owner/clients/:id', ({ user, params, ip }) => {
-    const u = findClientStrict(params.id);
-    const products = q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id).map(model.productOf);
-    const orders = q('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id).map(model.orderOf);
+  r.get('/api/owner/clients/:id', async ({ user, params, ip }) => {
+    const u = await findClientStrict(params.id);
+    const products = (await q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id)).map(model.productOf);
+    const orders = (await q('SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(u.id)).map(model.orderOf);
     if (orders.length > 0 && logPiiAccess) {
-      logPiiAccess({ actorId: user.id, ownerUserId: u.id, action: 'owner_view_client_orders', targetType: 'order', count: orders.length, ip });
+      await logPiiAccess({ actorId: user.id, ownerUserId: u.id, action: 'owner_view_client_orders', targetType: 'order', count: orders.length, ip });
     }
-    const payments = model.paymentsOf(u.id);
-    const auditLogs = q(`SELECT a.*, adm.store_name AS admin_name, adm.phone AS admin_phone, adm.email AS admin_email, adm.role AS user_role
+    const payments = await model.paymentsOf(u.id);
+    const auditLogs = (await q(`SELECT a.*, adm.store_name AS admin_name, adm.phone AS admin_phone, adm.email AS admin_email, adm.role AS user_role
       FROM audit_log a LEFT JOIN users adm ON adm.id = a.admin_id
       WHERE a.target_type = 'user' AND a.target_id = ?
-      ORDER BY a.id DESC LIMIT 30`).all(u.id).map(model.auditOf);
+      ORDER BY a.id DESC LIMIT 30`).all(u.id)).map(model.auditOf);
 
     return {
-      client: clientRowOf(u),
+      client: await clientRowOf(u),
       settings: model.settingsOf(u),
-      plan: model.planOf(u),
-      counts: model.counts(u.id),
+      plan: await model.planOf(u),
+      counts: await model.counts(u.id),
       products,
       orders,
       payments,
@@ -417,12 +427,12 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   r.post('/api/owner/clients/:id/approve', async ({ user, params, ip }) => {
-    const u = findClientStrict(params.id);
+    const u = await findClientStrict(params.id);
     const now = nowIso();
-    q("UPDATE users SET status = 'active', reject_reason = '', reviewed_by = ?, reviewed_at = ? WHERE id = ?")
+    await q("UPDATE users SET status = 'active', reject_reason = '', reviewed_by = ?, reviewed_at = ? WHERE id = ?")
       .run(user.id, now, u.id);
-    logAudit(user.id, 'client.approve', 'user', u.id, { storeName: u.store_name, email: u.email || '', phone: u.phone }, ip);
-    notify(u.id, 'ok', 'تمت الموافقة على حسابك وتفعيله ✓', 'أهلًا بك في OrderFlow! يمكنك الآن تسجيل الدخول واستخدام جميع خدمات المنصة.', '#/dash');
+    await logAudit(user.id, 'client.approve', 'user', u.id, { storeName: u.store_name, email: u.email || '', phone: u.phone }, ip);
+    await notify(u.id, 'ok', 'تمت الموافقة على حسابك وتفعيله ✓', 'أهلًا بك في OrderFlow! يمكنك الآن تسجيل الدخول واستخدام جميع خدمات المنصة.', '#/dash');
     if (u.email && mailer) {
       await mailer.send({
         to: u.email,
@@ -433,16 +443,16 @@ module.exports = (r, app) => {
         text: `مرحبًا ${u.store_name}، تمت الموافقة على حسابك في OrderFlow ويمكنك الآن تسجيل الدخول.`
       });
     }
-    return { ok: true, client: clientRowOf(findClientStrict(u.id)) };
+    return { ok: true, client: await clientRowOf(await findClientStrict(u.id)) };
   }, { owner: true });
 
   r.post('/api/owner/clients/:id/reject', async ({ user, params, body, ip }) => {
-    const u = findClientStrict(params.id);
+    const u = await findClientStrict(params.id);
     const reason = text(body.reason || '', 'سبب الرفض', { max: 300, optional: true });
     const now = nowIso();
-    q("UPDATE users SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, token_ver = token_ver + 1 WHERE id = ?")
+    await q("UPDATE users SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ?, token_ver = token_ver + 1 WHERE id = ?")
       .run(reason, user.id, now, u.id);
-    logAudit(user.id, 'client.reject', 'user', u.id, { storeName: u.store_name, email: u.email || '', phone: u.phone, reason }, ip);
+    await logAudit(user.id, 'client.reject', 'user', u.id, { storeName: u.store_name, email: u.email || '', phone: u.phone, reason }, ip);
     if (u.email && mailer) {
       await mailer.send({
         to: u.email,
@@ -453,61 +463,61 @@ module.exports = (r, app) => {
         text: `مرحبًا ${u.store_name}، نعتذر لعدم قبول طلب تسجيلك حاليًا.${reason ? ` السبب: ${reason}` : ''}`
       });
     }
-    return { ok: true, client: clientRowOf(findClientStrict(u.id)) };
+    return { ok: true, client: await clientRowOf(await findClientStrict(u.id)) };
   }, { owner: true });
 
-  r.post('/api/owner/clients/:id/status', ({ user, params, body, ip }) => {
-    const u = findClientStrict(params.id);
+  r.post('/api/owner/clients/:id/status', async ({ user, params, body, ip }) => {
+    const u = await findClientStrict(params.id);
     const st = oneOf(body.status, ['active', 'suspended', 'pending', 'rejected'], 'حالة الحساب');
     const reason = text(body.reason || '', 'السبب', { max: 300, optional: true });
     if (st === 'suspended' || st === 'rejected') {
-      q('UPDATE users SET status = ?, reject_reason = ?, token_ver = token_ver + 1, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
+      await q('UPDATE users SET status = ?, reject_reason = ?, token_ver = token_ver + 1, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
         .run(st, reason, user.id, nowIso(), u.id);
     } else {
-      q('UPDATE users SET status = ?, reject_reason = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
+      await q('UPDATE users SET status = ?, reject_reason = ?, reviewed_by = ?, reviewed_at = ? WHERE id = ?')
         .run(st, '', user.id, nowIso(), u.id);
     }
     const action = st === 'suspended' ? 'client.suspend' : st === 'rejected' ? 'client.reject' : 'client.reactivate';
-    logAudit(user.id, action, 'user', u.id, { status: st, reason, storeName: u.store_name, email: u.email || '' }, ip);
-    return { ok: true, client: clientRowOf(findClientStrict(u.id)) };
+    await logAudit(user.id, action, 'user', u.id, { status: st, reason, storeName: u.store_name, email: u.email || '' }, ip);
+    return { ok: true, client: await clientRowOf(await findClientStrict(u.id)) };
   }, { owner: true });
 
-  r.post('/api/owner/clients/:id/plan', ({ user, params, body, ip }) => {
-    const u = findClientStrict(params.id);
+  r.post('/api/owner/clients/:id/plan', async ({ user, params, body, ip }) => {
+    const u = await findClientStrict(params.id);
     const normalizedPlan = body.plan === 'ent' ? 'business' : body.plan;
     const targetPlan = PLANS[oneOf(normalizedPlan, Object.keys(PLANS), 'الباقة')];
     const cycle = body.cycle === 'yearly' ? 'yearly' : 'monthly';
     const expiresAt = targetPlan.id === 'free' ? null : new Date(Date.now() + (cycle === 'yearly' ? 365 : 30) * DAY_MS).toISOString();
     const prevPlan = u.plan;
-    q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ? WHERE id = ?').run(targetPlan.id, cycle, expiresAt, u.id);
-    logAudit(user.id, 'client.change_plan', 'user', u.id, { from: prevPlan, to: targetPlan.id, cycle, storeName: u.store_name }, ip);
-    notify(u.id, 'ok', `تم تحديث باقة متجرك إلى «${targetPlan.name}»`, `تم تفعيل ${targetPlan.name} بواسطة مالك المنصة.`, '#/pay');
-    const fresh = findClientStrict(u.id);
-    return { ok: true, client: clientRowOf(fresh), plan: model.planOf(fresh) };
+    await q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ? WHERE id = ?').run(targetPlan.id, cycle, expiresAt, u.id);
+    await logAudit(user.id, 'client.change_plan', 'user', u.id, { from: prevPlan, to: targetPlan.id, cycle, storeName: u.store_name }, ip);
+    await notify(u.id, 'ok', `تم تحديث باقة متجرك إلى «${targetPlan.name}»`, `تم تفعيل ${targetPlan.name} بواسطة مالك المنصة.`, '#/pay');
+    const fresh = await findClientStrict(u.id);
+    return { ok: true, client: await clientRowOf(fresh), plan: await model.planOf(fresh) };
   }, { owner: true });
 
-  r.post('/api/owner/clients/:id/impersonate', ({ user, params, ip }) => {
-    const u = findClientStrict(params.id);
+  r.post('/api/owner/clients/:id/impersonate', async ({ user, params, ip }) => {
+    const u = await findClientStrict(params.id);
     const token = session.issueImpersonation(user, u);
-    logAudit(user.id, 'client.impersonate', 'user', u.id, { storeName: u.store_name, phone: u.phone, readOnly: true }, ip);
+    await logAudit(user.id, 'client.impersonate', 'user', u.id, { storeName: u.store_name, phone: u.phone, readOnly: true }, ip);
     return {
       ok: true,
       token,
       impersonationToken: token,
       readOnly: true,
-      client: clientRowOf(u),
-      me: model.meOf({ ...u, _impersonatedBy: user.id, _readOnly: true })
+      client: await clientRowOf(u),
+      me: await model.meOf({ ...u, _impersonatedBy: user.id, _readOnly: true })
     };
   }, { owner: true });
 
   // 4. إعدادات المنصة العامة والنسخ الاحتياطي (حصريًا للمالك)
-  r.get('/api/owner/settings', () => ({
-    settings: getPlatformSettings(),
+  r.get('/api/owner/settings', async () => ({
+    settings: await getPlatformSettings(),
     backups: app.listBackups ? app.listBackups().map(sanitizeBackupRow) : [],
-    systemStatus: systemStatusOf()
+    systemStatus: await systemStatusOf()
   }), { owner: true });
 
-  r.put('/api/owner/settings', ({ user, body, ip }) => {
+  r.put('/api/owner/settings', async ({ user, body, ip }) => {
     const allowed = {
       platform_name: (v) => text(v, 'اسم المنصة', { min: 2, max: 60 }),
       platform_legal_name: (v) => text(v, 'الاسم القانوني للمنصة', { min: 2, max: 120 }),
@@ -528,17 +538,17 @@ module.exports = (r, app) => {
     for (const [key, validate] of Object.entries(allowed)) {
       if (body[key] !== undefined) {
         const val = validate(body[key]);
-        setPlatformSetting(key, val);
+        await setPlatformSetting(key, val);
         updated[key] = val;
       }
     }
-    logAudit(user.id, 'platform.settings_update', 'platform', null, updated, ip);
-    return { ok: true, settings: getPlatformSettings(), systemStatus: systemStatusOf() };
+    await logAudit(user.id, 'platform.settings_update', 'platform', null, updated, ip);
+    return { ok: true, settings: await getPlatformSettings(), systemStatus: await systemStatusOf() };
   }, { owner: true });
 
   // إرسال إيميل تجريبي للمالك للتحقق من إعدادات البريد الإلكتروني
   r.post('/api/owner/mail/test', async ({ user, body, ip }) => {
-    const to = email(body?.to) || user.email || getPlatformSettings().support_email;
+    const to = email(body?.to) || user.email || (await getPlatformSettings()).support_email;
     if (!to) throw bad('أضف بريدًا إلكترونيًا لحساب المالك أو في إعدادات المنصة أولًا');
     const result = await mailer.send({
       to,
@@ -546,7 +556,7 @@ module.exports = (r, app) => {
       type: 'contact',
       text: `هذه رسالة اختبار للتأكد من عمل مزوّد البريد الإلكتروني (${mailer.activeProvider}) بنجاح في منصة OrderFlow.`
     });
-    logAudit(user.id, 'platform.mail_test', 'mail', null, { to, provider: result.provider, delivered: result.delivered }, ip);
+    await logAudit(user.id, 'platform.mail_test', 'mail', null, { to, provider: result.provider, delivered: result.delivered }, ip);
     return {
       ok: Boolean(result.delivered || isNonDeliveryMailProvider(result.provider)),
       provider: result.provider,
@@ -557,8 +567,8 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   // النسخ الاحتياطي لقاعدة البيانات (VACUUM INTO مشفّر بـ AES-256-GCM عند توفر المفتاح + رفع اختياري إلى S3)
-  r.get('/api/owner/backups', () => {
-    const plat = getPlatformSettings();
+  r.get('/api/owner/backups', async () => {
+    const plat = await getPlatformSettings();
     const s3Configured = Boolean(cfg.backupS3Endpoint && cfg.backupS3Bucket && cfg.backupS3AccessKey && cfg.backupS3Secret);
     return {
       backups: app.listBackups ? app.listBackups().map(sanitizeBackupRow) : [],
@@ -573,14 +583,14 @@ module.exports = (r, app) => {
     };
   }, { owner: true });
 
-  r.post('/api/owner/backup', ({ user, ip }) => {
-    if (limiter && !limiter.hit(`backup:${user.id}`, 10, 600_000)) {
+  r.post('/api/owner/backup', async ({ user, ip }) => {
+    if (limiter && !(await limiter.hit(`backup:${user.id}`, 10, 600_000))) {
       throw new HttpError(429, 'طلبات النسخ الاحتياطي متكررة، انتظر ١٠ دقائق ثم حاول مجددًا.', { code: 'RATE_LIMITED' });
     }
-    const backup = sanitizeBackupRow(app.createBackup());
+    const backup = sanitizeBackupRow(await app.createBackup());
     const backups = app.listBackups().map(sanitizeBackupRow);
-    logAudit(user.id, 'platform.backup_create', 'database', null, { file: backup.filename, size: backup.size, encrypted: Boolean(backup.encrypted) }, ip);
-    return { ok: true, backup, backups, systemStatus: systemStatusOf() };
+    await logAudit(user.id, 'platform.backup_create', 'database', null, { file: backup.filename, size: backup.size, encrypted: Boolean(backup.encrypted) }, ip);
+    return { ok: true, backup, backups, systemStatus: await systemStatusOf() };
   }, { owner: true });
 
   // 4b. سجل الوصول للبيانات الشخصية (PII Access Log — الامتثال لسياسة أمازون SP-API DPP والقانون ١٥١/٢٠٢٠)
@@ -610,10 +620,10 @@ module.exports = (r, app) => {
     return { sql: where.join(' AND '), args };
   };
 
-  r.get('/api/owner/pii-log', ({ query }) => {
+  r.get('/api/owner/pii-log', async ({ query }) => {
     const { sql, args } = buildPiiLogQuery(query);
     const limit = Math.min(500, Math.max(10, Number(query.limit) || 150));
-    const rows = q(`SELECT p.*,
+    const rows = await q(`SELECT p.*,
         act.store_name AS actor_name, act.role AS actor_role, act.email AS actor_email,
         own.store_name AS merchant_name
       FROM pii_access_log p
@@ -639,9 +649,9 @@ module.exports = (r, app) => {
     return { logs, items: logs, total: logs.length };
   }, { owner: true });
 
-  r.get('/api/owner/pii-log/export.csv', ({ query, res }) => {
+  r.get('/api/owner/pii-log/export.csv', async ({ query, res }) => {
     const { sql, args } = buildPiiLogQuery(query);
-    const rows = q(`SELECT p.*,
+    const rows = await q(`SELECT p.*,
         act.store_name AS actor_name, act.role AS actor_role,
         own.store_name AS merchant_name
       FROM pii_access_log p
@@ -658,7 +668,7 @@ module.exports = (r, app) => {
   }, { owner: true });
 
   // 4c. التنبيهات الأمنية (Security Events)
-  r.get('/api/owner/security', ({ query }) => {
+  r.get('/api/owner/security', async ({ query }) => {
     const where = ['1 = 1'];
     const args = [];
     if (query.severity && ['low', 'medium', 'high', 'critical'].includes(query.severity)) {
@@ -668,7 +678,7 @@ module.exports = (r, app) => {
     if (query.unacked === '1') {
       where.push('e.acknowledged_at IS NULL');
     }
-    const rows = q(`SELECT e.*, u.full_name AS ack_by_name
+    const rows = await q(`SELECT e.*, u.full_name AS ack_by_name
       FROM security_events e
       LEFT JOIN users u ON u.id = e.acknowledged_by
       WHERE ${where.join(' AND ')}
@@ -688,22 +698,22 @@ module.exports = (r, app) => {
         createdAt: e.created_at
       };
     });
-    const unackCount = q('SELECT COUNT(*) n FROM security_events WHERE acknowledged_at IS NULL').get().n;
+    const unackCount = (await q('SELECT COUNT(*) n FROM security_events WHERE acknowledged_at IS NULL').get()).n;
     return { events, unackCount };
   }, { owner: true });
 
-  r.post('/api/owner/security/:id/ack', ({ user, params, ip }) => {
+  r.post('/api/owner/security/:id/ack', async ({ user, params, ip }) => {
     const id = integer(params.id, 'معرّف التنبيه', { min: 1 });
-    const row = q('SELECT * FROM security_events WHERE id = ?').get(id);
+    const row = await q('SELECT * FROM security_events WHERE id = ?').get(id);
     if (!row) throw new HttpError(404, 'التنبيه الأمني غير موجود');
     const now = nowIso();
-    q('UPDATE security_events SET acknowledged_at = ?, acknowledged_by = ? WHERE id = ?').run(now, user.id, id);
-    logAudit(user.id, 'security.event_ack', 'security_event', id, { title: row.title, severity: row.severity }, ip);
+    await q('UPDATE security_events SET acknowledged_at = ?, acknowledged_by = ? WHERE id = ?').run(now, user.id, id);
+    await logAudit(user.id, 'security.event_ack', 'security_event', id, { title: row.title, severity: row.severity }, ip);
     return { ok: true, id, acknowledgedAt: now };
   }, { owner: true });
 
   // 5. سجل المراقبة الشامل (Audit Log) مع تصفية حسب المشرف أو الدور أو الإجراء
-  r.get('/api/owner/audit', ({ query }) => {
+  r.get('/api/owner/audit', async ({ query }) => {
     const where = ['1 = 1'];
     const args = [];
     if (query.action) {
@@ -725,39 +735,39 @@ module.exports = (r, app) => {
       args.push(like, like, like, like);
     }
     const limit = Math.min(250, Math.max(10, Number(query.limit) || 120));
-    const logs = q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
+    const logs = (await q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
       FROM audit_log a LEFT JOIN users u ON u.id = a.admin_id
       WHERE ${where.join(' AND ')}
-      ORDER BY a.id DESC LIMIT ?`).all(...args, limit).map(model.auditOf);
+      ORDER BY a.id DESC LIMIT ?`).all(...args, limit)).map(model.auditOf);
 
-    const moderators = q("SELECT id, full_name, email, status FROM users WHERE role = 'moderator' ORDER BY id ASC").all();
+    const moderators = await q("SELECT id, full_name, email, status FROM users WHERE role = 'moderator' ORDER BY id ASC").all();
     return { logs, items: logs, moderators };
   }, { owner: true });
 
   // 6. مسارات الاعتماد والمدفوعات والكوبونات تحت /api/owner/*
-  r.get('/api/owner/approvals', ({ user, query, ip }) => {
+  r.get('/api/owner/approvals', async ({ user, query, ip }) => {
     const statusFilter = ['pending', 'approved', 'rejected', 'all'].includes(query.status) ? query.status : 'pending';
     const typeFilter = ['all', 'product', 'order'].includes(query.type) ? query.type : 'all';
     const whereSql = statusFilter === 'all' ? 'u.is_demo = 0' : 'u.is_demo = 0 AND x.approval_status = ?';
     const args = statusFilter === 'all' ? [] : [statusFilter];
 
     const products = (typeFilter === 'all' || typeFilter === 'product')
-      ? q(`SELECT x.*, u.store_name, u.phone AS user_phone FROM products x JOIN users u ON u.id = x.user_id WHERE ${whereSql} ORDER BY x.id DESC LIMIT 100`).all(...args).map((p) => ({
+      ? (await q(`SELECT x.*, u.store_name, u.phone AS user_phone FROM products x JOIN users u ON u.id = x.user_id WHERE ${whereSql} ORDER BY x.id DESC LIMIT 100`).all(...args)).map((p) => ({
         ...model.productOf(p), userId: p.user_id, storeName: p.store_name, storePhone: p.user_phone
       }))
       : [];
     const orders = (typeFilter === 'all' || typeFilter === 'order')
-      ? q(`SELECT x.*, u.store_name, u.phone AS user_phone FROM orders x JOIN users u ON u.id = x.user_id WHERE ${whereSql} ORDER BY x.id DESC LIMIT 100`).all(...args).map((o) => ({
+      ? (await q(`SELECT x.*, u.store_name, u.phone AS user_phone FROM orders x JOIN users u ON u.id = x.user_id WHERE ${whereSql} ORDER BY x.id DESC LIMIT 100`).all(...args)).map((o) => ({
         ...model.orderOf(o), userId: o.user_id, storeName: o.store_name, storePhone: o.user_phone
       }))
       : [];
     if (orders.length > 0 && logPiiAccess) {
-      logPiiAccess({ actorId: user.id, ownerUserId: null, action: 'owner_view_approvals_orders', targetType: 'order', count: orders.length, ip });
+      await logPiiAccess({ actorId: user.id, ownerUserId: null, action: 'owner_view_approvals_orders', targetType: 'order', count: orders.length, ip });
     }
     return { products, orders };
   }, { owner: true });
 
-  r.get('/api/owner/payments', ({ query }) => {
+  r.get('/api/owner/payments', async ({ query }) => {
     const where = ['u.is_demo = 0'];
     const args = [];
     if (query.status && ['paid', 'pending', 'failed', 'cancelled', 'review', 'refunded'].includes(query.status)) {
@@ -770,15 +780,15 @@ module.exports = (r, app) => {
       where.push(`(p.tx_ref LIKE ? ESCAPE '\\' OR u.store_name LIKE ? ESCAPE '\\' OR u.phone LIKE ? ESCAPE '\\')`);
       args.push(like, like, like);
     }
-    const payments = q(`SELECT p.*, u.store_name, u.phone AS user_phone
+    const payments = (await q(`SELECT p.*, u.store_name, u.phone AS user_phone
       FROM plan_payments p JOIN users u ON u.id = p.user_id
-      WHERE ${where.join(' AND ')} ORDER BY p.id DESC LIMIT 100`).all(...args).map(model.paymentOf);
-    const summary = q(`SELECT
-        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.amount ELSE 0 END), 0) totalPaid,
-        COALESCE(SUM(p.status = 'paid'), 0) countPaid,
-        COALESCE(SUM(p.status = 'pending'), 0) countPending,
-        COALESCE(SUM(p.status IN ('failed', 'cancelled', 'review')), 0) countFailed,
-        COALESCE(SUM(p.status = 'refunded'), 0) countRefunded
+      WHERE ${where.join(' AND ')} ORDER BY p.id DESC LIMIT 100`).all(...args)).map(model.paymentOf);
+    const summary = await q(`SELECT
+        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN p.amount ELSE 0 END), 0) AS "totalPaid",
+        COALESCE(SUM(CASE WHEN p.status = 'paid' THEN 1 ELSE 0 END), 0) AS "countPaid",
+        COALESCE(SUM(CASE WHEN p.status = 'pending' THEN 1 ELSE 0 END), 0) AS "countPending",
+        COALESCE(SUM(CASE WHEN p.status IN ('failed', 'cancelled', 'review') THEN 1 ELSE 0 END), 0) AS "countFailed",
+        COALESCE(SUM(CASE WHEN p.status = 'refunded' THEN 1 ELSE 0 END), 0) AS "countRefunded"
       FROM plan_payments p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0`).get();
     return {
       payments,
@@ -792,77 +802,77 @@ module.exports = (r, app) => {
     };
   }, { owner: true });
 
-  r.post('/api/owner/payments/:id/refund', ({ user, params, body, ip }) => {
+  r.post('/api/owner/payments/:id/refund', async ({ user, params, body, ip }) => {
     const id = integer(params.id, 'معرّف العملية', { min: 1 });
     const reason = text(body?.reason || 'استرداد بناءً على طلب العميل', 'سبب الاسترداد', { max: 300, optional: true });
     const downgrade = body?.downgrade !== false;
-    const row = q('SELECT * FROM plan_payments WHERE id = ?').get(id);
+    const row = await q('SELECT * FROM plan_payments WHERE id = ?').get(id);
     if (!row) throw new HttpError(404, 'عملية الدفع غير موجودة');
     if (row.status !== 'paid') throw new HttpError(409, 'لا يمكن استرداد إلا العمليات المدفوعة فقط');
 
     const now = nowIso();
-    tx(() => {
-      q("UPDATE plan_payments SET status = 'refunded', updated_at = ? WHERE id = ?").run(now, row.id);
+    await tx(async () => {
+      await q("UPDATE plan_payments SET status = 'refunded', updated_at = ? WHERE id = ?").run(now, row.id);
       if (downgrade) {
-        q("UPDATE users SET plan = 'free', plan_cycle = 'monthly', plan_expires_at = NULL WHERE id = ? AND plan = ?")
+        await q("UPDATE users SET plan = 'free', plan_cycle = 'monthly', plan_expires_at = NULL WHERE id = ? AND plan = ?")
           .run(row.user_id, row.plan);
       }
     });
-    logAudit(user.id, 'payment.refund', 'payment', row.id, {
+    await logAudit(user.id, 'payment.refund', 'payment', row.id, {
       txRef: row.tx_ref,
       amount: row.amount,
       userId: row.user_id,
       reason,
       downgrade
     }, ip);
-    notify(
+    await notify(
       row.user_id,
       'info',
       `تم تسجيل استرداد عملية الدفع #${row.tx_ref}`,
       reason || 'تم استرداد قيمة الاشتراك بنجاح.',
       '#/pay'
     );
-    const fresh = q('SELECT p.*, u.store_name, u.phone AS user_phone FROM plan_payments p JOIN users u ON u.id = p.user_id WHERE p.id = ?').get(row.id);
+    const fresh = await q('SELECT p.*, u.store_name, u.phone AS user_phone FROM plan_payments p JOIN users u ON u.id = p.user_id WHERE p.id = ?').get(row.id);
     return { ok: true, payment: model.paymentOf(fresh) };
   }, { owner: true });
 
-  r.post('/api/owner/payments/:id/review', ({ user, params, body, ip }) => {
+  r.post('/api/owner/payments/:id/review', async ({ user, params, body, ip }) => {
     const id = integer(params.id, 'معرّف العملية', { min: 1 });
     const decision = oneOf(body?.decision, ['approve', 'reject'], 'قرار المراجعة');
     const note = text(body?.note || '', 'ملاحظة المراجعة', { max: 300, optional: true });
     const now = nowIso();
-    const prevRow = tx(() => {
-      const row = q('SELECT * FROM plan_payments WHERE id = ?').get(id);
+    const prevRow = await tx(async () => {
+      const row = await q('SELECT * FROM plan_payments WHERE id = ?').get(id);
       if (!row) throw new HttpError(404, 'عملية الدفع غير موجودة');
       if (row.status !== 'pending' && row.status !== 'review') {
         throw new HttpError(409, 'يمكن مراجعة العمليات المعلّقة أو قيد المراجعة فقط.');
       }
       if (decision === 'approve') {
-        const targetUser = q('SELECT * FROM users WHERE id = ?').get(row.user_id);
+        const targetUser = await q('SELECT * FROM users WHERE id = ?').get(row.user_id);
         if (!targetUser) throw new HttpError(404, 'صاحب العملية غير موجود');
         const days = row.cycle === 'yearly' ? 365 : 30;
         const current = targetUser.plan === row.plan && targetUser.plan_expires_at ? Date.parse(targetUser.plan_expires_at) : 0;
         const start = Math.max(Date.now(), current || 0);
         const startIso = new Date(start).toISOString();
         const endIso = new Date(start + days * DAY_MS).toISOString();
-        const nextReceiptNo = row.receipt_no || Number(q('SELECT COALESCE(MAX(receipt_no), 0) + 1 AS n FROM plan_payments').get().n);
-        const upd = q("UPDATE plan_payments SET status = 'paid', receipt_no = ?, period_start = ?, period_end = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'review')")
+        const nextReceiptNo = row.receipt_no || Number((await q('SELECT COALESCE(MAX(receipt_no), 0) + 1 AS n FROM plan_payments').get()).n);
+        const upd = await q("UPDATE plan_payments SET status = 'paid', receipt_no = ?, period_start = ?, period_end = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'review')")
           .run(nextReceiptNo, startIso, endIso, now, row.id);
         if (upd.changes !== 1) throw new HttpError(409, 'تمت معالجة عملية الدفع بالفعل.');
-        q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ?, default_pay_method = ?, auto_renew = 0 WHERE id = ?')
+        await q('UPDATE users SET plan = ?, plan_cycle = ?, plan_expires_at = ?, default_pay_method = ?, auto_renew = 0 WHERE id = ?')
           .run(row.plan, row.cycle, endIso, row.method, row.user_id);
       } else {
-        const upd = q("UPDATE plan_payments SET status = 'failed', updated_at = ? WHERE id = ? AND status IN ('pending', 'review')")
+        const upd = await q("UPDATE plan_payments SET status = 'failed', updated_at = ? WHERE id = ? AND status IN ('pending', 'review')")
           .run(now, row.id);
         if (upd.changes !== 1) throw new HttpError(409, 'تمت معالجة عملية الدفع بالفعل.');
         if (row.coupon) {
-          q('UPDATE coupons SET used_count = MAX(0, used_count - 1) WHERE code = ?').run(row.coupon);
+          await q('UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END WHERE code = ?').run(row.coupon);
         }
       }
       return row;
     });
 
-    logAudit(user.id, decision === 'approve' ? 'payment.review_approve' : 'payment.review_reject', 'payment', prevRow.id, {
+    await logAudit(user.id, decision === 'approve' ? 'payment.review_approve' : 'payment.review_reject', 'payment', prevRow.id, {
       txRef: prevRow.tx_ref,
       amount: prevRow.amount,
       currency: prevRow.currency || 'EGP',
@@ -871,22 +881,22 @@ module.exports = (r, app) => {
       decision,
       note
     }, ip);
-    notify(
+    await notify(
       prevRow.user_id,
       decision === 'approve' ? 'ok' : 'warning',
       decision === 'approve' ? `تمت الموافقة على عملية الدفع #${prevRow.tx_ref} وتفعيل الباقة ✓` : `لم يتم اعتماد عملية الدفع #${prevRow.tx_ref}`,
       note || (decision === 'approve' ? 'تمت مراجعة الدفع وتفعيل اشتراكك بنجاح.' : 'يرجى مراجعة فريق الدعم أو إعادة المحاولة.'),
       '#/pay'
     );
-    const fresh = q('SELECT p.*, u.store_name, u.phone AS user_phone FROM plan_payments p JOIN users u ON u.id = p.user_id WHERE p.id = ?').get(prevRow.id);
+    const fresh = await q('SELECT p.*, u.store_name, u.phone AS user_phone FROM plan_payments p JOIN users u ON u.id = p.user_id WHERE p.id = ?').get(prevRow.id);
     return { ok: true, decision, payment: model.paymentOf(fresh) };
   }, { owner: true });
 
-  r.get('/api/owner/coupons', () => ({
-    coupons: q('SELECT * FROM coupons ORDER BY id DESC').all().map(model.couponOf)
+  r.get('/api/owner/coupons', async () => ({
+    coupons: (await q('SELECT * FROM coupons ORDER BY id DESC').all()).map(model.couponOf)
   }), { owner: true });
 
-  r.post('/api/owner/coupons', ({ user, body, ip }) => {
+  r.post('/api/owner/coupons', async ({ user, body, ip }) => {
     const code = latin(text(body.code, 'كود الكوبون', { min: 2, max: 30 })).toUpperCase().replace(/\s+/g, '');
     if (!/^[A-Z0-9_-]{2,30}$/.test(code)) throw bad('كود الكوبون يجب أن يتكون من حروف إنجليزية وأرقام فقط');
     const type = oneOf(body.type || 'pct', ['pct', 'fixed'], 'نوع الخصم');
@@ -898,18 +908,18 @@ module.exports = (r, app) => {
     const expiresAt = body.expiresAt ? String(body.expiresAt).trim() : null;
     let id;
     try {
-      id = Number(q('INSERT INTO coupons (code, type, value, desc, once_per_user, active, max_uses, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, nowIso()).lastInsertRowid);
+      id = Number((await q('INSERT INTO coupons (code, type, value, "desc", once_per_user, active, max_uses, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+        .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, nowIso())).lastInsertRowid);
     } catch (e) {
       if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
       throw e;
     }
-    logAudit(user.id, 'coupon.create', 'coupon', id, { code, type, value }, ip);
-    return { ok: true, coupon: model.couponOf(q('SELECT * FROM coupons WHERE id = ?').get(id)) };
+    await logAudit(user.id, 'coupon.create', 'coupon', id, { code, type, value }, ip);
+    return { ok: true, coupon: model.couponOf(await q('SELECT * FROM coupons WHERE id = ?').get(id)) };
   }, { owner: true });
 
-  r.put('/api/owner/coupons/:id', ({ user, params, body, ip }) => {
-    const cur = q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
+  r.put('/api/owner/coupons/:id', async ({ user, params, body, ip }) => {
+    const cur = await q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
     if (!cur) throw new HttpError(404, 'الكوبون غير موجود');
     const code = body.code !== undefined ? latin(text(body.code, 'كود الكوبون', { min: 2, max: 30 })).toUpperCase().replace(/\s+/g, '') : cur.code;
     if (!/^[A-Z0-9_-]{2,30}$/.test(code)) throw bad('كود الكوبون يجب أن يتكون من حروف إنجليزية وأرقام فقط');
@@ -922,21 +932,21 @@ module.exports = (r, app) => {
     const maxUses = body.maxUses !== undefined ? (body.maxUses === '' || body.maxUses == null ? null : integer(body.maxUses, 'الحد الأقصى', { min: 1, max: 1_000_000 })) : cur.max_uses;
     const expiresAt = body.expiresAt !== undefined ? (body.expiresAt ? String(body.expiresAt).trim() : null) : cur.expires_at;
     try {
-      q('UPDATE coupons SET code = ?, type = ?, value = ?, desc = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
+      await q('UPDATE coupons SET code = ?, type = ?, value = ?, "desc" = ?, once_per_user = ?, active = ?, max_uses = ?, expires_at = ? WHERE id = ?')
         .run(code, type, value, desc, oncePerUser, active, maxUses, expiresAt, cur.id);
     } catch (e) {
       if (/UNIQUE/i.test(e.message)) throw new HttpError(409, 'كود الكوبون موجود بالفعل');
       throw e;
     }
-    logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code, type, value, active: Boolean(active), oncePerUser: Boolean(oncePerUser), expiresAt }, ip);
-    return { ok: true, coupon: model.couponOf(q('SELECT * FROM coupons WHERE id = ?').get(cur.id)) };
+    await logAudit(user.id, 'coupon.update', 'coupon', cur.id, { code, type, value, active: Boolean(active), oncePerUser: Boolean(oncePerUser), expiresAt }, ip);
+    return { ok: true, coupon: model.couponOf(await q('SELECT * FROM coupons WHERE id = ?').get(cur.id)) };
   }, { owner: true });
 
-  r.delete('/api/owner/coupons/:id', ({ user, params, ip }) => {
-    const cur = q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
+  r.delete('/api/owner/coupons/:id', async ({ user, params, ip }) => {
+    const cur = await q('SELECT * FROM coupons WHERE id = ? OR code = ?').get(Number(params.id) || 0, String(params.id).toUpperCase());
     if (!cur) throw new HttpError(404, 'الكوبون غير موجود');
-    q('DELETE FROM coupons WHERE id = ?').run(cur.id);
-    logAudit(user.id, 'coupon.delete', 'coupon', cur.id, { code: cur.code }, ip);
+    await q('DELETE FROM coupons WHERE id = ?').run(cur.id);
+    await logAudit(user.id, 'coupon.delete', 'coupon', cur.id, { code: cur.code }, ip);
     return { ok: true };
   }, { owner: true });
 
@@ -957,7 +967,7 @@ module.exports = (r, app) => {
     updatedAt: t.updated_at || null
   });
 
-  r.get('/api/owner/tickets', ({ query }) => {
+  r.get('/api/owner/tickets', async ({ query }) => {
     const where = ['1 = 1'];
     const args = [];
     if (query.status && ['open', 'in_progress', 'resolved', 'closed'].includes(query.status)) {
@@ -970,37 +980,37 @@ module.exports = (r, app) => {
       where.push(`(t.name LIKE ? ESCAPE '\\' OR t.contact LIKE ? ESCAPE '\\' OR t.subject LIKE ? ESCAPE '\\' OR t.message LIKE ? ESCAPE '\\')`);
       args.push(like, like, like, like);
     }
-    const tickets = q(`SELECT t.*, u.store_name, rep.full_name AS replier_name
+    const tickets = (await q(`SELECT t.*, u.store_name, rep.full_name AS replier_name
       FROM support_tickets t
       LEFT JOIN users u ON u.id = t.user_id
       LEFT JOIN users rep ON rep.id = t.replied_by
       WHERE ${where.join(' AND ')}
       ORDER BY CASE WHEN t.status = 'open' THEN 0 WHEN t.status = 'in_progress' THEN 1 ELSE 2 END, t.id DESC
-      LIMIT 150`).all(...args).map(ticketRowOf);
-    const counts = q(`SELECT
-        COUNT(*) allCount,
-        COALESCE(SUM(status = 'open'), 0) open,
-        COALESCE(SUM(status = 'in_progress'), 0) inProgress,
-        COALESCE(SUM(status = 'resolved'), 0) resolved,
-        COALESCE(SUM(status = 'closed'), 0) closed
+      LIMIT 150`).all(...args)).map(ticketRowOf);
+    const counts = await q(`SELECT
+        COUNT(*) AS "allCount",
+        COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) open,
+        COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0) AS "inProgress",
+        COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0) resolved,
+        COALESCE(SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END), 0) closed
       FROM support_tickets`).get();
     return { tickets, counts };
   }, { owner: true });
 
   r.post('/api/owner/tickets/:id/reply', async ({ user, params, body, ip }) => {
     const id = integer(params.id, 'رقم التذكرة', { min: 1 });
-    const ticket = q('SELECT * FROM support_tickets WHERE id = ?').get(id);
+    const ticket = await q('SELECT * FROM support_tickets WHERE id = ?').get(id);
     if (!ticket) throw new HttpError(404, 'تذكرة الدعم غير موجودة');
     const reply = text(body.reply, 'نص الرد', { min: 2, max: 2000 });
     const status = body.status !== undefined
       ? oneOf(body.status, ['open', 'in_progress', 'resolved', 'closed'], 'حالة التذكرة')
       : 'resolved';
     const now = nowIso();
-    q('UPDATE support_tickets SET reply = ?, replied_by = ?, status = ?, updated_at = ? WHERE id = ?')
+    await q('UPDATE support_tickets SET reply = ?, replied_by = ?, status = ?, updated_at = ? WHERE id = ?')
       .run(reply, user.id, status, now, ticket.id);
-    logAudit(user.id, 'ticket.reply', 'ticket', ticket.id, { subject: ticket.subject, status, userId: ticket.user_id }, ip);
+    await logAudit(user.id, 'ticket.reply', 'ticket', ticket.id, { subject: ticket.subject, status, userId: ticket.user_id }, ip);
     if (ticket.user_id) {
-      notify(
+      await notify(
         ticket.user_id,
         status === 'resolved' || status === 'closed' ? 'ok' : 'info',
         `تم الرد على تذكرة الدعم #${ticket.id}`,
@@ -1017,7 +1027,7 @@ module.exports = (r, app) => {
         });
       } catch (_) {}
     }
-    const fresh = q(`SELECT t.*, u.store_name, rep.full_name AS replier_name
+    const fresh = await q(`SELECT t.*, u.store_name, rep.full_name AS replier_name
       FROM support_tickets t
       LEFT JOIN users u ON u.id = t.user_id
       LEFT JOIN users rep ON rep.id = t.replied_by
@@ -1044,7 +1054,7 @@ module.exports = (r, app) => {
     updatedAt: s.updated_at || null
   });
 
-  r.get('/api/owner/services', ({ query }) => {
+  r.get('/api/owner/services', async ({ query }) => {
     const where = ['1 = 1'];
     const args = [];
     if (query.status && ['pending', 'scheduled', 'in_progress', 'completed', 'cancelled'].includes(query.status)) {
@@ -1057,35 +1067,35 @@ module.exports = (r, app) => {
       where.push(`(s.ref_code LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' OR s.phone LIKE ? ESCAPE '\\' OR s.store_name LIKE ? ESCAPE '\\' OR s.service_title LIKE ? ESCAPE '\\')`);
       args.push(like, like, like, like, like);
     }
-    const requests = q(`SELECT s.*, u.store_name AS user_store_name
+    const requests = (await q(`SELECT s.*, u.store_name AS user_store_name
       FROM service_requests s
       LEFT JOIN users u ON u.id = s.user_id
       WHERE ${where.join(' AND ')}
       ORDER BY CASE WHEN s.status = 'pending' THEN 0 WHEN s.status IN ('scheduled', 'in_progress') THEN 1 ELSE 2 END, s.id DESC
-      LIMIT 150`).all(...args).map(serviceRowOf);
-    const counts = q(`SELECT
-        COUNT(*) allCount,
-        COALESCE(SUM(status = 'pending'), 0) pending,
-        COALESCE(SUM(status = 'scheduled'), 0) scheduled,
-        COALESCE(SUM(status = 'in_progress'), 0) inProgress,
-        COALESCE(SUM(status = 'completed'), 0) completed,
-        COALESCE(SUM(status = 'cancelled'), 0) cancelled
+      LIMIT 150`).all(...args)).map(serviceRowOf);
+    const counts = await q(`SELECT
+        COUNT(*) AS "allCount",
+        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) pending,
+        COALESCE(SUM(CASE WHEN status = 'scheduled' THEN 1 ELSE 0 END), 0) scheduled,
+        COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0) AS "inProgress",
+        COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) completed,
+        COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) cancelled
       FROM service_requests`).get();
     return { requests, services: requests, counts };
   }, { owner: true });
 
-  r.post('/api/owner/services/:id/status', ({ user, params, body, ip }) => {
+  r.post('/api/owner/services/:id/status', async ({ user, params, body, ip }) => {
     const id = integer(params.id, 'رقم طلب الخدمة', { min: 1 });
-    const reqRow = q('SELECT * FROM service_requests WHERE id = ?').get(id);
+    const reqRow = await q('SELECT * FROM service_requests WHERE id = ?').get(id);
     if (!reqRow) throw new HttpError(404, 'طلب الخدمة غير موجود');
     const status = oneOf(body.status, ['pending', 'scheduled', 'in_progress', 'completed', 'cancelled'], 'حالة الطلب');
     const adminNotes = body.adminNotes !== undefined || body.admin_notes !== undefined
       ? text(body.adminNotes ?? body.admin_notes, 'ملاحظات الإدارة', { max: 1000, optional: true })
       : (reqRow.admin_notes || '');
     const now = nowIso();
-    q('UPDATE service_requests SET status = ?, admin_notes = ?, updated_at = ? WHERE id = ?')
+    await q('UPDATE service_requests SET status = ?, admin_notes = ?, updated_at = ? WHERE id = ?')
       .run(status, adminNotes, now, reqRow.id);
-    logAudit(user.id, 'service_request.status', 'service_request', reqRow.id, {
+    await logAudit(user.id, 'service_request.status', 'service_request', reqRow.id, {
       refCode: reqRow.ref_code,
       serviceTitle: reqRow.service_title,
       status,
@@ -1100,7 +1110,7 @@ module.exports = (r, app) => {
         completed: 'مكتمل ✓',
         cancelled: 'ملغى'
       };
-      notify(
+      await notify(
         reqRow.user_id,
         status === 'completed' ? 'ok' : (status === 'cancelled' ? 'warning' : 'info'),
         `تحديث طلب الخدمة (${reqRow.ref_code}): ${statusLabels[status] || status}`,
@@ -1108,13 +1118,13 @@ module.exports = (r, app) => {
         '#/services'
       );
     }
-    const fresh = q('SELECT s.*, u.store_name AS user_store_name FROM service_requests s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?').get(reqRow.id);
+    const fresh = await q('SELECT s.*, u.store_name AS user_store_name FROM service_requests s LEFT JOIN users u ON u.id = s.user_id WHERE s.id = ?').get(reqRow.id);
     return { ok: true, request: serviceRowOf(fresh) };
   }, { owner: true });
 
   // 9. فحص جاهزية الإنتاج والتشخيص (Readiness & Diagnostics — بدون كشف أي أسرار)
-  r.get('/api/owner/readiness', () => {
-    const status = systemStatusOf();
+  r.get('/api/owner/readiness', async () => {
+    const status = await systemStatusOf();
     const baseUrl = String(cfg.appUrl || 'http://localhost:3000').replace(/\/+$/, '');
     const kashierConfigured = Boolean(
       cfg.payments.provider === 'kashier' &&
@@ -1124,6 +1134,8 @@ module.exports = (r, app) => {
     return {
       ok: true,
       production: status.production,
+      database: status.database,
+      storage: status.storage,
       email: {
         configured: status.mailConfigured,
         provider: status.mailProvider,
@@ -1176,7 +1188,7 @@ module.exports = (r, app) => {
       to,
       message: 'OrderFlow: رسالة اختبار للتأكد من جاهزية مزوّد الرسائل القصيرة SMS.'
     });
-    logAudit(user.id, 'platform.sms_test', 'sms', null, { to, provider: result.provider, delivered: Boolean(result.delivered) }, ip);
+    await logAudit(user.id, 'platform.sms_test', 'sms', null, { to, provider: result.provider, delivered: Boolean(result.delivered) }, ip);
     return {
       ok: Boolean(result.delivered),
       configured: Boolean(app.sms.configured),
@@ -1190,7 +1202,7 @@ module.exports = (r, app) => {
     const result = typeof app.payments.reconcilePendingPayments === 'function'
       ? await app.payments.reconcilePendingPayments()
       : { checked: 0, reconciled: 0 };
-    logAudit(user.id, 'platform.payments_reconcile', 'payments', null, result || {}, ip);
+    await logAudit(user.id, 'platform.payments_reconcile', 'payments', null, result || {}, ip);
     return { ok: true, ...(result || {}) };
   }, { owner: true });
 
@@ -1203,17 +1215,23 @@ module.exports = (r, app) => {
         prompt: 'أجب بكلمة واحدة فقط بالعربية: جاهز',
         system: 'أجب بإيجاز شديد.'
       });
-      logAudit(user.id, 'platform.ai_test', 'ai', null, { ok: true, model: cfg.geminiModel }, ip);
+      await logAudit(user.id, 'platform.ai_test', 'ai', null, { ok: true, model: cfg.geminiModel }, ip);
       return { ok: true, configured: true, model: cfg.geminiModel, reply: String(reply?.text ?? '').slice(0, 120) };
     } catch (e) {
-      logAudit(user.id, 'platform.ai_test', 'ai', null, { ok: false, model: cfg.geminiModel, error: e.message }, ip);
+      await logAudit(user.id, 'platform.ai_test', 'ai', null, { ok: false, model: cfg.geminiModel, error: e.message }, ip);
       return { ok: false, configured: true, model: cfg.geminiModel, error: e.message || 'تعذر الاتصال بنموذج الذكاء الاصطناعي' };
     }
   }, { owner: true });
 
   r.post('/api/owner/backups/test-s3', async ({ user, ip }) => {
     const result = await app.testS3Connection();
-    logAudit(user.id, 'platform.backup_s3_test', 'backup', null, { ok: Boolean(result.ok), configured: Boolean(result.configured), status: result.status || null }, ip);
+    await logAudit(user.id, 'platform.backup_s3_test', 'backup', null, { ok: Boolean(result.ok), configured: Boolean(result.configured), status: result.status || null }, ip);
+    return result;
+  }, { owner: true });
+
+  r.post('/api/owner/storage/test', async ({ user, ip }) => {
+    const result = await app.testStorageConnection();
+    await logAudit(user.id, 'platform.storage_test', 'storage', null, { ok: Boolean(result?.ok), configured: Boolean(result?.configured), status: result?.status || null, bucket: result?.bucket || '' }, ip);
     return result;
   }, { owner: true });
 
@@ -1223,7 +1241,7 @@ module.exports = (r, app) => {
       title: 'اختبار نظام التنبيهات الأمنية من لوحة المالك',
       details: { initiatedBy: user.email || user.phone, test: true }
     });
-    logAudit(user.id, 'platform.alert_test', 'security', event?.id || null, { webhookConfigured: Boolean(cfg.alertWebhookUrl) }, ip);
+    await logAudit(user.id, 'platform.alert_test', 'security', event?.id || null, { webhookConfigured: Boolean(cfg.alertWebhookUrl) }, ip);
     return {
       ok: true,
       eventId: event?.id || null,
