@@ -106,7 +106,9 @@ function resolveServerRuntimeOverrides(env = process.env) {
   const isCloudRun = Boolean(rawKService || String(env.K_REVISION || '').trim() || String(env.K_CONFIGURATION || '').trim());
   const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
   const defaultAllowEphemeral = Boolean(isAiStudioHost || isCloudRun);
-  const allowEphemeral = flag(env.ALLOW_EPHEMERAL_SECRETS, defaultAllowEphemeral) && !requireExplicit;
+  const allowEphemeral = isAiStudioHost
+    ? true
+    : (flag(env.ALLOW_EPHEMERAL_SECRETS, defaultAllowEphemeral) && !requireExplicit);
   const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
   const hasValidEnc = Boolean(env.DATA_ENCRYPTION_KEY && String(env.DATA_ENCRYPTION_KEY).length >= 32);
 
@@ -156,7 +158,9 @@ function load(o = {}) {
   const deployed = Boolean((production && !isAiStudioPreview) || nonLocalAppUrl || hasDeployedKService);
   const enforcedProd = deployed && !allowInsecureDev;
 
-  const allowIframe = flag(o.allowIframe ?? e.ALLOW_IFRAME, isAiStudioHost);
+  const allowIframe = o.allowIframe !== undefined
+    ? Boolean(o.allowIframe)
+    : (isAiStudioHost ? true : flag(e.ALLOW_IFRAME, false));
   const hasExplicitDataDir = Boolean(o.dataDir || e.DATA_DIR);
   const dataDir = path.resolve(o.dataDir || e.DATA_DIR || path.join(ROOT, 'data'));
   const dbFile = o.dbFile || e.DB_FILE || e.DB_PATH || path.join(dataDir, 'omniarab.db');
@@ -252,7 +256,15 @@ function load(o = {}) {
   const rawPort = o.port !== undefined ? o.port : e.PORT;
   const parsedPort = rawPort === undefined || rawPort === '' ? 3000 : Number(rawPort);
   const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
-  const serveLegacySpa = flag(o.serveLegacySpa ?? e.SERVE_LEGACY_SPA, true);
+  const serveLegacySpa = o.serveLegacySpa !== undefined
+    ? Boolean(o.serveLegacySpa)
+    : (isAiStudioHost ? true : flag(e.SERVE_LEGACY_SPA, true));
+  const rawFrontendRouting = o.frontendRouting !== undefined
+    ? o.frontendRouting
+    : (isAiStudioHost && serveLegacySpa
+      ? 'hash'
+      : (e.FRONTEND_ROUTING ?? (!serveLegacySpa && rawAppUrl && !isAiStudioPreview ? 'path' : 'hash')));
+  const frontendRouting = String(rawFrontendRouting).trim().toLowerCase() === 'path' ? 'path' : 'hash';
 
   const databaseUrl = String(o.databaseUrl !== undefined ? o.databaseUrl : (e.DATABASE_URL || '')).trim();
   const supabaseUrl = String(o.supabaseUrl !== undefined ? o.supabaseUrl : (e.SUPABASE_URL || '')).trim().replace(/\/+$/, '');
@@ -350,7 +362,7 @@ function load(o = {}) {
       mylerz: String(o.courierWebhookSecrets?.mylerz ?? e.COURIER_WEBHOOK_SECRET_MYLERZ ?? '').trim()
     }),
     courierPollIntervalMin: Math.max(0, Number(o.courierPollIntervalMin ?? e.COURIER_POLL_INTERVAL_MIN ?? (dbFile === ':memory:' ? 0 : 60)) || 0),
-    frontendRouting: String(o.frontendRouting ?? e.FRONTEND_ROUTING ?? (!serveLegacySpa && rawAppUrl && !isAiStudioPreview ? 'path' : 'hash')).trim().toLowerCase() === 'path' ? 'path' : 'hash',
+    frontendRouting,
     serveLegacySpa,
     // تغيير الباقة دون دفع مسموح في بيئة التطوير غير المنشورة فقط
     allowPlanSelfService: flag(o.allowPlanSelfService ?? e.ALLOW_PLAN_SELF_SERVICE, !enforcedProd),

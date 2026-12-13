@@ -312,5 +312,53 @@ describe('Cloud Run & container startup readiness', () => {
       child.kill('SIGTERM');
     });
   });
+
+  it('still boots and serves the SPA with iframe headers in AI Studio even when Docker/Hostinger env flags are set', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-ais-override-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        APP_URL: 'https://ais-pre-demo456.europe-west2.run.app',
+        K_SERVICE: 'ais-pre-demo456',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DATA_DIR: tmpDir,
+        SERVE_LEGACY_SPA: '0',
+        ALLOW_IFRAME: '0',
+        FRONTEND_ROUTING: 'path',
+        ALLOW_EPHEMERAL_SECRETS: '0',
+        REQUIRE_EXPLICIT_SECRETS: '1'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    t.after(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    });
+
+    const health = await waitForHealth(port);
+    assert.equal(health.status, 200, stderr);
+
+    const home = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(home.status, 200);
+    assert.match(home.headers.get('content-type') || '', /text\/html/);
+    assert.equal(home.headers.get('x-frame-options'), null);
+    assert.match(home.headers.get('content-security-policy') || '', /frame-ancestors 'self' https:\/\/aistudio\.google\.com/);
+    const html = await home.text();
+    assert.match(html, /OrderFlow/);
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  });
 });
+
 

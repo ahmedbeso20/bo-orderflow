@@ -16,6 +16,8 @@ const VALID_PNG_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAA
 async function startApp(overrides = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-prod-test-'));
   const inst = createApp({
+    appUrl: '',
+    kService: '',
     dbFile: overrides.dbFile ?? ':memory:',
     dataDir: tmpDir,
     backupDir: path.join(tmpDir, 'backups'),
