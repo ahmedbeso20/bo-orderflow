@@ -861,7 +861,7 @@ function createApp(overrides = {}) {
     courierPollTimer.unref();
   }
 
-  const AI_STUDIO_HOST_RE = /^ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
+  const AI_STUDIO_HOST_RE = /^ais-(dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)+\.run\.app$/i;
   const corsAllowedOriginsSet = new Set(
     cfg.allowedOrigins
       .map((u) => { try { return new URL(u).origin; } catch { return ''; } })

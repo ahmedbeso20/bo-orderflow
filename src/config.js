@@ -11,15 +11,52 @@ try { process.loadEnvFile(path.join(ROOT, '.env')); } catch { /* ملف .env ا�
 
 const flag = (v, dflt) => (v === undefined || v === '' ? dflt : ['1', 'true', 'yes'].includes(String(v).toLowerCase()));
 
-const AI_STUDIO_URL_RE = /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
+const AI_STUDIO_URL_RE = /^https:\/\/ais-(dev|pre)-[a-z0-9-]+(?:\.[a-z0-9-]+)+\.run\.app$/i;
 const AI_STUDIO_SVC_RE = /^ais-(dev|pre)-[a-z0-9-]+$/i;
+const PLACEHOLDER_DOMAIN_RE = /(^|[/.@])yourdomain\.com($|[/:,;\s])/i;
 
-function detectAiStudioHost(rawAppUrl, rawKService, { urlExplicit = false } = {}) {
+function detectAiStudioHost(rawAppUrl, rawKService, { urlExplicit = false, kServiceExplicit = false, appletId = '' } = {}) {
   const url = String(rawAppUrl || '').trim().replace(/\/+$/, '');
   const svc = String(rawKService || '').trim();
+  const aid = String(appletId || '').trim();
   if (AI_STUDIO_URL_RE.test(url)) return true;
   if (urlExplicit) return false;
-  return !url && AI_STUDIO_SVC_RE.test(svc);
+  if (!url && AI_STUDIO_SVC_RE.test(svc)) return true;
+  if (!url && !kServiceExplicit && aid) return true;
+  return false;
+}
+
+function hasPlaceholderTemplateEnv(env) {
+  if (!env || typeof env !== 'object') return false;
+  return [env.DOMAIN, env.ALLOWED_ORIGINS, env.NEXT_PUBLIC_APP_URL, env.OWNER_EMAIL]
+    .some((v) => PLACEHOLDER_DOMAIN_RE.test(String(v || '')));
+}
+
+function isWritableDir(dirPath) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    fs.accessSync(dirPath, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isWritableDbFile(dbFilePath) {
+  if (!dbFilePath || dbFilePath === ':memory:') return true;
+  const abs = path.resolve(dbFilePath);
+  if (!isWritableDir(path.dirname(abs))) return false;
+  try {
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const target = abs + suffix;
+      if (fs.existsSync(target)) {
+        fs.accessSync(target, fs.constants.R_OK | fs.constants.W_OK);
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isLocalUrl(rawUrl) {
@@ -81,32 +118,48 @@ function loadOrCreateDevSecrets(dataDir) {
  */
 function resolveServerRuntimeOverrides(env = process.env) {
   const overrides = {};
-  const requestedDir = path.resolve(env.DATA_DIR || path.join(ROOT, 'data'));
-  let effectiveDir = requestedDir;
-
-  try {
-    fs.mkdirSync(requestedDir, { recursive: true, mode: 0o700 });
-    fs.accessSync(requestedDir, fs.constants.W_OK);
-  } catch {
+  const ensureFallbackDir = () => {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 'u';
     const fallbackDir = path.join(os.tmpdir(), `orderflow-data-${uid}`);
     fs.mkdirSync(fallbackDir, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(fallbackDir, 0o700); } catch { /* ignore */ }
-    effectiveDir = fallbackDir;
-    overrides.dataDir = fallbackDir;
-    if (!env.DB_FILE && !env.DB_PATH) {
-      overrides.dbFile = path.join(fallbackDir, 'omniarab.db');
+    return fallbackDir;
+  };
+
+  const requestedDir = path.resolve(env.DATA_DIR || path.join(ROOT, 'data'));
+  let effectiveDir = requestedDir;
+
+  if (!isWritableDir(requestedDir)) {
+    effectiveDir = ensureFallbackDir();
+    overrides.dataDir = effectiveDir;
+    console.warn(`[config] تحذير: مجلد البيانات (${requestedDir}) غير قابل للكتابة — تم التحويل تلقائيًا إلى ${effectiveDir}`);
+  }
+
+  const requestedDb = String(env.DB_FILE || env.DB_PATH || '').trim();
+  if (requestedDb && requestedDb !== ':memory:') {
+    const resolvedDb = path.resolve(requestedDb);
+    if (!isWritableDbFile(resolvedDb)) {
+      let candidateDb = path.join(effectiveDir, path.basename(resolvedDb) || 'omniarab.db');
+      if (path.resolve(candidateDb) === resolvedDb || !isWritableDbFile(candidateDb)) {
+        effectiveDir = ensureFallbackDir();
+        overrides.dataDir = effectiveDir;
+        candidateDb = path.join(effectiveDir, path.basename(resolvedDb) || 'omniarab.db');
+      }
+      overrides.dbFile = candidateDb;
+      console.warn(`[config] تحذير: ملف قاعدة البيانات (${resolvedDb}) غير قابل للكتابة — تم التحويل تلقائيًا إلى ${candidateDb}`);
     }
-    console.warn(`[config] تحذير: مجلد البيانات (${requestedDir}) غير قابل للكتابة — تم التحويل تلقائيًا إلى ${fallbackDir}`);
+  } else if (!requestedDb && overrides.dataDir) {
+    overrides.dbFile = path.join(effectiveDir, 'omniarab.db');
   }
 
   const rawAppUrl = String(env.APP_URL || '').trim().replace(/\/+$/, '');
   const rawKService = String(env.K_SERVICE || '').trim();
-  const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService);
+  const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService, { appletId: env.APPLET_ID });
   const isCloudRun = Boolean(rawKService || String(env.K_REVISION || '').trim() || String(env.K_CONFIGURATION || '').trim());
+  const isCloudRunTemplateFallback = isCloudRun && !isAiStudioHost && !rawAppUrl && hasPlaceholderTemplateEnv(env);
   const requireExplicit = flag(env.REQUIRE_EXPLICIT_SECRETS, false);
   const defaultAllowEphemeral = Boolean(isAiStudioHost || isCloudRun);
-  const allowEphemeral = isAiStudioHost
+  const allowEphemeral = (isAiStudioHost || isCloudRunTemplateFallback)
     ? true
     : (flag(env.ALLOW_EPHEMERAL_SECRETS, defaultAllowEphemeral) && !requireExplicit);
   const hasValidSession = Boolean(env.SESSION_SECRET && String(env.SESSION_SECRET).length >= 32);
@@ -148,7 +201,13 @@ function load(o = {}) {
 
   const rawAppUrl = String(o.appUrl !== undefined ? o.appUrl : (e.APP_URL || '')).trim().replace(/\/+$/, '');
   const rawKService = String(o.kService !== undefined ? o.kService : (e.K_SERVICE || '')).trim();
-  const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService, { urlExplicit: o.appUrl !== undefined });
+  const rawAppletId = String(o.appletId !== undefined ? o.appletId : (e.APPLET_ID || '')).trim();
+  const isAiStudioHost = detectAiStudioHost(rawAppUrl, rawKService, {
+    urlExplicit: o.appUrl !== undefined,
+    kServiceExplicit: o.kService !== undefined,
+    appletId: rawAppletId
+  });
+  const isCloudRunTemplateFallback = Boolean(rawKService) && !isAiStudioHost && !rawAppUrl && o.appUrl === undefined && hasPlaceholderTemplateEnv(e);
   const isAiStudioPreview = isAiStudioHost && !production;
   const allowInsecureDev = flag(o.allowInsecureDev ?? e.ALLOW_INSECURE_DEV, false);
   const allowDevDefaultOwner = flag(o.allowDevDefaultOwner ?? e.ALLOW_DEV_DEFAULT_OWNER, isAiStudioPreview);
@@ -161,13 +220,14 @@ function load(o = {}) {
   const allowIframe = o.allowIframe !== undefined
     ? Boolean(o.allowIframe)
     : (isAiStudioHost ? true : flag(e.ALLOW_IFRAME, false));
+  const databaseUrl = String(o.databaseUrl !== undefined ? o.databaseUrl : (e.DATABASE_URL || '')).trim();
   const hasExplicitDataDir = Boolean(o.dataDir || e.DATA_DIR);
   const dataDir = path.resolve(o.dataDir || e.DATA_DIR || path.join(ROOT, 'data'));
   const dbFile = o.dbFile || e.DB_FILE || e.DB_PATH || path.join(dataDir, 'omniarab.db');
-  if (enforcedProd && !hasExplicitDataDir && !o.dbFile && !e.DB_FILE && !e.DB_PATH) {
+  if (enforcedProd && !databaseUrl && !hasExplicitDataDir && !o.dbFile && !e.DB_FILE && !e.DB_PATH) {
     console.warn(`[config] تحذير: لم يُحدد DATA_DIR في بيئة الإنتاج — سيتم تخزين قاعدة البيانات في المجلد الافتراضي: ${dataDir}`);
   }
-  if (dbFile !== ':memory:') fs.mkdirSync(path.dirname(dbFile), { recursive: true, mode: 0o700 });
+  if (!databaseUrl && dbFile !== ':memory:') fs.mkdirSync(path.dirname(dbFile), { recursive: true, mode: 0o700 });
 
   const isHttps = Boolean((rawAppUrl && rawAppUrl.startsWith('https')) || enforcedProd);
 
@@ -258,15 +318,14 @@ function load(o = {}) {
   const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 3000;
   const serveLegacySpa = o.serveLegacySpa !== undefined
     ? Boolean(o.serveLegacySpa)
-    : (isAiStudioHost ? true : flag(e.SERVE_LEGACY_SPA, true));
+    : ((isAiStudioHost || isCloudRunTemplateFallback) ? true : flag(e.SERVE_LEGACY_SPA, true));
   const rawFrontendRouting = o.frontendRouting !== undefined
     ? o.frontendRouting
-    : (isAiStudioHost && serveLegacySpa
+    : ((isAiStudioHost || isCloudRunTemplateFallback) && serveLegacySpa
       ? 'hash'
       : (e.FRONTEND_ROUTING ?? (!serveLegacySpa && rawAppUrl && !isAiStudioPreview ? 'path' : 'hash')));
   const frontendRouting = String(rawFrontendRouting).trim().toLowerCase() === 'path' ? 'path' : 'hash';
 
-  const databaseUrl = String(o.databaseUrl !== undefined ? o.databaseUrl : (e.DATABASE_URL || '')).trim();
   const supabaseUrl = String(o.supabaseUrl !== undefined ? o.supabaseUrl : (e.SUPABASE_URL || '')).trim().replace(/\/+$/, '');
   const supabaseAnonKey = String(o.supabaseAnonKey !== undefined ? o.supabaseAnonKey : (e.SUPABASE_PUBLISHABLE_KEY || e.SUPABASE_ANON_KEY || '')).trim();
   const supabaseServiceKey = String(o.supabaseServiceKey !== undefined ? o.supabaseServiceKey : (e.SUPABASE_SECRET_KEY || e.SUPABASE_SERVICE_ROLE_KEY || '')).trim();

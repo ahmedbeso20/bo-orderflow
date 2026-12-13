@@ -359,6 +359,159 @@ describe('Cloud Run & container startup readiness', () => {
     });
     assert.equal(exitCode, 0);
   });
+
+  it('redirects unwritable DATA_DIR and explicit DB_FILE/DB_PATH to a writable fallback path', (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-unwritable-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const blockerFile = path.join(tmpDir, 'not-a-dir');
+    fs.writeFileSync(blockerFile, 'lock');
+
+    const badDataDir = path.join(blockerFile, 'data');
+    const badDbFile = path.join(badDataDir, 'omniarab.db');
+    const overrides = resolveServerRuntimeOverrides({
+      DATA_DIR: badDataDir,
+      DB_FILE: badDbFile,
+      DB_PATH: badDbFile
+    });
+
+    assert.ok(overrides.dataDir, 'should provide fallback dataDir');
+    assert.notEqual(overrides.dataDir, badDataDir);
+    assert.ok(overrides.dbFile, 'should override unwritable explicit DB_FILE');
+    assert.equal(overrides.dbFile, path.join(overrides.dataDir, 'omniarab.db'));
+  });
+
+  it('boots cleanly when APPLET_ID is set in production even without APP_URL and with unwritable DB_FILE + Hostinger flags', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-applet-host-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const blockerFile = path.join(tmpDir, 'blocked');
+    fs.writeFileSync(blockerFile, 'blocked');
+    const badDataDir = path.join(blockerFile, 'data');
+    const badDbFile = path.join(badDataDir, 'omniarab.db');
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        APPLET_ID: '502a8ae1-a95d-485f-88bd-6014780c7b8b',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DATA_DIR: badDataDir,
+        DB_FILE: badDbFile,
+        DB_PATH: badDbFile,
+        SERVE_LEGACY_SPA: '0',
+        ALLOW_IFRAME: '0',
+        FRONTEND_ROUTING: 'path',
+        ALLOW_EPHEMERAL_SECRETS: '0',
+        REQUIRE_EXPLICIT_SECRETS: '1',
+        ALLOWED_ORIGINS: 'https://app.yourdomain.com',
+        DOMAIN: 'app.yourdomain.com',
+        PAYMENT_PROVIDER: 'kashier',
+        KASHIER_MODE: 'live'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    t.after(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    });
+
+    const health = await waitForHealth(port);
+    assert.equal(health.status, 200, stderr);
+    assert.equal(health.json.ok, true);
+    assert.equal(health.json.db, true);
+
+    const home = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(home.status, 200);
+    assert.match(home.headers.get('content-type') || '', /text\/html/);
+    assert.equal(home.headers.get('x-frame-options'), null);
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  });
+
+  it('boots Cloud Run service (bo-orderflow) and serves the SPA when unedited Hostinger template env vars (yourdomain.com) are forwarded without secrets', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'of-cr-template-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const blockerFile = path.join(tmpDir, 'blocked');
+    fs.writeFileSync(blockerFile, 'blocked');
+    const badDataDir = path.join(blockerFile, 'data');
+    const badDbFile = path.join(badDataDir, 'omniarab.db');
+    const port = await getFreePort();
+
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.js'], {
+      cwd: ROOT,
+      env: {
+        PATH: process.env.PATH,
+        NODE_ENV: 'production',
+        K_SERVICE: 'bo-orderflow',
+        HOST: '127.0.0.1',
+        PORT: String(port),
+        DATA_DIR: badDataDir,
+        DB_FILE: badDbFile,
+        DB_PATH: badDbFile,
+        SERVE_LEGACY_SPA: '0',
+        ALLOW_IFRAME: '0',
+        FRONTEND_ROUTING: 'path',
+        ALLOW_EPHEMERAL_SECRETS: '0',
+        REQUIRE_EXPLICIT_SECRETS: '1',
+        DOMAIN: 'app.yourdomain.com',
+        ALLOWED_ORIGINS: 'https://app.yourdomain.com',
+        NEXT_PUBLIC_APP_URL: 'https://app.yourdomain.com',
+        OWNER_EMAIL: 'owner@yourdomain.com',
+        TRUST_PROXY: '1',
+        PAYMENT_PROVIDER: 'kashier',
+        KASHIER_MODE: 'live'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    t.after(() => {
+      if (child.exitCode === null) child.kill('SIGKILL');
+    });
+
+    const health = await waitForHealth(port);
+    assert.equal(health.status, 200, stderr);
+    assert.equal(health.json.ok, true);
+    assert.equal(health.json.db, true);
+
+    const home = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(home.status, 200);
+    assert.match(home.headers.get('content-type') || '', /text\/html/);
+    assert.equal(home.headers.get('x-frame-options'), 'DENY');
+    const html = await home.text();
+    assert.match(html, /OrderFlow/);
+
+    const demo = await fetch(`http://127.0.0.1:${port}/api/auth/demo`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'omniarab',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'bo-orderflow-abc.europe-west2.run.app',
+        Origin: 'https://bo-orderflow-abc.europe-west2.run.app'
+      },
+      body: '{}'
+    });
+    assert.equal(demo.status, 200);
+    const setCookie = demo.headers.get('set-cookie') || '';
+    assert.match(setCookie, /Secure/);
+    assert.match(setCookie, /HttpOnly/);
+
+    const exitCode = await new Promise((resolve) => {
+      child.once('exit', (code) => resolve(code));
+      child.kill('SIGTERM');
+    });
+    assert.equal(exitCode, 0);
+  });
 });
+
+
 
 
