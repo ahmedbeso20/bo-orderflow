@@ -1,6 +1,6 @@
 // OrderFlow Service Worker — caches static shell assets only; never caches /api/ responses
-const CACHE_NAME = 'orderflow-static-v1';
-const STATIC_ASSETS = ['/icon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest'];
+const CACHE_NAME = 'orderflow-static-v2';
+const STATIC_ASSETS = ['/icon.svg', '/icon-192.png', '/icon-512.png', '/logo-mark.png', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
