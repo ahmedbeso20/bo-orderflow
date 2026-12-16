@@ -13,7 +13,22 @@ const safeHref = (u) => {
 const safeImgSrc = (u) => {
   const s = String(u ?? '').trim();
   if (!s || /[\u0000-\u001F\u007F]/.test(s)) return '';
-  return ((s.startsWith('/') && !s.startsWith('//')) || /^https?:\/\//i.test(s) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(s)) ? s : '';
+  return ((s.startsWith('/') && !s.startsWith('//')) || /^https?:\/\//i.test(s) || /^blob:/i.test(s) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(s)) ? s : '';
+};
+const fmtStudioDims = (w, h) => (w && h ? `${(+w).toLocaleString('ar-EG', { useGrouping: false })}×${(+h).toLocaleString('ar-EG', { useGrouping: false })}` : '');
+const fmtBytesAr = (bytes) => {
+  const b = Number(bytes) || 0;
+  if (!b) return '';
+  if (b >= 1024 * 1024) return `${fmtNum(Math.round((b / (1024 * 1024)) * 10) / 10)} ميجابايت`;
+  return `${fmtNum(Math.max(1, Math.round(b / 1024)))} كيلوبايت`;
+};
+const localizeStudioDigits = (text) => {
+  const s = String(text ?? '');
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  return s.replace(/(#[0-9A-Fa-f]{3,8})|([A-Za-z][A-Za-z0-9_-]*)|(\d+)/g, (m, hex, lat, num) => {
+    if (hex || lat) return m;
+    return num.replace(/\d/g, (d) => ar[+d]);
+  });
 };
 const UI = window.OrderFlowUI || { svgIcon: () => '', renderBentoVisual: () => '', computeProfitBreakdown: () => ({}), computePlanQuote: () => ({}) };
 const GROWTH = window.OrderFlowGrowth || { PARTNER_CERTIFICATIONS: [], SOLUTIONS_TABS: [], EXPERT_SERVICES_UI: [], SELLER_GUIDES: [], computeOnboardingProgress: () => ({ steps: [], completedCount: 0, totalCount: 4, percent: 0, isComplete: false }), renderStudioPhotoOnCanvas: () => null };
@@ -52,7 +67,8 @@ const renderMarketChip = (key, size = 30) => {
   if (!m) return '';
   const logoHtml = typeof GROWTH.renderPlatformLogo === 'function' ? GROWTH.renderPlatformLogo(key, 'icon') : '';
   if (logoHtml) {
-    return `<span class="mk-badge mk-badge--logo mk-badge--${key}" title="${m.name}" aria-label="${m.name}" style="width:${size}px;height:${size}px">${logoHtml}</span>`;
+    const sizeAttr = size && size !== 30 ? ` style="width:${size}px;height:${size}px"` : '';
+    return `<span class="mk-badge mk-badge--logo mk-badge--${key}" title="${m.name}" aria-label="${m.name}"${sizeAttr}>${logoHtml}</span>`;
   }
   return `<b class="mk-badge" title="${m.name}" style="background:${m.bg};color:${m.color}">${m.short}</b>`;
 };
@@ -178,6 +194,17 @@ const growthState = {
     title: '',
     priceText: '',
     uploadedImg: null,
+    objectUrl: '',
+    fileName: '',
+    fileSize: 0,
+    naturalWidth: 0,
+    naturalHeight: 0,
+    previewError: '',
+    auditing: false,
+    autoFixError: '',
+    aiGenError: '',
+    saveError: '',
+    galleryLoading: false,
     beforeDataUrl: '',
     afterDataUrl: '',
     afterWidth: 1600,
@@ -190,6 +217,22 @@ const growthState = {
     afterCompliance: null,
     gallery: [],
     lastDataUrl: ''
+  },
+  studioUi: {
+    listingError: '',
+    listingLoading: false,
+    marketError: '',
+    marketLoading: false,
+    chatError: '',
+    chatLoading: false,
+    topbarMenuOpen: false,
+    lastViewKey: '',
+    aiName: '',
+    aiFeats: '',
+    aiTone: 'احترافية مقنعة تناسب المتسوق المصري',
+    aiSelectedProdId: '',
+    radarName: '',
+    radarSelectedProd: ''
   },
   aiChat: [
     {
@@ -606,11 +649,13 @@ const renderAdvisor = (a) => `
 `;
 
 const renderMarketResearch = (m) => `
-  <div class="card ai-glow">
-    <div class="row-wrap" style="margin-bottom:10px">
-      <b>تحليل رادار الأسعار لـ «${esc(m.name)}» في السوق المصري</b>
-      <span class="sp"></span>
-      <span class="ai-badge">${m.source === 'gemini' ? 'Google Search + Gemini' : 'تحليل السوق المصري الفوري'}</span>
+  <div class="card ofs-card ofs-radar-result">
+    <div class="ofs-card-head">
+      <div class="ofs-card-head-main">
+        <h3>تحليل رادار الأسعار لـ «${esc(m.name)}»</h3>
+        <span class="ofs-meta">السوق المصري</span>
+      </div>
+      <span class="ai-badge">${ico('globe', 13)}<span>${m.source === 'gemini' ? 'Google Search + Gemini' : 'تحليل السوق الفوري'}</span></span>
     </div>
     ${m.minPrice ? `
       <div class="radar-kpis">
@@ -625,18 +670,18 @@ const renderMarketResearch = (m) => `
         ${m.platforms.map((pl) => `
           <div class="radar-plat">
             <b>${esc(pl.market)}</b>
-            <span class="pr-tx" style="font-weight:800;font-size:15px">${fmtEGP(pl.price)}</span>
+            <span class="ofs-radar-price">${fmtEGP(pl.price)}</span>
             <small class="mu">${esc(pl.badge)}</small>
           </div>
         `).join('')}
       </div>
     ` : ''}
-    <div style="font-size:13.5px;line-height:1.8;margin-top:10px">${esc(m.text).replace(/\n+/g, '<br>')}</div>
+    <div class="ofs-radar-body">${esc(localizeStudioDigits(m.text)).replace(/\n+/g, '<br>')}</div>
     ${m.sources && m.sources.length ? `
-      <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--bd);font-size:12px">
+      <div class="ofs-radar-sources">
         <b class="mu">المصادر المرجعية من بحث جوجل:</b>
-        <div class="row-wrap" style="margin-top:4px;gap:6px">
-          ${m.sources.slice(0, 3).map((s) => { const href = safeHref(s.uri); return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="badge pr" style="text-decoration:underline">${esc(s.title)} ↗</a>` : ''; }).join('')}
+        <div class="ofs-radar-source-list">
+          ${m.sources.slice(0, 3).map((s) => { const href = safeHref(s.uri); return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer" class="badge pr ofs-source-link">${esc(s.title)}</a>` : ''; }).join('')}
         </div>
       </div>` : ''}
   </div>
@@ -655,7 +700,7 @@ const NAV_LINKS = [
   { id: 'cod', icon: 'cod', group: 'fin', title: 'تحصيلات الشحن COD' },
   { id: 'pay', icon: 'pay', group: 'fin', title: 'شباك الدفع والاشتراك', badge: () => (planInfo && planInfo.id === 'free' ? 'ترقية' : '') },
   { id: 'calc', icon: 'calc', group: 'fin', title: 'حاسبة الأرباح' },
-  { id: 'ai', icon: 'ai', group: 'tools', title: 'استوديو الذكاء الاصطناعي' },
+  { id: 'ai', icon: 'ai', group: 'tools', title: 'استوديو OrderFlow' },
   { id: 'services', icon: 'briefcase', group: 'tools', title: 'خدمات الخبراء والنمو' },
   { id: 'int', icon: 'int', group: 'tools', title: 'التكاملات والربط' },
   { id: 'notifications', icon: 'notifications', group: 'tools', title: 'مركز الإشعارات', badge: () => counts.unreadNotifications || '' },
@@ -1908,7 +1953,25 @@ views.cod = (d) => {
   `;
 };
 
-// 5.5 صفحة الذكاء الاصطناعي (#/ai)
+// 5.5 صفحة استوديو OrderFlow (#/ai)
+const renderStudioInlineError = (message, retryAction, retryLabel = 'حاول تاني') => `
+  <div class="ofs-inline-error" role="alert">
+    <span class="ofs-inline-error-ico">${ico('alert', 18)}</span>
+    <div class="ofs-inline-error-body">
+      <b>تعذّر إتمام العملية</b>
+      <p>${esc(message)}</p>
+    </div>
+    ${retryAction ? `<button type="button" class="btn btn-gh btn-sm ofs-btn-sec" data-a="${esc(retryAction)}">${ico('refresh', 14)}<span>${esc(retryLabel)}</span></button>` : ''}
+  </div>
+`;
+
+const renderStudioSkeletonCard = (lines = 3) => `
+  <div class="card ofs-card ofs-skel-card" aria-busy="true" aria-label="جاري التحميل">
+    <div class="ofs-skel-line ofs-skel-line--title"></div>
+    ${Array.from({ length: lines }, (_, idx) => `<div class="ofs-skel-line ${idx === lines - 1 ? 'ofs-skel-line--short' : ''}"></div>`).join('')}
+  </div>
+`;
+
 const renderAIListingCards = (data) => {
   const suggestions = [
     { m: 'a', name: 'عنوان متوافق مع خوارزمية أمازون مصر (A9)', text: data.amazonTitle },
@@ -1917,84 +1980,113 @@ const renderAIListingCards = (data) => {
   ];
 
   return `
-    <div class="row-wrap" style="margin-bottom:10px">
-      <span class="ai-badge">${data.source === 'gemini' ? '✨ تم التوليد بواسطة Gemini' : '📝 قالب جاهز — فعّل مفتاح Gemini للتوليد الذكي'}</span>
-      <span class="sp"></span>
-      ${data.pricingTip ? renderBadge(data.pricingTip, 'ok') : ''}
-    </div>
-    ${suggestions.map((s, idx) => `
-      <div class="card" style="margin-bottom:12px">
-        <div class="row" style="margin-bottom:6px">
-          ${renderMarketChip(s.m)}
-          <b style="font-size:14px">${s.name}</b>
-          <span class="sp"></span>
-          <button class="btn btn-gh btn-sm" data-a="copy-tx" data-target="ai-t-${idx}">📋 نسخ</button>
-        </div>
-        <p id="ai-t-${idx}" style="background:var(--bg);padding:10px;border-radius:8px;font-weight:600">${esc(s.text)}</p>
+    <div class="ofs-result-stack">
+      <div class="ofs-result-meta">
+        <span class="ai-badge">${ico(data.source === 'gemini' ? 'ai' : 'layers', 14)}<span>${data.source === 'gemini' ? 'تم التوليد بواسطة Gemini' : 'قالب جاهز — فعّل مفتاح Gemini للتوليد الذكي'}</span></span>
+        ${data.pricingTip ? renderBadge(localizeStudioDigits(data.pricingTip), 'ok') : ''}
       </div>
-    `).join('')}
-    <div class="card" style="margin-bottom:12px">
-      <div class="row" style="margin-bottom:8px">
-        <b>الوصف التسويقي والنقاط البيعية (Bullet Points)</b>
-        <span class="sp"></span>
-        <button class="btn btn-gh btn-sm" data-a="copy-tx" data-target="ai-desc-box">${ico('copy', 14)} نسخ الوصف</button>
-      </div>
-      <div id="ai-desc-box" style="background:var(--bg);padding:12px;border-radius:10px;font-size:14px">
-        <p>${esc(data.descriptionIntro)}</p>
-        <ul style="padding-inline-start:20px;margin:8px 0">
-          ${(data.bulletPoints || []).map(bp => `<li>${esc(bp)}</li>`).join('')}
-        </ul>
-        <p class="mu" style="font-size:12.5px;margin-top:8px"><b>الكلمات المفتاحية المقترحة (SEO Keywords):</b> ${esc(data.keywords)}</p>
-      </div>
-    </div>
-    ${Array.isArray(data.aplusHighlights) && data.aplusHighlights.length ? `
-      <div class="card">
-        <div class="row" style="margin-bottom:10px">
-          <b>شرائح محتوى A+ الجاهزة لصفحة المنتج</b>
-          <span class="sp"></span>
-          <span class="meta-inline pr">متوافق مع أمازون ونون</span>
-        </div>
-        <div class="aplus-grid">
-          ${data.aplusHighlights.map((h, i) => `
-            <div class="aplus-tile">
-              <span class="step-num">0${i + 1}.</span>
-              <b style="display:block;margin-bottom:4px;font-size:14px">${esc(h.title)}</b>
-              <p class="mu" style="font-size:12.5px;line-height:1.65;margin:0">${esc(h.body)}</p>
+      ${suggestions.map((s, idx) => `
+        <div class="card ofs-card ofs-listing-card">
+          <div class="ofs-card-head">
+            <div class="ofs-card-head-main ofs-head-with-chip">
+              ${renderMarketChip(s.m)}
+              <h3>${s.name}</h3>
             </div>
-          `).join('')}
+            <button type="button" class="btn btn-gh btn-sm ofs-btn-sec" data-a="copy-tx" data-target="ai-t-${idx}">${ico('copy', 14)}<span>نسخ</span></button>
+          </div>
+          <p id="ai-t-${idx}" class="ofs-copy-surface">${esc(s.text)}</p>
+        </div>
+      `).join('')}
+      <div class="card ofs-card ofs-listing-card">
+        <div class="ofs-card-head">
+          <h3>الوصف التسويقي والنقاط البيعية</h3>
+          <button type="button" class="btn btn-gh btn-sm ofs-btn-sec" data-a="copy-tx" data-target="ai-desc-box">${ico('copy', 14)}<span>نسخ الوصف</span></button>
+        </div>
+        <div id="ai-desc-box" class="ofs-desc-surface">
+          <p>${esc(data.descriptionIntro)}</p>
+          <ul class="ofs-bullet-list">
+            ${(data.bulletPoints || []).map((bp) => `<li>${esc(bp)}</li>`).join('')}
+          </ul>
+          <p class="ofs-seo-row"><b>الكلمات المفتاحية المقترحة (SEO Keywords):</b> ${esc(data.keywords)}</p>
         </div>
       </div>
-    ` : ''}
+      ${Array.isArray(data.aplusHighlights) && data.aplusHighlights.length ? `
+        <div class="card ofs-card">
+          <div class="ofs-card-head">
+            <h3>شرائح محتوى A+ الجاهزة لصفحة المنتج</h3>
+            <span class="ofs-meta">متوافق مع أمازون ونون</span>
+          </div>
+          <div class="aplus-grid">
+            ${data.aplusHighlights.map((h, i) => `
+              <div class="aplus-tile">
+                <span class="step-num">${fmtNum(i + 1)}.</span>
+                <b class="ofs-aplus-title">${esc(h.title)}</b>
+                <p class="ofs-aplus-body">${esc(h.body)}</p>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+    </div>
   `;
 };
 
-const renderComplianceCard = (title, report) => {
-  if (!report) {
-    return `<div class="compliance-card"><b style="font-size:13.5px">${title}</b><p class="mu" style="margin:6px 0 0;font-size:12.5px">اختر منتجًا أو ارفع صورة لتشغيل الفحص بالبكسل فورًا.</p></div>`;
-  }
-  const scoreCls = report.score >= 85 ? 'ok' : report.score >= 60 ? 'wn' : 'er';
-  return `
-    <div class="compliance-card">
-      <div class="row" style="gap:10px;margin-bottom:8px">
-        <div class="compliance-score-ring compliance-score-ring--${scoreCls}">${fmtNum(report.score)}٪</div>
-        <div class="sp">
-          <b style="display:block;font-size:13.5px">${title}</b>
-          <small class="mu">${report.passed ? 'مطابقة وجاهزة للنشر ✓' : 'تحتاج تحسينًا قبل النشر'} · ${fmtNum(report.metrics.width)}×${fmtNum(report.metrics.height)}px</small>
+const renderComplianceCard = (title, report, auditing = false) => {
+  if (auditing) {
+    return `
+      <div class="compliance-card ofs-compliance-card" aria-busy="true">
+        <div class="ofs-compliance-head">
+          <b class="ofs-compliance-title">${title}</b>
+          <span class="ofs-meta">جاري الفحص بالبكسل...</span>
         </div>
-        <span title="لون الحواف المكتشف" style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px" dir="ltr">
-          <i style="width:16px;height:16px;border-radius:4px;border:1px solid var(--bd);background:${esc(report.metrics.borderHex)}"></i>
-          ${esc(report.metrics.borderHex)}
+        <div class="ofs-skel-line"></div>
+        <div class="ofs-skel-line ofs-skel-line--short"></div>
+      </div>
+    `;
+  }
+  if (!report) {
+    return `
+      <div class="compliance-card ofs-compliance-card ofs-compliance-card--empty">
+        <div class="ofs-compliance-head">
+          <b class="ofs-compliance-title">${title}</b>
+          <span class="ofs-meta">لسه مفيش فحص</span>
+        </div>
+        <p class="ofs-helper">ارفع صورة أو اختر منتجًا من الكتالوج لتشغيل الفحص بالبكسل فورًا.</p>
+      </div>
+    `;
+  }
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const passedCount = checks.filter((c) => c.passed).length;
+  const totalCount = checks.length;
+  const scoreCls = report.score >= 85 ? 'ok' : report.score >= 60 ? 'wn' : 'er';
+  const borderHex = (report.metrics && report.metrics.borderHex) || '#FFFFFF';
+  const dimsText = report.metrics ? fmtStudioDims(report.metrics.width, report.metrics.height) : '';
+  return `
+    <div class="compliance-card ofs-compliance-card">
+      <div class="ofs-compliance-summary">
+        <div class="compliance-score-ring compliance-score-ring--${scoreCls}">${fmtNum(report.score)}٪</div>
+        <div class="ofs-compliance-info">
+          <b class="ofs-compliance-title">${title}</b>
+          <div class="ofs-compliance-sub">
+            <span>${fmtNum(passedCount)} من ${fmtNum(totalCount)} شروط مطابقة</span>
+            ${dimsText ? `<span class="ofs-dot" aria-hidden="true">·</span><span>${dimsText} بكسل</span>` : ''}
+          </div>
+        </div>
+        <span class="ofs-bg-chip" title="لون الخلفية المكتشف: ${esc(borderHex)}">
+          <svg class="ofs-bg-swatch-svg" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="0.5" y="0.5" width="13" height="13" rx="3" fill="${esc(borderHex)}" stroke="currentColor" stroke-opacity="0.22"/></svg>
+          <span>لون الخلفية</span>
         </span>
       </div>
-      <div style="display:flex;flex-direction:column;gap:5px">
-        ${(report.checks || []).map((c) => {
+      <div class="ofs-compliance-list">
+        ${checks.map((c) => {
           const st = c.passed ? 'pass' : (c.severity === 'warning' ? 'warn' : 'fail');
+          const iconName = st === 'pass' ? 'check' : st === 'warn' ? 'alert' : 'x';
           return `
             <div class="compliance-check-row compliance-check-row--${st}">
-              <span>${st === 'pass' ? '✓' : st === 'warn' ? '!' : '✕'}</span>
-              <div class="sp">
-                <b>${esc(c.titleAr)}</b>
-                ${!c.passed && c.fixHintAr ? `<div class="mu" style="font-size:11.5px">${esc(c.fixHintAr)}</div>` : ''}
+              <span class="ofs-check-ico" aria-hidden="true">${ico(iconName, 12)}</span>
+              <div class="ofs-check-copy">
+                <b>${esc(localizeStudioDigits(c.titleAr))}</b>
+                ${!c.passed && c.fixHintAr ? `<p class="ofs-check-hint">${esc(localizeStudioDigits(c.fixHintAr))}</p>` : ''}
               </div>
             </div>
           `;
@@ -2007,147 +2099,247 @@ const renderComplianceCard = (title, report) => {
 const renderPhotoStudioTab = () => {
   const ps = growthState.photoStudio;
   const aiPresets = [
-    { id: 'amazon_main_white', label: 'خلفية بيضاء رسمية لأمازون', desc: 'أبيض نقي #FFFFFF ١:١ بنسبة امتلاء ٨٥٪' },
+    { id: 'amazon_main_white', label: 'خلفية بيضاء رسمية لأمازون', desc: 'أبيض نقي ١:١ بنسبة امتلاء ٨٥٪' },
     { id: 'noon_pearl_podium', label: 'منصة عرض نون الفاخرة', desc: 'إضاءة استوديو لؤلؤية ٤:٥' },
     { id: 'egyptian_lifestyle', label: 'تصوير لايف ستايل واقعي', desc: 'مشهد استخدام مصري لمعرض الصور و A+' },
     { id: 'infographic_clean', label: 'تصميم إنفوجرافيك للمزايا', desc: 'خلفية نظيفة بمساحة لنقاط البيع' }
   ];
-  const hasAfter = Boolean(ps.afterDataUrl);
-  const hasBefore = Boolean(ps.beforeDataUrl);
+  const previewSrc = safeImgSrc(ps.objectUrl || ps.beforeDataUrl);
+  const hasBefore = Boolean(previewSrc);
+  const hasAfter = Boolean(safeImgSrc(ps.afterDataUrl));
+  const targetDims = ps.targetMarketplace === 'noon'
+    ? `${fmtStudioDims(1280, 1600)} · ٤:٥`
+    : `${fmtStudioDims(1600, 1600)} · ١:١`;
+  const liveMeta = hasBefore && ps.naturalWidth && ps.naturalHeight
+    ? `${fmtStudioDims(ps.naturalWidth, ps.naturalHeight)} بكسل`
+    : targetDims;
+  const selectedProd = ps.productId ? products.find((p) => String(p.id) === String(ps.productId)) : null;
+  const displayFileName = ps.fileName || (selectedProd ? selectedProd.name : '');
+  const metaParts = [
+    displayFileName,
+    ps.fileSize ? fmtBytesAr(ps.fileSize) : '',
+    ps.naturalWidth && ps.naturalHeight ? fmtStudioDims(ps.naturalWidth, ps.naturalHeight) : ''
+  ].filter(Boolean);
+  const galleryList = Array.isArray(ps.gallery) ? ps.gallery : [];
+  const emptyGallerySlots = Math.max(0, 7 - galleryList.length);
+
   return `
-    <div class="grid-2">
-      <div class="card">
-        <div class="row" style="margin-bottom:8px">
-          <h3>استوديو صور المنتجات الذكي وفحص مطابقة أمازون ونون</h3>
-          <span class="sp"></span>
-          <span class="ai-badge">${ico('camera', 13)} AI Photo Studio</span>
-        </div>
-        <p class="mu" style="font-size:13.5px;margin-bottom:14px">افحص صور منتجاتك بالبكسل وفق شروط أمازون مصر (١٦٠٠×١٦٠٠ أبيض نقي وإشغال ٨٥٪) ونون (٤:٥)، وأصلحها بضغطة زر أو ولّد مشهدًا احترافيًا بـ Gemini.</p>
-
-        <label for="ps-prod-sel">١. اختر منتجًا من كتالوجك (لحفظ الصورة أو إضافتها للمعرض)</label>
-        <select id="ps-prod-sel" data-i="ps-select-prod">
-          <option value="">— اختر منتجًا من الكتالوج —</option>
-          ${products.map((p) => `<option value="${p.id}" ${String(ps.productId) === String(p.id) ? 'selected' : ''}>${esc(p.name)} (${fmtEGP(p.price)})</option>`).join('')}
-        </select>
-
-        <label for="ps-file-in">٢. ارفع صورة المنتج الخام (PNG / JPG / WEBP حتى ٤ ميجابايت)</label>
-        <input id="ps-file-in" type="file" accept="image/png,image/jpeg,image/webp" data-i="ps-upload-file" style="padding:8px">
-
-        <div class="grid-equal" style="gap:10px;margin-top:8px">
-          <div>
-            <label>المنصة المستهدفة للإصلاح الفوري</label>
-            <div class="seg-rail" style="width:100%">
-              <button type="button" class="pill sp ${ps.targetMarketplace === 'amazon' ? 'on' : ''}" data-a="ps-target-mkt" data-v="amazon">أمازون 1600×1600</button>
-              <button type="button" class="pill sp ${ps.targetMarketplace === 'noon' ? 'on' : ''}" data-a="ps-target-mkt" data-v="noon">نون 1280×1600</button>
+    <div class="ofs-photo-grid">
+      <div class="ofs-col-input">
+        <div class="card ofs-card ofs-card-source">
+          <div class="ofs-card-head">
+            <div class="ofs-card-head-main">
+              <h3>استوديو صور المنتجات</h3>
+              <span class="ai-badge">${ico('camera', 13)}<span>AI Photo Studio</span></span>
             </div>
           </div>
-          <div style="display:flex;align-items:flex-end;padding-bottom:6px">
-            <label class="row" style="cursor:pointer;margin:0;color:var(--tx);font-weight:600">
-              <input type="checkbox" data-i="ps-toggle-shadow" style="width:auto;min-height:auto;margin:0" ${ps.addSoftShadow ? 'checked' : ''}>
-              <span>إضافة ظل استوديو ناعم أسفل المنتج</span>
+          <p class="ofs-helper">افحص صور منتجاتك بالبكسل وفق شروط أمازون مصر (١٦٠٠×١٦٠٠ أبيض نقي وإشغال ٨٥٪) ونون (٤:٥)، وأصلحها بضغطة زر أو ولّد مشهدًا احترافيًا بـ Gemini.</p>
+
+          <div class="ofs-step">
+            <div class="ofs-step-head">
+              <span class="ofs-step-num" aria-hidden="true">١</span>
+              <label for="ps-prod-sel" class="ofs-step-title">اختيار المنتج من الكتالوج</label>
+            </div>
+            <select id="ps-prod-sel" data-i="ps-select-prod">
+              <option value="">— اختر منتجًا من الكتالوج (اختياري) —</option>
+              ${products.map((p) => `<option value="${p.id}" ${String(ps.productId) === String(p.id) ? 'selected' : ''}>${esc(p.name)} (${fmtEGP(p.price)})</option>`).join('')}
+            </select>
+          </div>
+
+          <div class="ofs-step">
+            <div class="ofs-step-head">
+              <span class="ofs-step-num" aria-hidden="true">٢</span>
+              <span class="ofs-step-title">رفع الصورة والمنصة المستهدفة</span>
+            </div>
+
+            <div class="ofs-dropzone ${hasBefore ? 'ofs-dropzone--filled' : ''}" data-ps-dropzone="1">
+              <input id="ps-file-in" class="ofs-file-input" type="file" accept="image/png,image/jpeg,image/webp" data-i="ps-upload-file" aria-label="اختيار صورة المنتج">
+              <label for="ps-file-in" class="ofs-dropzone-label">
+                <span class="ofs-dropzone-ico" aria-hidden="true">${ico('upload', 20)}</span>
+                <span class="ofs-dropzone-copy">
+                  <b>${hasBefore ? (displayFileName ? esc(displayFileName) : 'تم اختيار صورة المنتج') : 'اسحب صورة المنتج هنا أو اضغط للاختيار'}</b>
+                  <small>${hasBefore ? 'اضغط لتبديل الصورة بصورة جديدة' : 'PNG أو JPG أو WEBP — الحد الأقصى ٤ ميجابايت'}</small>
+                </span>
+              </label>
+            </div>
+
+            <div class="ofs-field-block">
+              <span class="ofs-field-label">المنصة المستهدفة للإصلاح الفوري</span>
+              <div class="ofs-seg-pair" role="group" aria-label="المنصة المستهدفة">
+                <button type="button" class="ofs-seg-btn ${ps.targetMarketplace === 'amazon' ? 'on' : ''}" data-a="ps-target-mkt" data-v="amazon">أمازون ١:١ (${fmtStudioDims(1600, 1600)})</button>
+                <button type="button" class="ofs-seg-btn ${ps.targetMarketplace === 'noon' ? 'on' : ''}" data-a="ps-target-mkt" data-v="noon">نون ٤:٥ (${fmtStudioDims(1280, 1600)})</button>
+              </div>
+            </div>
+
+            <label class="ofs-checkbox-row">
+              <input type="checkbox" class="ofs-checkbox" data-i="ps-toggle-shadow" ${ps.addSoftShadow ? 'checked' : ''}>
+              <span>إضافة ظل استوديو ناعم أسفل المنتج عند الإصلاح</span>
             </label>
+
+            <button type="button" class="btn btn-gh ofs-btn-sec ofs-btn-full" id="btn-ps-autofix" data-a="ps-auto-fix">
+              ${ico('ai', 16)}
+              <span>إصلاح تلقائي فوري (${ps.targetMarketplace === 'noon' ? fmtStudioDims(1280, 1600) : fmtStudioDims(1600, 1600)})</span>
+            </button>
+
+            ${ps.autoFixError ? renderStudioInlineError(ps.autoFixError, 'ps-auto-fix') : ''}
           </div>
         </div>
 
-        <button type="button" class="btn btn-ac" id="btn-ps-autofix" data-a="ps-auto-fix" style="width:100%;margin-top:12px">
-          ✨ إصلاح تلقائي فوري لشروط أمازون ونون (${ps.targetMarketplace === 'noon' ? '١٢٨٠×١٦٠٠' : '١٦٠٠×١٦٠٠'})
-        </button>
-
-        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--bd)">
-          <label>٣. أو ولّد مشهدًا بالذكاء الاصطناعي (Gemini Image Studio)</label>
-          <div class="ps-presets-grid">
-            ${aiPresets.map((pr) => `
-              <button type="button" class="ps-preset-btn ${ps.aiPreset === pr.id ? 'on' : ''}" data-a="ps-ai-preset" data-v="${pr.id}">
-                <b>${pr.label}</b>
-                <small class="mu">${pr.desc}</small>
-              </button>
-            `).join('')}
+        <div class="card ofs-card ofs-card-gemini">
+          <div class="ofs-step ofs-step--flat">
+            <div class="ofs-step-head">
+              <span class="ofs-step-num" aria-hidden="true">٣</span>
+              <span class="ofs-step-title">توليد مشهد بالذكاء الاصطناعي (Gemini)</span>
+            </div>
+            <div class="ps-presets-grid">
+              ${aiPresets.map((pr) => `
+                <button type="button" class="ps-preset-btn ${ps.aiPreset === pr.id ? 'on' : ''}" data-a="ps-ai-preset" data-v="${pr.id}">
+                  <b>${pr.label}</b>
+                  <small class="mu">${pr.desc}</small>
+                </button>
+              `).join('')}
+            </div>
+            <div class="ofs-field-block">
+              <label for="ps-hint-in" class="ofs-field-label">توجيه إضافي للمشهد (اختياري)</label>
+              <input id="ps-hint-in" value="${esc(ps.customHint || '')}" placeholder="مثال: إضاءة طبيعية دافئة على سطح رخامي فاتح" data-i="ps-hint-change">
+            </div>
+            <button type="button" class="btn btn-gh ofs-btn-sec ofs-btn-full" id="btn-ps-ai-gen" data-a="ps-ai-generate">
+              ${ico('camera', 16)}
+              <span>توليد مشهد بالذكاء الاصطناعي</span>
+            </button>
+            ${ps.aiGenError ? renderStudioInlineError(ps.aiGenError, 'ps-ai-generate') : ''}
           </div>
-          <label for="ps-hint-in" style="margin-top:10px">توجيه إضافي للمشهد (اختياري)</label>
-          <input id="ps-hint-in" value="${esc(ps.customHint || '')}" placeholder="مثال: إضاءة طبيعية دافئة على سطح رخامي فاتح" data-i="ps-hint-change">
-          <button type="button" class="btn btn-gh" id="btn-ps-ai-gen" data-a="ps-ai-generate" style="width:100%">
-            🤖 توليد مشهد بالذكاء الاصطناعي (Gemini)
-          </button>
         </div>
 
-        <div class="row-wrap" style="margin-top:14px;gap:8px;padding-top:12px;border-top:1px solid var(--bd)">
-          <button type="button" class="btn btn-ok sp" data-a="ps-save-gallery" data-role="main" id="btn-ps-save-main">${ico('checkCircle', 15)} اعتماد كصورة رئيسية للمنتج</button>
-          <button type="button" class="btn btn-gh" data-a="ps-save-gallery" data-role="gallery" id="btn-ps-save-gal">+ إضافة لمعرض المنتج</button>
-          <button type="button" class="btn btn-gh" data-a="ps-download">${ico('download', 15)} تحميل PNG</button>
+        <div class="card ofs-card ofs-card-save">
+          <div class="ofs-action-bar">
+            <button type="button" class="btn btn-ac ofs-btn-primary" data-a="ps-save-gallery" data-role="main" id="btn-ps-save-main">
+              ${ico('checkCircle', 16)}
+              <span>اعتماد كصورة رئيسية</span>
+            </button>
+            <button type="button" class="btn btn-gh ofs-btn-sec" data-a="ps-save-gallery" data-role="gallery" id="btn-ps-save-gal">
+              ${ico('plus', 15)}
+              <span>إضافة لمعرض المنتج</span>
+            </button>
+            <button type="button" class="btn ofs-btn-tertiary" data-a="ps-download">
+              ${ico('download', 15)}
+              <span>تحميل PNG</span>
+            </button>
+          </div>
+          ${ps.saveError ? renderStudioInlineError(ps.saveError, 'ps-save-gallery') : ''}
         </div>
       </div>
 
-      <div style="display:flex;flex-direction:column;gap:14px">
-        <div class="card photo-studio-stage">
-          <div class="row-wrap" style="width:100%;margin-bottom:10px;gap:8px">
-            <b>${hasAfter ? 'مقارنة قبل / بعد الإصلاح' : 'المعاينة الحية للصورة'}</b>
-            <span class="sp"></span>
-            ${hasAfter ? `
-              <div class="seg-rail">
-                <button type="button" class="pill ${ps.compareMode === 'split' ? 'on' : ''}" data-a="ps-compare-mode" data-v="split">قبل / بعد</button>
-                <button type="button" class="pill ${ps.compareMode === 'after' ? 'on' : ''}" data-a="ps-compare-mode" data-v="after">النهائية</button>
-                <button type="button" class="pill ${ps.compareMode === 'before' ? 'on' : ''}" data-a="ps-compare-mode" data-v="before">الأصلية</button>
-              </div>
-            ` : `<span class="meta-inline ok">${ps.targetMarketplace === 'noon' ? '1280×1600' : '1600×1600'}</span>`}
+      <div class="ofs-col-stage">
+        <div class="card ofs-card ofs-card-preview">
+          <div class="ofs-card-head">
+            <h3>${hasAfter ? 'مقارنة قبل / بعد الإصلاح' : 'المعاينة الحية للصورة'}</h3>
+            <span class="ofs-meta">${liveMeta}</span>
           </div>
 
           ${hasAfter ? `
+            <div class="ofs-compare-controls">
+              <div class="ofs-seg-pair ofs-seg-pair--three" role="group" aria-label="وضع عرض المقارنة">
+                <button type="button" class="ofs-seg-btn ${ps.compareMode === 'split' ? 'on' : ''}" data-a="ps-compare-mode" data-v="split">قبل / بعد</button>
+                <button type="button" class="ofs-seg-btn ${ps.compareMode === 'after' ? 'on' : ''}" data-a="ps-compare-mode" data-v="after">النهائية</button>
+                <button type="button" class="ofs-seg-btn ${ps.compareMode === 'before' ? 'on' : ''}" data-a="ps-compare-mode" data-v="before">الأصلية</button>
+              </div>
+            </div>
             <div class="ps-compare-wrap ${ps.targetMarketplace === 'noon' ? 'ratio-4-5' : ''}" data-testid="ps-compare-stage">
               ${ps.compareMode === 'before' && hasBefore ? `
-                <img src="${esc(safeImgSrc(ps.beforeDataUrl))}" alt="الصورة الأصلية قبل التحسين" class="ps-compare-img">
+                <img src="${esc(previewSrc)}" alt="الصورة الأصلية قبل التحسين" class="ofs-preview-img" data-ps-preview="1">
               ` : ps.compareMode === 'after' ? `
-                <img src="${esc(safeImgSrc(ps.afterDataUrl))}" alt="الصورة النهائية بعد الإصلاح" class="ps-compare-img">
+                <img src="${esc(safeImgSrc(ps.afterDataUrl))}" alt="الصورة النهائية بعد الإصلاح" class="ofs-preview-img">
               ` : `
-                <div class="ps-split-box">
+                <div class="ps-split-box" data-ps-split-box="1">
                   <img src="${esc(safeImgSrc(ps.afterDataUrl))}" alt="بعد الإصلاح" class="ps-compare-img">
-                  ${hasBefore ? `<img src="${esc(safeImgSrc(ps.beforeDataUrl))}" alt="قبل الإصلاح" class="ps-compare-img ps-compare-overlay" style="clip-path:inset(0 0 0 ${ps.compareSplit}%)">` : ''}
-                  <div class="ps-split-divider" style="left:${ps.compareSplit}%"></div>
+                  ${hasBefore ? `<img src="${esc(previewSrc)}" alt="قبل الإصلاح" class="ps-compare-img ps-compare-overlay">` : ''}
+                  <div class="ps-split-divider"></div>
                 </div>
-                <div class="row" style="gap:10px;margin-top:8px;width:100%">
+                <div class="ofs-slider-row">
                   <small class="mu">بعد التحسين</small>
-                  <input type="range" min="0" max="100" value="${ps.compareSplit}" data-i="ps-compare-slider" aria-label="شريط مقارنة قبل وبعد" class="sp" style="margin:0">
+                  <input type="range" min="0" max="100" value="${ps.compareSplit}" data-i="ps-compare-slider" aria-label="شريط مقارنة قبل وبعد" class="ofs-range-slider">
                   <small class="mu">الأصلية</small>
                 </div>
               `}
             </div>
             ${ps.afterCompliance ? `
-              <div class="row" style="width:100%;margin-top:8px;gap:8px">
+              <div class="ofs-after-meta">
                 ${renderBadge(`نتيجة المطابقة بعد الإصلاح: ${fmtNum(ps.afterCompliance.score)}٪`, ps.afterCompliance.passed ? 'ok' : 'wn')}
-                <span class="mu" style="font-size:12px">${fmtNum(ps.afterCompliance.metrics.width)}×${fmtNum(ps.afterCompliance.metrics.height)}px · إشغال ${fmtNum(Math.round((ps.afterCompliance.metrics.fillRatio || 0) * 100))}٪</span>
+                <span class="ofs-meta">${fmtStudioDims(ps.afterCompliance.metrics.width, ps.afterCompliance.metrics.height)} بكسل · إشغال ${fmtNum(Math.round((ps.afterCompliance.metrics.fillRatio || 0) * 100))}٪</span>
               </div>
             ` : ''}
+          ` : ps.previewError ? `
+            <div class="ofs-preview-error" role="alert">
+              <span class="ofs-preview-error-ico" aria-hidden="true">${ico('alert', 24)}</span>
+              <b>${esc(ps.previewError)}</b>
+              <button type="button" class="btn btn-gh ofs-btn-sec" data-a="ps-trigger-upload">
+                ${ico('upload', 15)}
+                <span>اختار صورة تانية</span>
+              </button>
+            </div>
+          ` : hasBefore ? `
+            <div class="ofs-preview-stage">
+              <img id="ps-preview" class="ofs-preview-img" src="${esc(previewSrc)}" alt="المعاينة الحية لصورة المنتج" data-ps-preview="1">
+            </div>
           ` : `
-            <canvas id="ps-canvas" class="ps-canvas" width="800" height="800" aria-label="معاينة صورة المنتج في الاستوديو"></canvas>
+            <div class="ofs-preview-empty">
+              <span class="ofs-preview-empty-ico" aria-hidden="true">${ico('upload', 28)}</span>
+              <h4>لسه مرفعتش صورة</h4>
+              <p class="ofs-helper">ارفع صورة منتجك لعرضها بحجمها ونسبتها الأصلية وتشغيل فحص مطابقة أمازون ونون فورًا.</p>
+              <button type="button" class="btn btn-gh ofs-btn-sec" data-a="ps-trigger-upload">
+                ${ico('upload', 15)}
+                <span>اختار صورة</span>
+              </button>
+            </div>
           `}
+
+          ${hasBefore && !ps.previewError ? `
+            <div class="ofs-file-bar">
+              <span class="ofs-file-meta">${esc(metaParts.join(' · ') || 'صورة المنتج المختارة')}</span>
+              <button type="button" class="btn btn-gh btn-sm ofs-btn-sec" data-a="ps-trigger-upload">
+                ${ico('upload', 14)}
+                <span>تغيير الصورة</span>
+              </button>
+            </div>
+          ` : ''}
         </div>
 
-        <div style="display:flex;flex-direction:column;gap:12px">
-          ${renderComplianceCard('فحص شروط أمازون مصر (١:١)', ps.amazonCompliance)}
-          ${renderComplianceCard('فحص شروط نون مصر (٤:٥)', ps.noonCompliance)}
+        <div class="ofs-card-compliance">
+          ${renderComplianceCard('فحص شروط أمازون مصر (١:١)', ps.amazonCompliance, ps.auditing)}
+          ${renderComplianceCard('فحص شروط نون مصر (٤:٥)', ps.noonCompliance, ps.auditing)}
         </div>
 
         ${ps.productId ? `
-          <div class="card">
-            <div class="row" style="margin-bottom:8px">
-              <b>معرض صور المنتج (${fmtNum((ps.gallery || []).length)} / ٧)</b>
-              <span class="sp"></span>
-              <small class="mu">صورة رئيسية + ٦ صور معرض</small>
+          <div class="card ofs-card ofs-card-gallery">
+            <div class="ofs-card-head">
+              <h3>معرض صور المنتج (${fmtNum(galleryList.length)} / ٧)</h3>
+              <span class="ofs-meta">صورة رئيسية + ٦ صور معرض</span>
             </div>
-            ${(ps.gallery && ps.gallery.length) ? `
+            ${ps.galleryLoading ? renderStudioSkeletonCard(2) : `
               <div class="ps-gallery-strip">
-                ${ps.gallery.map((g) => `
+                ${galleryList.map((g) => `
                   <div class="ps-gallery-tile ${g.role === 'main' ? 'is-main' : ''}">
-                    <img src="${esc(safeImgSrc(g.url))}" alt="صورة منتج">
-                    <div class="row" style="justify-content:space-between;gap:4px;margin-top:6px">
+                    <div class="ofs-gallery-thumb">
+                      <img src="${esc(safeImgSrc(g.url))}" alt="صورة منتج">
+                      ${g.role === 'main' ? '<span class="ofs-main-pill">رئيسية</span>' : ''}
+                    </div>
+                    <div class="ofs-gallery-actions">
                       ${g.role === 'main'
-                        ? renderBadge('رئيسية ★', 'ok')
-                        : `<button type="button" class="btn btn-gh btn-sm" style="padding:3px 6px;font-size:11px" data-a="ps-set-gallery-main" data-id="${g.id}">تعيين رئيسية</button>`}
-                      <button type="button" class="btn btn-er btn-sm" style="padding:3px 6px;font-size:11px" data-a="ps-del-gallery-img" data-id="${g.id}" aria-label="حذف الصورة">✕</button>
+                        ? '<span class="ofs-meta">الصورة الأساسية</span>'
+                        : `<button type="button" class="btn btn-gh btn-sm ofs-btn-sec ofs-gallery-btn" data-a="ps-set-gallery-main" data-id="${g.id}">تعيين رئيسية</button>`}
+                      <button type="button" class="btn btn-sm ofs-btn-destructive ofs-gallery-del" data-a="ps-del-gallery-img" data-id="${g.id}" aria-label="حذف الصورة">${ico('trash', 14)}</button>
                     </div>
                   </div>
                 `).join('')}
+                ${Array.from({ length: emptyGallerySlots }, (_, idx) => `
+                  <div class="ps-gallery-slot-empty" aria-hidden="true">
+                    <span>${ico('image', 16)}</span>
+                    <small>خانة ${fmtNum(galleryList.length + idx + 1)}</small>
+                  </div>
+                `).join('')}
               </div>
-            ` : '<p class="mu" style="margin:0;font-size:12.5px">لا توجد صور محفوظة في المعرض لهذا المنتج بعد.</p>'}
+            `}
           </div>
         ` : ''}
       </div>
@@ -2155,35 +2347,54 @@ const renderPhotoStudioTab = () => {
   `;
 };
 
-const renderPriceRadarTab = () => `
-  <div class="grid-2">
-    <div class="card ai-glow">
-      <div class="row" style="margin-bottom:8px">
-        <h3>رادار أسعار المنافسين في السوق المصري</h3>
-        <span class="sp"></span>
-        <span class="ai-badge">${ico('globe', 13)} Price Radar</span>
+const renderPriceRadarTab = () => {
+  const ui = growthState.studioUi;
+  const currentName = ui.radarName || (aiCache.market ? aiCache.market.name : '');
+  return `
+    <div class="ofs-split-grid">
+      <div class="ofs-col-input">
+        <div class="card ofs-card">
+          <div class="ofs-card-head">
+            <div class="ofs-card-head-main">
+              <h3>رادار أسعار المنافسين</h3>
+              <span class="ai-badge">${ico('globe', 13)}<span>Price Radar</span></span>
+            </div>
+          </div>
+          <p class="ofs-helper">أدخل اسم أي منتج أو اختره من كتالوجك لمعرفة النطاق السعري التنافسي عبر أمازون مصر ونون وجوميا وترينديول والسعر المقترح لحماية هامشك.</p>
+
+          <div class="ofs-field-block">
+            <label for="radar-prod-sel" class="ofs-field-label">اختر من منتجاتك (اختياري)</label>
+            <select id="radar-prod-sel" data-i="radar-select-prod">
+              <option value="">— اختر منتجًا لفحص أسعاره —</option>
+              ${products.map((p) => `<option value="${esc(p.name)}" ${ui.radarSelectedProd === p.name ? 'selected' : ''}>${esc(p.name)} (سعرك الحالي: ${fmtEGP(p.price)})</option>`).join('')}
+            </select>
+          </div>
+
+          <div class="ofs-field-block">
+            <label for="radar-name" class="ofs-field-label">اسم المنتج أو الموديل</label>
+            <input id="radar-name" maxlength="140" placeholder="مثال: شاحن سريع GaN 65W أو سماعة أنكر R50i" value="${esc(currentName)}">
+          </div>
+
+          <button type="button" class="btn btn-ac ofs-btn-primary ofs-btn-full" id="btn-radar-run" data-a="ai-radar-search">
+            ${ico('globe', 16)}
+            <span>فحص ومقارنة أسعار السوق الآن</span>
+          </button>
+        </div>
       </div>
-      <p class="mu" style="font-size:13.5px;margin-bottom:14px">أدخل اسم أي منتج أو اختره من كتالوجك لمعرفة النطاق السعري التنافسي عبر أمازون مصر ونون وجوميا وترينديول والسعر المقترح لحماية هامشك.</p>
 
-      <label for="radar-prod-sel">اختر من منتجاتك (اختياري)</label>
-      <select id="radar-prod-sel" data-i="radar-select-prod">
-        <option value="">— اختر منتجًا لفحص أسعاره —</option>
-        ${products.map((p) => `<option value="${esc(p.name)}">${esc(p.name)} (سعرك الحالي: ${fmtEGP(p.price)})</option>`).join('')}
-      </select>
-
-      <label for="radar-name">اسم المنتج أو الموديل</label>
-      <input id="radar-name" maxlength="140" placeholder="مثال: شاحن سريع GaN 65W أو سماعة أنكر R50i" value="${esc(aiCache.market ? aiCache.market.name : '')}">
-
-      <button type="button" class="btn btn-ac" style="width:100%;margin-top:6px" id="btn-radar-run" data-a="ai-radar-search">${ico('globe', 16)} فحص ومقارنة أسعار السوق الآن</button>
+      <div class="ofs-col-stage" id="ai-market-box">
+        ${ui.marketLoading
+          ? renderStudioSkeletonCard(4)
+          : ui.marketError
+            ? `<div class="card ofs-card">${renderStudioInlineError(ui.marketError, 'ai-radar-search')}</div>`
+            : (aiCache.market ? renderMarketResearch(aiCache.market) : emptyState('globe', 'ابدأ فحص أسعار المنافسين', 'اختر منتجًا من كتالوجك أو اكتب اسمه واضغط «فحص ومقارنة أسعار السوق الآن» للحصول على نطاق الأسعار بالجنيه.'))}
+      </div>
     </div>
-
-    <div id="ai-market-box">
-      ${(aiCache.market ? renderMarketResearch(aiCache.market) : '') || emptyState('globe', 'ابدأ فحص أسعار المنافسين', 'اختر منتجًا من كتالوجك أو اكتب اسمه واضغط «فحص ومقارنة أسعار السوق الآن» للحصول على نطاق الأسعار بالجنيه.')}
-    </div>
-  </div>
-`;
+  `;
+};
 
 const renderSellerChatTab = () => {
+  const ui = growthState.studioUi;
   const starters = [
     'متى أختار الشحن عبر أمازون FBA مقابل FBM في مصر؟',
     'كيف أفعّل شارة Noon Express وأتجنب رفض الصور؟',
@@ -2191,35 +2402,43 @@ const renderSellerChatTab = () => {
     'كيف أحسب ضريبة القيمة المضافة ١٤٪ وهامش الربح الصافي؟'
   ];
   return `
-    <div class="card ai-chat-shell">
-      <div class="row-wrap" style="padding-bottom:12px;border-bottom:1px solid var(--bd);margin-bottom:12px">
-        <div class="row" style="gap:10px">
+    <div class="card ofs-card ai-chat-shell">
+      <div class="ofs-card-head ofs-chat-head">
+        <div class="ofs-chat-identity">
           <span class="topbar-icon-box" aria-hidden="true">${ico('message', 19)}</span>
           <div>
-            <h3 style="margin:0;font-size:16.5px">المساعد الذكي لبائعي OrderFlow</h3>
-            <small class="mu">خبير متاح ٢٤/٧ للإجابة على أسئلة أمازون SPN ونون FBPI وجوميا والربحية والضرائب</small>
+            <h3>المساعد الذكي للبائعين</h3>
+            <p class="ofs-helper">خبير متاح ٢٤/٧ للإجابة على أسئلة أمازون ونون وجوميا والربحية والضرائب</p>
           </div>
         </div>
-        <span class="sp"></span>
-        <span class="meta-inline ok">مرتبط ببيانات متجرك</span>
+        <span class="ofs-status-pill">${ico('checkCircle', 14)}<span>مرتبط ببيانات متجرك</span></span>
       </div>
 
       <div class="ai-chat-starters">
-        ${starters.map((q) => `<button type="button" class="pill" data-a="ai-chat-quick" data-q="${esc(q)}">${esc(q)}</button>`).join('')}
+        ${starters.map((q) => `<button type="button" class="ofs-starter-pill" data-a="ai-chat-quick" data-q="${esc(q)}">${esc(q)}</button>`).join('')}
       </div>
 
       <div class="ai-chat-messages" id="ai-chat-messages">
         ${growthState.aiChat.map((m) => `
           <div class="ai-chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}">
-            <div class="ai-chat-role">${m.role === 'user' ? 'أنت' : 'مساعد OrderFlow الذكي'}</div>
+            <div class="ai-chat-role">${m.role === 'user' ? 'أنت' : 'المساعد الذكي للبائعين'}</div>
             <div class="ai-chat-text">${esc(m.text).replace(/\n/g, '<br>')}</div>
           </div>
         `).join('')}
+        ${ui.chatLoading ? `
+          <div class="ai-chat-bubble assistant ofs-chat-loading" aria-busy="true">
+            <div class="ai-chat-role">المساعد الذكي للبائعين</div>
+            <div class="ofs-skel-line"></div>
+            <div class="ofs-skel-line ofs-skel-line--short"></div>
+          </div>
+        ` : ''}
       </div>
 
+      ${ui.chatError ? renderStudioInlineError(ui.chatError, 'ai-chat-retry') : ''}
+
       <form class="ai-chat-form" data-submit="ai-chat-send">
-        <input id="ai-chat-input" maxlength="500" placeholder="اكتب سؤالك عن متجرك أو أمازون أو نون أو الإعلانات الممولة..." aria-label="سؤالك للمساعد الذكي" style="margin:0">
-        <button type="submit" class="btn btn-ac" id="btn-ai-chat-send">${ico('send', 16)} إرسال</button>
+        <input id="ai-chat-input" class="ofs-chat-input" maxlength="500" placeholder="اكتب سؤالك عن متجرك أو أمازون أو نون أو الإعلانات الممولة..." aria-label="سؤالك للمساعد الذكي">
+        <button type="submit" class="btn btn-ac ofs-btn-primary" id="btn-ai-chat-send">${ico('send', 16)}<span>إرسال</span></button>
       </form>
     </div>
   `;
@@ -2227,11 +2446,18 @@ const renderSellerChatTab = () => {
 
 views.ai = () => {
   const tab = growthState.aiTab || 'listing';
+  const ui = growthState.studioUi;
   const tabs = [
-    { id: 'listing', icon: 'ai', label: 'استوديو المحتوى و A+' },
+    { id: 'listing', icon: 'ai', label: 'استوديو المحتوى و <span dir="ltr">A+</span>' },
     { id: 'photo', icon: 'camera', label: 'استوديو صور المنتجات' },
     { id: 'radar', icon: 'globe', label: 'رادار أسعار المنافسين' },
     { id: 'chat', icon: 'message', label: 'المساعد الذكي للبائعين' }
+  ];
+  const tones = [
+    'احترافية مقنعة تناسب المتسوق المصري',
+    'ترويجية حماسية تركز على العروض والتوفير',
+    'لهجة مصرية قريبة وبسيطة تزيد الثقة',
+    'تقنية دقيقة تبرز المواصفات الفنية والجودة'
   ];
 
   let body = '';
@@ -2243,66 +2469,82 @@ views.ai = () => {
     body = renderSellerChatTab();
   } else {
     body = `
-      <div class="grid-2">
-        <div>
-          <div class="card ai-glow" style="margin-bottom:18px">
-            <div class="row" style="margin-bottom:8px">
-              <h3>استوديو صفحات المنتجات و A+ بذكاء Gemini</h3>
-              <span class="sp"></span>
-              <span class="ai-badge">${ico('ai', 13)} Listing + A+</span>
+      <div class="ofs-split-grid">
+        <div class="ofs-col-input">
+          <div class="card ofs-card">
+            <div class="ofs-card-head">
+              <div class="ofs-card-head-main">
+                <h3>استوديو المحتوى و <span dir="ltr">A+</span></h3>
+                <span class="ai-badge">${ico('ai', 13)}<span dir="ltr">Listing + A+</span></span>
+              </div>
             </div>
-            <p class="mu" style="font-size:13.5px;margin-bottom:14px">اختر منتجًا من كتالوجك أو اكتب مواصفاته، لتوليد عناوين SEO متوافقة مع أمازون A9 ونون وجوميا + ٣ شرائح محتوى A+ جاهزة للنشر.</p>
+            <p class="ofs-helper">اختر منتجًا من كتالوجك أو اكتب مواصفاته لتوليد عناوين SEO متوافقة مع أمازون A9 ونون وجوميا بالإضافة إلى ٣ شرائح محتوى <span dir="ltr">A+</span>.</p>
 
-            <label for="ai-select-prod-el">اختر من منتجاتك الحالية (اختياري)</label>
-            <select id="ai-select-prod-el" data-i="ai-select-prod">
-              <option value="">— اختر منتجًا لتعبئة البيانات تلقائيًا —</option>
-              ${products.map(p => `<option value="${p.id}">${esc(p.name)} (${fmtEGP(p.price)})</option>`).join('')}
-            </select>
+            <div class="ofs-field-block">
+              <label for="ai-select-prod-el" class="ofs-field-label">اختر من منتجاتك الحالية (اختياري)</label>
+              <select id="ai-select-prod-el" data-i="ai-select-prod">
+                <option value="">— اختر منتجًا لتعبئة البيانات تلقائيًا —</option>
+                ${products.map((p) => `<option value="${p.id}" ${String(ui.aiSelectedProdId) === String(p.id) ? 'selected' : ''}>${esc(p.name)} (${fmtEGP(p.price)})</option>`).join('')}
+              </select>
+            </div>
 
-            <label for="ai-name">اسم المنتج الأساسي</label>
-            <input id="ai-name" maxlength="140" placeholder="مثال: سماعة بلوتوث لاسلكية عازلة للضوضاء">
+            <div class="ofs-field-block">
+              <label for="ai-name" class="ofs-field-label">اسم المنتج الأساسي</label>
+              <input id="ai-name" maxlength="140" value="${esc(ui.aiName || '')}" placeholder="مثال: سماعة بلوتوث لاسلكية عازلة للضوضاء">
+            </div>
 
-            <label for="ai-feats">أهم المميزات والمواصفات (افصل بينها بفاصلة)</label>
-            <input id="ai-feats" maxlength="400" placeholder="مثال: بطارية ٣٠ ساعة، مايك عازل للضوضاء، ضمان سنة">
+            <div class="ofs-field-block">
+              <label for="ai-feats" class="ofs-field-label">أهم المميزات والمواصفات (افصل بينها بفاصلة)</label>
+              <input id="ai-feats" maxlength="400" value="${esc(ui.aiFeats || '')}" placeholder="مثال: بطارية ٣٠ ساعة، مايك عازل للضوضاء، ضمان سنة">
+            </div>
 
-            <label for="ai-tone">نبرة الكتابة التسويقية</label>
-            <select id="ai-tone">
-              <option value="احترافية مقنعة تناسب المتسوق المصري">احترافية مقنعة تناسب المتسوق المصري</option>
-              <option value="ترويجية حماسية تركز على العروض والتوفير">ترويجية حماسية تركز على العروض والتوفير</option>
-              <option value="لهجة مصرية قريبة وبسيطة تزيد الثقة">لهجة مصرية قريبة وبسيطة تزيد الثقة</option>
-              <option value="تقنية دقيقة تبرز المواصفات الفنية والجودة">تقنية دقيقة تبرز المواصفات الفنية والجودة</option>
-            </select>
+            <div class="ofs-field-block">
+              <label for="ai-tone" class="ofs-field-label">نبرة الكتابة التسويقية</label>
+              <select id="ai-tone">
+                ${tones.map((t) => `<option value="${esc(t)}" ${ui.aiTone === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+              </select>
+            </div>
 
-            <div class="row-wrap" style="margin-top:6px">
-              <button class="btn btn-ac sp" id="btn-ai-gen" data-a="ai-generate">${ico('ai', 16)} توليد المحتوى و A+</button>
-              <button class="btn btn-gh" id="btn-ai-search" data-a="ai-market-search" title="فحص أسعار المنتج في السوق المصري">${ico('globe', 16)} فحص أسعار السوق</button>
+            <div class="ofs-form-actions">
+              <button type="button" class="btn btn-ac ofs-btn-primary" id="btn-ai-gen" data-a="ai-generate">${ico('ai', 16)}<span>توليد المحتوى و <span dir="ltr">A+</span></span></button>
+              <button type="button" class="btn btn-gh ofs-btn-sec" id="btn-ai-search" data-a="ai-market-search" title="فحص أسعار المنتج في السوق المصري">${ico('globe', 16)}<span>فحص أسعار السوق</span></button>
             </div>
           </div>
 
           <div id="ai-market-box">
-            ${(aiCache.market ? renderMarketResearch(aiCache.market) : '')}
+            ${ui.marketLoading
+              ? renderStudioSkeletonCard(3)
+              : ui.marketError
+                ? `<div class="card ofs-card">${renderStudioInlineError(ui.marketError, 'ai-market-search')}</div>`
+                : (aiCache.market ? renderMarketResearch(aiCache.market) : '')}
           </div>
         </div>
 
-        <div id="ai-output">
-          ${aiListing ? renderAIListingCards(aiListing) : emptyState('ai', 'جاهز لكتابة قوائم منتجاتك ومحتوى A+', 'اختر منتجًا من كتالوجك أو اكتب مواصفاته ثم اضغط «توليد المحتوى و A+».')}
+        <div class="ofs-col-stage" id="ai-output">
+          ${ui.listingLoading
+            ? renderStudioSkeletonCard(5)
+            : ui.listingError
+              ? `<div class="card ofs-card">${renderStudioInlineError(ui.listingError, 'ai-generate')}</div>`
+              : (aiListing ? renderAIListingCards(aiListing) : emptyState('ai', 'جاهز لكتابة قوائم منتجاتك ومحتوى <span dir="ltr">A+</span>', 'اختر منتجًا من كتالوجك أو اكتب مواصفاته ثم اضغط «توليد المحتوى و <span dir="ltr">A+</span>».'))}
         </div>
       </div>
     `;
   }
 
   return `
-    <div class="row-wrap" style="margin-bottom:18px">
-      <div class="seg-rail" role="tablist" aria-label="أدوات استوديو الذكاء الاصطناعي">
-        ${tabs.map((t) => `
-          <button type="button" role="tab" aria-selected="${tab === t.id}" class="pill ${tab === t.id ? 'on' : ''}" data-a="switch-ai-tab" data-v="${t.id}">
-            ${ico(t.icon, 15)}
-            <span>${t.label}</span>
-          </button>
-        `).join('')}
+    <section class="ofs-page" aria-label="استوديو OrderFlow">
+      <div class="ofs-tab-rail-wrap">
+        <div class="ofs-tab-rail" role="tablist" aria-label="أدوات استوديو OrderFlow">
+          ${tabs.map((t) => `
+            <button type="button" role="tab" aria-selected="${tab === t.id}" class="ofs-tab ${tab === t.id ? 'on' : ''}" data-a="switch-ai-tab" data-v="${t.id}">
+              ${ico(t.icon, 16)}
+              <span>${t.label}</span>
+            </button>
+          `).join('')}
+        </div>
       </div>
-    </div>
-    ${body}
+      ${body}
+    </section>
   `;
 };
 
@@ -4146,6 +4388,11 @@ async function renderApp(keepScroll = false) {
   }
 
   const { viewKey, params } = parsed;
+  if (growthState.studioUi.lastViewKey === 'ai' && viewKey !== 'ai') {
+    revokePhotoStudioObjectUrl();
+    growthState.studioUi.topbarMenuOpen = false;
+  }
+  growthState.studioUi.lastViewKey = viewKey;
   let data = null;
   if (loaders[viewKey]) {
     const cacheKey = viewCacheKeyOf(viewKey, params);
@@ -4157,7 +4404,7 @@ async function renderApp(keepScroll = false) {
       root.innerHTML = renderShell(viewKey, data);
       enhanceA11y(root);
       if (viewKey === 'ai' && growthState.aiTab === 'photo') {
-        setTimeout(redrawPhotoStudioCanvas, 20);
+        syncPhotoStudioSplit();
       }
       if (!keepScroll) window.scrollTo(0, 0);
       // تحديث صامت في الخلفية لضمان حداثة البيانات دون تعطيل المستخدم
@@ -4170,6 +4417,9 @@ async function renderApp(keepScroll = false) {
         if (changed) {
           root.innerHTML = renderShell(viewKey, fresh);
           enhanceA11y(root);
+          if (viewKey === 'ai' && growthState.aiTab === 'photo') {
+            syncPhotoStudioSplit();
+          }
         }
       }).catch(() => {});
       return;
@@ -4187,7 +4437,7 @@ async function renderApp(keepScroll = false) {
   root.innerHTML = renderShell(viewKey, data);
   enhanceA11y(root);
   if (viewKey === 'ai' && growthState.aiTab === 'photo') {
-    setTimeout(redrawPhotoStudioCanvas, 20);
+    syncPhotoStudioSplit();
   }
   if (!keepScroll) window.scrollTo(0, 0);
 }
@@ -4265,6 +4515,7 @@ const boot = async () => {
 const renderShell = (viewKey, data) => {
   const navKey = viewKey === 'rep' ? 'pnl' : viewKey === 'integrations' ? 'int' : viewKey;
   const currentNav = NAV_LINKS.find(n => n.id === navKey) || NAV_LINKS[0];
+  document.title = `${currentNav.title} · OrderFlow`;
   const mobileQuickLinks = [
     NAV_LINKS.find(x => x.id === 'dash'),
     NAV_LINKS.find(x => x.id === 'prod'),
@@ -4288,8 +4539,9 @@ const renderShell = (viewKey, data) => {
     `;
   };
   const isImpersonating = Boolean((me && (me.readOnly || me.impersonatedBy)) || getImpersonateToken());
+  const topbarMenuOpen = Boolean(growthState.studioUi.topbarMenuOpen);
   return `
-    <div class="shell">
+    <div class="shell shell--${esc(navKey)}">
       <div class="sidebar-backdrop ${state.dashMenuOpen ? 'open' : ''}" data-a="close-dash-menu"></div>
       <aside class="sidebar ${state.dashMenuOpen ? 'open' : ''}" aria-label="قائمة لوحة التحكم">
         <div class="sidebar-brand">
@@ -4328,9 +4580,9 @@ const renderShell = (viewKey, data) => {
           <button class="mobile-menu-btn" data-a="toggle-dash-menu" aria-label="فتح قائمة الأقسام" title="جميع أقسام لوحة التحكم">${ico('menu', 20)}</button>
           <div class="topbar-title-wrap">
             <span class="topbar-icon-box" aria-hidden="true">${ico(currentNav.icon, 20)}</span>
-            <div>
+            <div class="topbar-title-copy">
               <h2>${currentNav.title}</h2>
-              <small class="mu">آخر مزامنة مع أمازون ونون وجوميا: <b>${lastSyncLabel()}</b></small>
+              <small class="mu topbar-sync-line">آخر مزامنة مع أمازون ونون وجوميا: <b>${lastSyncLabel()}</b></small>
             </div>
           </div>
           <span class="sp"></span>
@@ -4339,9 +4591,21 @@ const renderShell = (viewKey, data) => {
               ${[[7, 'آخر ٧ أيام'], [30, 'آخر ٣٠ يومًا'], [90, 'آخر ٩٠ يومًا']].map(r => `<option value="${r[0]}" ${state.range === r[0] ? 'selected' : ''}>${r[1]}</option>`).join('')}
             </select>
           ` : ''}
-          <button class="btn btn-gh btn-sm" data-a="sync-now" title="مزامنة المخزون والطلبات">${ico('sync', 15)} مزامنة الآن</button>
-          <button class="btn btn-ac btn-sm" data-a="add-prod">${ico('plus', 15)} نشر منتج</button>
-          <button class="btn btn-gh btn-icon" data-a="theme" aria-label="تبديل المظهر" title="تبديل المظهر"><span class="theme-ico-moon">${ico('moon', 17)}</span><span class="theme-ico-sun">${ico('sunMoon', 17)}</span></button>
+          <div class="topbar-actions">
+            <button class="btn btn-gh btn-sm" data-a="sync-now" title="مزامنة المخزون والطلبات">${ico('sync', 15)}<span>مزامنة الآن</span></button>
+            <button class="btn btn-ac btn-sm" data-a="add-prod">${ico('plus', 15)}<span>نشر منتج</span></button>
+            <button class="btn btn-gh btn-icon" data-a="theme" aria-label="تبديل المظهر" title="تبديل المظهر"><span class="theme-ico-moon">${ico('moon', 17)}</span><span class="theme-ico-sun">${ico('sunMoon', 17)}</span></button>
+          </div>
+          <div class="topbar-overflow">
+            <button type="button" class="btn btn-gh btn-icon topbar-overflow-trigger" data-a="toggle-topbar-menu" aria-label="خيارات إضافية" aria-expanded="${topbarMenuOpen}" aria-haspopup="menu">${ico('moreVertical', 20)}</button>
+            ${topbarMenuOpen ? `
+              <div class="topbar-overflow-menu" role="menu">
+                <button type="button" class="topbar-overflow-item" role="menuitem" data-a="topbar-menu-action" data-next="sync-now">${ico('sync', 16)}<span>مزامنة الآن</span></button>
+                <button type="button" class="topbar-overflow-item topbar-overflow-item--primary" role="menuitem" data-a="topbar-menu-action" data-next="add-prod">${ico('plus', 16)}<span>نشر منتج</span></button>
+                <button type="button" class="topbar-overflow-item" role="menuitem" data-a="topbar-menu-action" data-next="theme">${ico('moon', 16)}<span>تبديل المظهر</span></button>
+              </div>
+            ` : ''}
+          </div>
         </div>
         ${data && data.__error ? errorState(data.__error) : views[viewKey](data)}
       </main>
@@ -5838,20 +6102,56 @@ actions['delete-customer'] = (el) => {
   );
 };
 
-/* الذكاء الاصطناعي والحلول التفاعلية */
-function redrawPhotoStudioCanvas() {
-  const canvas = $('#ps-canvas');
-  if (!canvas) return;
+/* استوديو OrderFlow والحلول التفاعلية */
+function revokePhotoStudioObjectUrl() {
   const ps = growthState.photoStudio;
-  ps.lastDataUrl = GROWTH.renderStudioPhotoOnCanvas(canvas, {
-    preset: ps.preset,
-    ratio: ps.ratio,
-    title: ps.title || 'منتج مميز عالي الجودة',
-    badgeText: ps.badgeText,
-    priceText: ps.priceText,
-    imageElement: ps.uploadedImg
-  }) || '';
+  if (ps.objectUrl) {
+    try { URL.revokeObjectURL(ps.objectUrl); } catch (_) {}
+    ps.objectUrl = '';
+  }
 }
+
+function syncPhotoStudioSplit() {
+  const box = document.querySelector('[data-ps-split-box="1"]');
+  if (!box) return;
+  const val = Math.max(0, Math.min(100, Number(growthState.photoStudio.compareSplit) || 50));
+  box.style.setProperty('--ps-split', `${val}%`);
+}
+
+function exportRealImageToPngDataUrl(imgEl) {
+  if (!imgEl) return '';
+  const w = imgEl.naturalWidth || imgEl.width || 0;
+  const h = imgEl.naturalHeight || imgEl.height || 0;
+  if (!w || !h) return '';
+  try {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return '';
+    ctx.drawImage(imgEl, 0, 0, w, h);
+    return c.toDataURL('image/png');
+  } catch (_) {
+    return '';
+  }
+}
+
+actions['toggle-topbar-menu'] = (el, ev) => {
+  if (ev) ev.stopPropagation();
+  growthState.studioUi.topbarMenuOpen = !growthState.studioUi.topbarMenuOpen;
+  renderApp(true);
+};
+
+actions['topbar-menu-action'] = (el, ev) => {
+  if (ev) ev.stopPropagation();
+  const next = el.dataset.next;
+  growthState.studioUi.topbarMenuOpen = false;
+  if (next && actions[next]) {
+    actions[next](el, ev);
+  } else {
+    renderApp(true);
+  }
+};
 
 actions['switch-solution-tab'] = (el) => {
   growthState.solutionTab = el.dataset.v || 'ai';
@@ -5868,7 +6168,11 @@ actions['dismiss-onboarding'] = () => {
 };
 
 actions['switch-ai-tab'] = (el) => {
-  growthState.aiTab = el.dataset.v || 'listing';
+  const nextTab = el.dataset.v || 'listing';
+  if (growthState.aiTab === 'photo' && nextTab !== 'photo') {
+    revokePhotoStudioObjectUrl();
+  }
+  growthState.aiTab = nextTab;
   renderApp(true);
 };
 
@@ -5996,42 +6300,80 @@ act('submit-service-req', async () => {
 });
 
 act('ai-generate', async () => {
-  const name = $('#ai-name') && $('#ai-name').value.trim();
+  const ui = growthState.studioUi;
+  const name = ($('#ai-name') && $('#ai-name').value.trim()) || ui.aiName || '';
+  const features = ($('#ai-feats') && $('#ai-feats').value.trim()) || ui.aiFeats || '';
+  const tone = ($('#ai-tone') && $('#ai-tone').value) || ui.aiTone;
   const out = $('#ai-output');
-  if (!name) return showToast('اكتب اسم المنتج أولًا');
+  ui.aiName = name;
+  ui.aiFeats = features;
+  ui.aiTone = tone;
+  if (!name) {
+    ui.listingError = 'اكتب اسم المنتج أولًا لتوليد العناوين والمحتوى.';
+    if (out) out.innerHTML = `<div class="card ofs-card">${renderStudioInlineError(ui.listingError, 'ai-generate')}</div>`;
+    return showToast('اكتب اسم المنتج أولًا');
+  }
   if (!out) return;
+  ui.listingError = '';
+  ui.listingLoading = true;
   const btn = $('#btn-ai-gen');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner"></span> جاري التوليد...';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>جاري التوليد...</span>'; }
+  out.innerHTML = renderStudioSkeletonCard(5);
   try {
-    const r = await api('POST', '/api/ai/listing', { name, features: $('#ai-feats').value.trim(), tone: $('#ai-tone').value });
+    const r = await api('POST', '/api/ai/listing', { name, features, tone });
     aiListing = { ...r.data, source: r.source };
     aiCache.listing = aiListing;
+    ui.listingLoading = false;
     out.innerHTML = renderAIListingCards(aiListing);
     showToast(r.source === 'gemini' ? 'تم توليد المحتوى وشرائح A+ بواسطة Gemini' : (r.notice || 'تم توليد المحتوى وشرائح A+ بنجاح'));
+  } catch (e) {
+    ui.listingLoading = false;
+    ui.listingError = e.message || 'تعذّر توليد المحتوى حاليًا. حاول مرة أخرى.';
+    out.innerHTML = `<div class="card ofs-card">${renderStudioInlineError(ui.listingError, 'ai-generate')}</div>`;
+    showToast(ui.listingError);
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = `${ico('ai', 16)} توليد المحتوى و A+`;
+    ui.listingLoading = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `${ico('ai', 16)}<span>توليد المحتوى و A+</span>`;
+    }
   }
 });
 
 act('ai-market-search', async () => {
-  const name = ($('#ai-name') && $('#ai-name').value.trim()) || ($('#radar-name') && $('#radar-name').value.trim());
+  const ui = growthState.studioUi;
+  const name = ($('#ai-name') && $('#ai-name').value.trim()) || ($('#radar-name') && $('#radar-name').value.trim()) || ui.radarName || '';
   const box = $('#ai-market-box');
-  if (!name) return showToast('اكتب اسم المنتج أولًا');
+  ui.radarName = name;
+  if (!name) {
+    ui.marketError = 'اكتب اسم المنتج أو اختره من الكتالوج أولًا.';
+    if (box) box.innerHTML = `<div class="card ofs-card">${renderStudioInlineError(ui.marketError, 'ai-market-search')}</div>`;
+    return showToast('اكتب اسم المنتج أولًا');
+  }
   if (!box) return;
+  ui.marketError = '';
+  ui.marketLoading = true;
   const btn = $('#btn-ai-search') || $('#btn-radar-run');
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> جاري فحص السوق المصري...'; }
-  box.innerHTML = `<div class="card"><div class="row"><span class="spinner" style="border-top-color:var(--pr)"></span><b>جاري فحص ومقارنة أسعار «${esc(name)}» في السوق المصري...</b></div></div>`;
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>جاري فحص السوق المصري...</span>'; }
+  box.innerHTML = renderStudioSkeletonCard(4);
   try {
     const r = await api('POST', '/api/ai/price-radar', { name });
     aiCache.market = r.market;
+    ui.marketLoading = false;
     box.innerHTML = renderMarketResearch(r.market);
     showToast('تم تحليل أسعار السوق المصري بنجاح');
+  } catch (e) {
+    ui.marketLoading = false;
+    ui.marketError = e.message || 'تعذّر فحص أسعار السوق الآن. حاول مرة أخرى.';
+    box.innerHTML = `<div class="card ofs-card">${renderStudioInlineError(ui.marketError, 'ai-market-search')}</div>`;
+    showToast(ui.marketError);
   } finally {
+    ui.marketLoading = false;
     if (btn) {
       btn.disabled = false;
-      btn.innerHTML = btn.id === 'btn-radar-run' ? `${ico('globe', 16)} فحص ومقارنة أسعار السوق الآن` : `${ico('globe', 16)} فحص أسعار السوق`;
+      btn.innerHTML = btn.id === 'btn-radar-run'
+        ? `${ico('globe', 16)}<span>فحص ومقارنة أسعار السوق الآن</span>`
+        : `${ico('globe', 16)}<span>فحص أسعار السوق</span>`;
     }
   }
 });
@@ -6039,6 +6381,8 @@ act('ai-market-search', async () => {
 actions['ai-radar-search'] = actions['ai-market-search'];
 
 inputs['radar-select-prod'] = (el) => {
+  growthState.studioUi.radarSelectedProd = el.value;
+  growthState.studioUi.radarName = el.value;
   const inp = $('#radar-name');
   if (inp && el.value) inp.value = el.value;
 };
@@ -6054,102 +6398,180 @@ async function runPhotoStudioAudit(imgEl) {
 
 async function loadPhotoStudioGallery(productId) {
   const ps = growthState.photoStudio;
-  if (!productId) { ps.gallery = []; return; }
+  if (!productId) {
+    ps.gallery = [];
+    ps.galleryLoading = false;
+    return;
+  }
+  ps.galleryLoading = true;
   try {
     const r = await api('GET', `/api/products/${productId}/images`);
     ps.gallery = (r && r.images) || [];
   } catch (_) {
     ps.gallery = [];
+  } finally {
+    ps.galleryLoading = false;
   }
+}
+
+function loadCatalogProductImageForStudio(prod) {
+  const ps = growthState.photoStudio;
+  revokePhotoStudioObjectUrl();
+  ps.fileName = '';
+  ps.fileSize = 0;
+  ps.previewError = '';
+  ps.autoFixError = '';
+  ps.aiGenError = '';
+  ps.saveError = '';
+  ps.afterDataUrl = '';
+  ps.afterCompliance = null;
+  if (prod && prod.image) {
+    ps.beforeDataUrl = prod.image;
+    ps.auditing = true;
+    ps.amazonCompliance = null;
+    ps.noonCompliance = null;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (String(ps.productId) !== String(prod.id) && ps.beforeDataUrl !== prod.image) return;
+      ps.uploadedImg = img;
+      ps.naturalWidth = img.naturalWidth || img.width || 0;
+      ps.naturalHeight = img.naturalHeight || img.height || 0;
+      ps.previewError = '';
+      runPhotoStudioAudit(img);
+      ps.auditing = false;
+      renderApp(true);
+    };
+    img.onerror = () => {
+      ps.uploadedImg = null;
+      ps.naturalWidth = 0;
+      ps.naturalHeight = 0;
+      ps.auditing = false;
+      ps.previewError = 'الصورة مش قابلة للعرض، جرّب صورة PNG أو JPG';
+      renderApp(true);
+    };
+    img.src = prod.image;
+    return;
+  }
+  ps.uploadedImg = null;
+  ps.beforeDataUrl = '';
+  ps.naturalWidth = 0;
+  ps.naturalHeight = 0;
+  ps.amazonCompliance = null;
+  ps.noonCompliance = null;
+  ps.auditing = false;
 }
 
 actions['open-prod-studio'] = async (el) => {
   const id = el.dataset.id;
   const ps = growthState.photoStudio;
   ps.productId = String(id || '');
-  ps.afterDataUrl = '';
-  ps.afterCompliance = null;
   growthState.aiTab = 'photo';
   const prod = products.find((p) => String(p.id) === String(id));
   if (prod) {
     ps.title = prod.name;
     ps.priceText = fmtEGP(prod.price);
+    loadCatalogProductImageForStudio(prod);
+    go('#/ai');
     await loadPhotoStudioGallery(prod.id);
-    if (prod.image) {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        ps.uploadedImg = img;
-        ps.beforeDataUrl = prod.image;
-        runPhotoStudioAudit(img);
-        renderApp(true);
-      };
-      img.src = prod.image;
-    } else {
-      ps.uploadedImg = null;
-      ps.beforeDataUrl = '';
-      ps.amazonCompliance = null;
-      ps.noonCompliance = null;
-    }
+    renderApp(true);
+    return;
   }
+  loadCatalogProductImageForStudio(null);
   go('#/ai');
 };
 
 inputs['ps-select-prod'] = async (el) => {
   const ps = growthState.photoStudio;
   ps.productId = el.value;
-  ps.afterDataUrl = '';
-  ps.afterCompliance = null;
   const prod = products.find((p) => String(p.id) === String(el.value));
-  await loadPhotoStudioGallery(prod ? prod.id : '');
   if (prod) {
     ps.title = prod.name;
     ps.priceText = fmtEGP(prod.price);
-    if (prod.image) {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        ps.uploadedImg = img;
-        ps.beforeDataUrl = prod.image;
-        runPhotoStudioAudit(img);
-        renderApp(true);
-      };
-      img.onerror = () => { ps.uploadedImg = null; ps.beforeDataUrl = ''; renderApp(true); };
-      img.src = prod.image;
-      return;
-    }
   }
-  ps.uploadedImg = null;
-  ps.beforeDataUrl = '';
-  ps.amazonCompliance = null;
-  ps.noonCompliance = null;
+  loadCatalogProductImageForStudio(prod || null);
+  renderApp(true);
+  await loadPhotoStudioGallery(prod ? prod.id : '');
   renderApp(true);
 };
 
-inputs['ps-upload-file'] = (el) => {
-  const file = el.files && el.files[0];
+function handlePhotoStudioFile(file) {
   if (!file) return;
+  const ps = growthState.photoStudio;
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-    return showToast('⚠️ يُسمح فقط بصور PNG أو JPEG أو WEBP');
+    ps.previewError = 'الصورة مش قابلة للعرض، جرّب صورة PNG أو JPG';
+    showToast('يُسمح فقط بصور PNG أو JPG أو WEBP');
+    renderApp(true);
+    return;
   }
-  if (file.size > 4 * 1024 * 1024) return showToast('⚠️ الحد الأقصى لحجم الصورة ٤ ميجابايت');
+  if (file.size > 4 * 1024 * 1024) {
+    ps.previewError = 'حجم الصورة يتجاوز الحد الأقصى المسموح (٤ ميجابايت).';
+    showToast('الحد الأقصى لحجم الصورة ٤ ميجابايت');
+    renderApp(true);
+    return;
+  }
+  revokePhotoStudioObjectUrl();
+  const objUrl = URL.createObjectURL(file);
+  ps.objectUrl = objUrl;
+  ps.fileName = file.name;
+  ps.fileSize = file.size;
+  ps.naturalWidth = 0;
+  ps.naturalHeight = 0;
+  ps.beforeDataUrl = '';
+  ps.afterDataUrl = '';
+  ps.afterCompliance = null;
+  ps.amazonCompliance = null;
+  ps.noonCompliance = null;
+  ps.previewError = '';
+  ps.autoFixError = '';
+  ps.aiGenError = '';
+  ps.saveError = '';
+  ps.auditing = true;
+  renderApp(true);
+
+  const img = new Image();
+  img.onload = () => {
+    if (ps.objectUrl !== objUrl) return;
+    ps.uploadedImg = img;
+    ps.naturalWidth = img.naturalWidth || img.width || 0;
+    ps.naturalHeight = img.naturalHeight || img.height || 0;
+    runPhotoStudioAudit(img);
+    ps.auditing = false;
+    renderApp(true);
+  };
+  img.onerror = () => {
+    if (ps.objectUrl !== objUrl) return;
+    revokePhotoStudioObjectUrl();
+    ps.uploadedImg = null;
+    ps.beforeDataUrl = '';
+    ps.naturalWidth = 0;
+    ps.naturalHeight = 0;
+    ps.auditing = false;
+    ps.previewError = 'الصورة مش قابلة للعرض، جرّب صورة PNG أو JPG';
+    renderApp(true);
+  };
+  img.src = objUrl;
+
   const reader = new FileReader();
   reader.onload = () => {
+    if (ps.objectUrl !== objUrl) return;
     const dataUrl = safeImgSrc(reader.result);
-    if (!dataUrl) return showToast('⚠️ صيغة الصورة غير مدعومة');
-    const img = new Image();
-    img.onload = () => {
-      const ps = growthState.photoStudio;
-      ps.uploadedImg = img;
-      ps.beforeDataUrl = dataUrl;
-      ps.afterDataUrl = '';
-      ps.afterCompliance = null;
-      runPhotoStudioAudit(img);
-      renderApp(true);
-    };
-    img.src = dataUrl;
+    if (dataUrl) ps.beforeDataUrl = dataUrl;
   };
   reader.readAsDataURL(file);
+}
+
+inputs['ps-upload-file'] = (el) => {
+  const file = el.files && el.files[0];
+  if (file) {
+    handlePhotoStudioFile(file);
+    try { el.value = ''; } catch (_) {}
+  }
+};
+
+actions['ps-trigger-upload'] = () => {
+  const input = $('#ps-file-in');
+  if (input) input.click();
 };
 
 inputs['ps-hint-change'] = (el) => {
@@ -6163,10 +6585,7 @@ inputs['ps-toggle-shadow'] = (el) => {
 inputs['ps-compare-slider'] = (el) => {
   const val = Number(el.value) || 50;
   growthState.photoStudio.compareSplit = val;
-  const ov = document.querySelector('.ps-compare-overlay');
-  const div = document.querySelector('.ps-split-divider');
-  if (ov) ov.style.clipPath = `inset(0 0 0 ${val}%)`;
-  if (div) div.style.left = `${val}%`;
+  syncPhotoStudioSplit();
 };
 
 actions['ps-target-mkt'] = (el) => {
@@ -6187,21 +6606,18 @@ actions['ps-compare-mode'] = (el) => {
 
 actions['ps-auto-fix'] = () => {
   const ps = growthState.photoStudio;
+  ps.autoFixError = '';
   if (!ps.uploadedImg) {
-    redrawPhotoStudioCanvas();
-    if (!ps.lastDataUrl) return showToast('⚠️ ارفع صورة المنتج أو اختر منتجًا له صورة أولًا');
-    const tmp = new Image();
-    tmp.onload = () => {
-      ps.uploadedImg = tmp;
-      ps.beforeDataUrl = ps.lastDataUrl;
-      runPhotoStudioAudit(tmp);
-      actions['ps-auto-fix']();
-    };
-    tmp.src = ps.lastDataUrl;
+    ps.autoFixError = 'ارفع صورة المنتج أو اختر منتجًا له صورة أولًا قبل تشغيل الإصلاح التلقائي.';
+    showToast('ارفع صورة المنتج أو اختر منتجًا له صورة أولًا');
+    renderApp(true);
     return;
   }
   if (typeof GROWTH.autoFixMarketplaceImage !== 'function') {
-    return showToast('⚠️ محرك الإصلاح الفوري غير محمّل');
+    ps.autoFixError = 'محرك الإصلاح الفوري غير متاح حاليًا.';
+    showToast('محرك الإصلاح الفوري غير متاح حاليًا');
+    renderApp(true);
+    return;
   }
   const fixed = GROWTH.autoFixMarketplaceImage(ps.uploadedImg, {
     targetMarketplace: ps.targetMarketplace || 'amazon',
@@ -6215,7 +6631,7 @@ actions['ps-auto-fix'] = () => {
   ps.afterCompliance = fixed.compliance;
   ps.compareMode = 'split';
   ps.compareSplit = 50;
-  showToast(`✨ تم إصلاح الصورة فورًا (${fixed.width}×${fixed.height}) — درجة المطابقة ${fmtNum(fixed.compliance.score)}٪ ✓`, 4200);
+  showToast(`تم إصلاح الصورة فورًا (${fmtStudioDims(fixed.width, fixed.height)}) — درجة المطابقة ${fmtNum(fixed.compliance.score)}٪`, 4200);
   renderApp(true);
 };
 
@@ -6226,26 +6642,19 @@ actions['open-prod-studio-from-dlg'] = (el) => {
 
 act('ps-ai-generate', async () => {
   const ps = growthState.photoStudio;
-  let sourceImage = ps.beforeDataUrl || ps.lastDataUrl || '';
+  ps.aiGenError = '';
+  let sourceImage = ps.beforeDataUrl || '';
   if (!sourceImage.startsWith('data:image/') && ps.uploadedImg) {
-    try {
-      const c = document.createElement('canvas');
-      const w = Math.min(1200, ps.uploadedImg.naturalWidth || ps.uploadedImg.width || 800);
-      const h = Math.min(1200, ps.uploadedImg.naturalHeight || ps.uploadedImg.height || 800);
-      c.width = w;
-      c.height = h;
-      const ctx = c.getContext('2d');
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(ps.uploadedImg, 0, 0, w, h);
-      sourceImage = c.toDataURL('image/png');
-    } catch (_) {}
+    sourceImage = exportRealImageToPngDataUrl(ps.uploadedImg);
   }
   if (!sourceImage || !sourceImage.startsWith('data:image/')) {
-    return showToast('⚠️ ارفع صورة المنتج بصيغة PNG أو JPG أو WEBP أولًا لتوليد مشهد Gemini');
+    ps.aiGenError = 'ارفع صورة المنتج بصيغة PNG أو JPG أو WEBP أولًا لتوليد مشهد بالذكاء الاصطناعي.';
+    showToast('ارفع صورة المنتج أولًا لتوليد مشهد Gemini');
+    renderApp(true);
+    return;
   }
   const btn = $('#btn-ps-ai-gen');
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> جاري التوليد بـ Gemini...'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>جاري التوليد بـ Gemini...</span>'; }
   try {
     const r = await api('POST', '/api/ai/photo-studio', {
       productId: ps.productId ? Number(ps.productId) : null,
@@ -6265,6 +6674,7 @@ act('ps-ai-generate', async () => {
       ps.afterDataUrl = genUrl;
       ps.afterSource = 'ai_studio';
       ps.compareMode = 'split';
+      ps.compareSplit = 50;
       if (ps.productId) await loadPhotoStudioGallery(ps.productId);
       const img = new Image();
       img.crossOrigin = 'anonymous';
@@ -6273,58 +6683,93 @@ act('ps-ai-generate', async () => {
         renderApp(true);
       };
       img.src = genUrl;
-      showToast('🤖 تم توليد المشهد الاحترافي بالذكاء الاصطناعي بنجاح ✓', 4200);
+      showToast('تم توليد المشهد الاحترافي بالذكاء الاصطناعي بنجاح', 4200);
       renderApp(true);
     }
+  } catch (e) {
+    ps.aiGenError = e.message || 'تعذّر توليد المشهد الآن. حاول مرة أخرى.';
+    showToast(ps.aiGenError);
+    renderApp(true);
   } finally {
-    if (btn) { btn.disabled = false; btn.innerHTML = '🤖 توليد مشهد بالذكاء الاصطناعي (Gemini)'; }
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `${ico('camera', 16)}<span>توليد مشهد بالذكاء الاصطناعي</span>`;
+    }
   }
 });
 
 actions['ps-download'] = () => {
   const ps = growthState.photoStudio;
   let dataUrl = ps.afterDataUrl;
-  if (!dataUrl) {
-    redrawPhotoStudioCanvas();
-    dataUrl = ps.lastDataUrl;
+  if (!dataUrl && ps.uploadedImg) {
+    dataUrl = exportRealImageToPngDataUrl(ps.uploadedImg);
   }
-  if (!dataUrl) return showToast('تعذّر تصدير الصورة حاليًا');
+  if (!dataUrl && ps.beforeDataUrl && ps.beforeDataUrl.startsWith('data:image/')) {
+    dataUrl = ps.beforeDataUrl;
+  }
+  if (!dataUrl) {
+    return showToast('ارفع صورة المنتج أولًا لتحميلها بصيغة PNG');
+  }
   const a = document.createElement('a');
   a.href = dataUrl;
   a.download = `orderflow-${ps.targetMarketplace || 'amazon'}-${Date.now()}.png`;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  showToast('تم تحميل صورة الاستوديو عالية الدقة بنجاح ✓');
+  showToast('تم تحميل الصورة بصيغة PNG بنجاح');
 };
 
 act('ps-save-gallery', async (el) => {
   const ps = growthState.photoStudio;
-  const role = el.dataset.role === 'main' ? 'main' : 'gallery';
-  if (!ps.productId) return showToast('⚠️ اختر منتجًا من القائمة أولًا لحفظ الصورة عليه');
-  const prod = products.find((p) => String(p.id) === String(ps.productId));
-  if (!prod) return showToast('المنتج المحدد غير موجود');
-  let imagePayload = ps.afterDataUrl;
-  if (!imagePayload) {
-    redrawPhotoStudioCanvas();
-    imagePayload = ps.lastDataUrl;
+  ps.saveError = '';
+  const role = el && el.dataset && el.dataset.role === 'gallery' ? 'gallery' : 'main';
+  if (!ps.productId) {
+    ps.saveError = 'اختر منتجًا من الكتالوج في الخطوة ١ أولًا لحفظ الصورة عليه.';
+    showToast('اختر منتجًا من القائمة أولًا لحفظ الصورة عليه');
+    renderApp(true);
+    return;
   }
-  if (!imagePayload) return showToast('⚠️ جهّز الصورة أو اضغط «إصلاح تلقائي فوري» أولًا');
-  const res = await api('POST', `/api/products/${prod.id}/images`, {
-    dataUrl: imagePayload.startsWith('data:image/') ? imagePayload : undefined,
-    url: imagePayload.startsWith('/') ? imagePayload : undefined,
-    role,
-    preset: ps.aiPreset || 'amazon_main_white',
-    width: ps.afterWidth || 1600,
-    height: ps.afterHeight || 1600,
-    complianceScore: ps.afterCompliance ? ps.afterCompliance.score : 0,
-    compliance: ps.afterCompliance || {},
-    source: ps.afterSource || 'auto_fix'
-  });
-  if (res && res.product) upsertProducts([res.product]);
-  await loadPhotoStudioGallery(prod.id);
-  showToast(role === 'main' ? `✓ تم اعتماد الصورة كصورة رئيسية لـ «${prod.name}»` : `✓ تمت إضافة الصورة لمعرض «${prod.name}»`);
-  renderApp(true);
+  const prod = products.find((p) => String(p.id) === String(ps.productId));
+  if (!prod) {
+    ps.saveError = 'المنتج المحدد غير موجود في الكتالوج.';
+    showToast(ps.saveError);
+    renderApp(true);
+    return;
+  }
+  let imagePayload = ps.afterDataUrl || '';
+  if (!imagePayload && ps.beforeDataUrl && (ps.beforeDataUrl.startsWith('data:image/') || ps.beforeDataUrl.startsWith('/'))) {
+    imagePayload = ps.beforeDataUrl;
+  }
+  if (!imagePayload && ps.uploadedImg) {
+    imagePayload = exportRealImageToPngDataUrl(ps.uploadedImg);
+  }
+  if (!imagePayload) {
+    ps.saveError = 'ارفع صورة المنتج أولًا قبل الحفظ في المعرض.';
+    showToast('ارفع صورة المنتج أولًا');
+    renderApp(true);
+    return;
+  }
+  try {
+    const res = await api('POST', `/api/products/${prod.id}/images`, {
+      dataUrl: imagePayload.startsWith('data:image/') ? imagePayload : undefined,
+      url: imagePayload.startsWith('/') ? imagePayload : undefined,
+      role,
+      preset: ps.aiPreset || 'amazon_main_white',
+      width: ps.afterDataUrl ? (ps.afterWidth || 1600) : (ps.naturalWidth || 1600),
+      height: ps.afterDataUrl ? (ps.afterHeight || 1600) : (ps.naturalHeight || 1600),
+      complianceScore: ps.afterCompliance ? ps.afterCompliance.score : (ps.amazonCompliance ? ps.amazonCompliance.score : 0),
+      compliance: ps.afterCompliance || ps.amazonCompliance || {},
+      source: ps.afterDataUrl ? (ps.afterSource || 'auto_fix') : 'upload'
+    });
+    if (res && res.product) upsertProducts([res.product]);
+    await loadPhotoStudioGallery(prod.id);
+    showToast(role === 'main' ? `تم اعتماد الصورة كصورة رئيسية لـ «${prod.name}»` : `تمت إضافة الصورة لمعرض «${prod.name}»`);
+    renderApp(true);
+  } catch (e) {
+    ps.saveError = e.message || 'تعذّر حفظ الصورة في معرض المنتج.';
+    showToast(ps.saveError);
+    renderApp(true);
+  }
 });
 
 act('ps-set-gallery-main', async (el) => {
@@ -6333,7 +6778,7 @@ act('ps-set-gallery-main', async (el) => {
   const r = await api('PUT', `/api/products/${ps.productId}/images/${el.dataset.id}/main`);
   if (r && r.product) upsertProducts([r.product]);
   await loadPhotoStudioGallery(ps.productId);
-  showToast('✓ تم تعيين الصورة كرئيسية للمنتج');
+  showToast('تم تعيين الصورة كرئيسية للمنتج');
   renderApp(true);
 });
 
@@ -6621,23 +7066,35 @@ act('view-order-fees', async (el) => {
   `);
 });
 
-async function sendSellerChatQuestion(qText) {
+let lastFailedChatQuestion = '';
+
+async function sendSellerChatQuestion(qText, isRetry = false) {
   const question = String(qText || '').trim();
   if (question.length < 2) return showToast('اكتب سؤالك أولًا');
-  growthState.aiChat.push({ role: 'user', text: question });
+  const ui = growthState.studioUi;
+  ui.chatError = '';
+  ui.chatLoading = true;
+  if (!isRetry) {
+    growthState.aiChat.push({ role: 'user', text: question });
+  }
+  lastFailedChatQuestion = question;
   const input = $('#ai-chat-input');
   if (input) input.value = '';
   renderApp(true);
   const btn = $('#btn-ai-chat-send');
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span><span>جاري الإرسال...</span>'; }
   try {
     const r = await api('POST', '/api/ai/chat', { question });
+    ui.chatLoading = false;
+    lastFailedChatQuestion = '';
     growthState.aiChat.push({ role: 'assistant', text: r.answer || 'تم استلام سؤالك.' });
     renderApp(true);
     const box = $('#ai-chat-messages');
     if (box) box.scrollTop = box.scrollHeight;
   } catch (e) {
-    growthState.aiChat.push({ role: 'assistant', text: e.message || 'حدث خطأ أثناء الاتصال بالمساعد.' });
+    ui.chatLoading = false;
+    ui.chatError = e.message || 'تعذّر الاتصال بالمساعد حاليًا. حاول مرة أخرى.';
+    showToast(ui.chatError);
     renderApp(true);
   }
 }
@@ -6648,6 +7105,10 @@ actions['ai-chat-quick'] = (el) => {
 
 actions['ai-chat-send'] = () => {
   sendSellerChatQuestion($('#ai-chat-input')?.value || '');
+};
+
+actions['ai-chat-retry'] = () => {
+  if (lastFailedChatQuestion) sendSellerChatQuestion(lastFailedChatQuestion, true);
 };
 
 actions['toggle-thinking'] = (el) => {
@@ -7495,10 +7956,14 @@ inputs['dash-range'] = (el) => {
 };
 
 inputs['ai-select-prod'] = (el) => {
+  growthState.studioUi.aiSelectedProdId = el.value;
   const p = products.find(x => x.id == el.value);
   if (p) {
-    $('#ai-name').value = p.name;
-    $('#ai-feats').value = `فئة ${p.cat || 'متميزة'}، خامات أصلية عالية الجودة، ضمان محلي وشحن سريع`;
+    const feats = `فئة ${p.cat || 'متميزة'}، خامات أصلية عالية الجودة، ضمان محلي وشحن سريع`;
+    growthState.studioUi.aiName = p.name;
+    growthState.studioUi.aiFeats = feats;
+    if ($('#ai-name')) $('#ai-name').value = p.name;
+    if ($('#ai-feats')) $('#ai-feats').value = feats;
     actions['ai-generate']();
   }
 };
@@ -7529,11 +7994,52 @@ inputs['lp-calc-mkt'] = (el) => {
    8. ربط المستمعين والتشغيل الأولي (Event Listeners & Bootstrap)
    ========================================================================== */
 document.addEventListener('click', (ev) => {
+  if (growthState.studioUi.topbarMenuOpen && !ev.target.closest('.topbar-overflow')) {
+    growthState.studioUi.topbarMenuOpen = false;
+    renderApp(true);
+  }
   const btn = ev.target.closest('[data-a]');
   if (btn && actions[btn.dataset.a]) {
     actions[btn.dataset.a](btn, ev);
   }
 });
+
+document.addEventListener('dragover', (ev) => {
+  const dz = ev.target && ev.target.closest ? ev.target.closest('[data-ps-dropzone="1"]') : null;
+  if (!dz) return;
+  ev.preventDefault();
+  dz.classList.add('is-dragover');
+});
+
+document.addEventListener('dragleave', (ev) => {
+  const dz = ev.target && ev.target.closest ? ev.target.closest('[data-ps-dropzone="1"]') : null;
+  if (!dz) return;
+  if (!dz.contains(ev.relatedTarget)) dz.classList.remove('is-dragover');
+});
+
+document.addEventListener('drop', (ev) => {
+  const dz = ev.target && ev.target.closest ? ev.target.closest('[data-ps-dropzone="1"]') : null;
+  if (!dz) return;
+  ev.preventDefault();
+  dz.classList.remove('is-dragover');
+  const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (file) handlePhotoStudioFile(file);
+});
+
+document.addEventListener('error', (ev) => {
+  const el = ev.target;
+  if (el && el.matches && el.matches('img[data-ps-preview="1"]')) {
+    const ps = growthState.photoStudio;
+    if (!ps.previewError) {
+      revokePhotoStudioObjectUrl();
+      ps.uploadedImg = null;
+      ps.beforeDataUrl = '';
+      ps.auditing = false;
+      ps.previewError = 'الصورة مش قابلة للعرض، جرّب صورة PNG أو JPG';
+      renderApp(true);
+    }
+  }
+}, true);
 
 document.addEventListener('input', (ev) => {
   const inp = ev.target.closest('[data-i]');
