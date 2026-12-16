@@ -51,7 +51,7 @@ export default function GlobalError({ error, reset }: GlobalErrorProps) {
               color: '#0f172a'
             }}
           >
-            Order<span style={{ color: '#0c5ca4' }}>Flow</span>
+            Order<span style={{ color: '#0EA5C6' }}>Flow</span>
           </div>
 
           <h1

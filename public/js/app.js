@@ -19,7 +19,7 @@ const UI = window.OrderFlowUI || { svgIcon: () => '', renderBentoVisual: () => '
 const GROWTH = window.OrderFlowGrowth || { PARTNER_CERTIFICATIONS: [], SOLUTIONS_TABS: [], EXPERT_SERVICES_UI: [], SELLER_GUIDES: [], computeOnboardingProgress: () => ({ steps: [], completedCount: 0, totalCount: 4, percent: 0, isComplete: false }), renderStudioPhotoOnCanvas: () => null };
 const ico = (name, size = 18, cls = '') => UI.svgIcon(name, size, cls);
 
-const ORDERFLOW_LOGO_SVG = `<img class="logo-svg" src="/logo-mark.png" alt="" width="45" height="38" decoding="async" aria-hidden="true">`;
+const ORDERFLOW_LOGO_SVG = `<img class="logo-svg" src="/logo-mark.png?v=7" alt="" width="45" height="38" decoding="async" aria-hidden="true">`;
 const LOGO_HTML = `<a class="logo" href="#/" dir="rtl"><i>${ORDERFLOW_LOGO_SVG}</i><span class="logo-word" dir="ltr">Order<span class="logo-sub">Flow</span></span></a>`;
 
 const MARKETPLACES = {
