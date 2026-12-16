@@ -228,26 +228,43 @@ function createModel(q, cipher = null, opts = {}) {
   });
 
   // العناصر المعتمدة فقط تُحتسب ضمن المخزون النشط وتنبيهاته والمزامنة
-  const counts = async (uid) => ({
-    lowStock: (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved' AND stock <= 5").get(uid)).n,
-    approvedStock: (await q("SELECT COALESCE(SUM(stock), 0) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(uid)).n,
-    approvedProducts: (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(uid)).n,
-    pendingOrders: (await q("SELECT COUNT(*) n FROM orders WHERE user_id = ? AND status = 0 AND approval_status != 'rejected'").get(uid)).n,
-    unreadNotifications: (await q('SELECT COUNT(*) n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(uid)).n
-  });
+  const counts = async (uid) => {
+    const [prodAgg, ordRow, notifRow] = await Promise.all([
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN stock <= 5 THEN 1 ELSE 0 END), 0) AS "lowStock",
+          COALESCE(SUM(stock), 0) AS "approvedStock",
+          COUNT(*) AS "approvedProducts"
+        FROM products WHERE user_id = ? AND approval_status = 'approved'`).get(uid),
+      q("SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND status = 0 AND approval_status != 'rejected'").get(uid),
+      q('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(uid)
+    ]);
+    return {
+      lowStock: Number(prodAgg?.lowStock || 0),
+      approvedStock: Number(prodAgg?.approvedStock || 0),
+      approvedProducts: Number(prodAgg?.approvedProducts || 0),
+      pendingOrders: Number(ordRow?.n || 0),
+      unreadNotifications: Number(notifRow?.n || 0)
+    };
+  };
 
   const planOf = async (u) => {
     await enforcePlanExpiry(u);
     const p = PLANS[u.plan] || PLANS.free;
     const day = new Date().toISOString().slice(0, 10);
-    const aiUsedRow = await q('SELECT n FROM ai_usage WHERE user_id = ? AND day = ?').get(u.id, day);
+    const [aiUsedRow, prodCount] = await Promise.all([
+      q('SELECT n FROM ai_usage WHERE user_id = ? AND day = ?').get(u.id, day),
+      q(`SELECT
+          COUNT(*) AS used,
+          COALESCE(SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END), 0) AS "approvedUsed"
+        FROM products WHERE user_id = ?`).get(u.id)
+    ]);
     return {
       id: p.id,
       name: p.name,
       limit: p.products,
       markets: p.markets,
       aiLimit: p.ai,
-      aiUsed: aiUsedRow ? aiUsedRow.n : 0,
+      aiUsed: aiUsedRow ? Number(aiUsedRow.n || 0) : 0,
       priceMonthly: p.priceMonthly,
       priceYearly: p.priceYearly,
       cycle: u.plan_cycle || 'monthly',
@@ -255,8 +272,8 @@ function createModel(q, cipher = null, opts = {}) {
       autoRenew: u.auto_renew === undefined ? false : Boolean(u.auto_renew),
       autoRenewSupported: false,
       defaultPayMethod: u.default_pay_method || 'card',
-      used: (await q('SELECT COUNT(*) n FROM products WHERE user_id = ?').get(u.id)).n,
-      approvedUsed: (await q("SELECT COUNT(*) n FROM products WHERE user_id = ? AND approval_status = 'approved'").get(u.id)).n
+      used: Number(prodCount?.used || 0),
+      approvedUsed: Number(prodCount?.approvedUsed || 0)
     };
   };
 
@@ -329,7 +346,10 @@ function createModel(q, cipher = null, opts = {}) {
   });
 
   const paymentsOf = async (uid) => (await q('SELECT * FROM plan_payments WHERE user_id = ? ORDER BY id DESC LIMIT 50').all(uid)).map(paymentOf);
-  const meta = async (u) => ({ counts: await counts(u.id), plan: await planOf(u) });
+  const meta = async (u) => {
+    const [c, p] = await Promise.all([counts(u.id), planOf(u)]);
+    return { counts: c, plan: p };
+  };
   const productsOf = async (uid) => (await q('SELECT * FROM products WHERE user_id = ? ORDER BY id DESC').all(uid)).map(productOf);
 
   /** أرصدة الدفع عند الاستلام لكل شركة شحن: محصّل (تم التسليم ولم يُسوَّ) / قيد التوصيل / رسوم */

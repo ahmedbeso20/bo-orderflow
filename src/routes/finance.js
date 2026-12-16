@@ -44,14 +44,28 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         COALESCE(SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), 0) returned
       FROM orders WHERE user_id = ? AND created_at >= ? AND created_at < ?${mk}`).get(...[user.id, iso(from), iso(to), ...(market ? [market] : [])]);
 
-    const cur = await win(now - range * DAY, now + 60_000);
-    const prev = await win(now - 2 * range * DAY, now - range * DAY);
-    const finished = cur.delivered + cur.returned;
-
     const d = new Date(now);
     const start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 11, 1);
-    const byMonthRows = await q(`SELECT substr(created_at, 1, 7) ym, COALESCE(SUM(${REV}), 0) revenue, COALESCE(SUM(${NET}), 0) profit
-      FROM orders WHERE user_id = ? AND created_at >= ?${mk} GROUP BY ym`).all(...[user.id, iso(start), ...(market ? [market] : [])]);
+    const since = iso(now - range * DAY);
+    const srcOnly = sourceFilter === 'connected' ? " AND source IN ('amazon','noon','jumia','trendyol','kenzz')" : '';
+
+    const [cur, prev, byMonthRows, mRows, pRows, recentRows, conns, costAgg, cod] = await Promise.all([
+      win(now - range * DAY, now + 60_000),
+      win(now - 2 * range * DAY, now - range * DAY),
+      q(`SELECT substr(created_at, 1, 7) ym, COALESCE(SUM(${REV}), 0) revenue, COALESCE(SUM(${NET}), 0) profit
+        FROM orders WHERE user_id = ? AND created_at >= ?${mk} GROUP BY ym`).all(...[user.id, iso(start), ...(market ? [market] : [])]),
+      q(`SELECT market, COUNT(*) orders, COALESCE(SUM(${REV}), 0) amount FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY market`).all(user.id, since),
+      q(`SELECT pay, COUNT(*) n FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY pay`).all(user.id, since),
+      q(`SELECT * FROM orders WHERE user_id = ?${mk} ORDER BY created_at DESC, id DESC LIMIT 5`).all(...[user.id, ...(market ? [market] : [])]),
+      connectors ? connectors.listForUser(user.id) : Promise.resolve([]),
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN cost <= 0 THEN 1 ELSE 0 END), 0) AS "unpricedCostCount",
+          COALESCE(SUM(CASE WHEN cost <= 0 OR COALESCE(cost_is_estimated, 0) = 1 THEN 1 ELSE 0 END), 0) AS "missingCogsCount"
+        FROM products WHERE user_id = ?`).get(user.id),
+      codBalances(user.id)
+    ]);
+
+    const finished = cur.delivered + cur.returned;
     const byMonth = new Map(byMonthRows.map((x) => [x.ym, x]));
     const months = Array.from({ length: 12 }, (_, i) => {
       const ym = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 11 + i, 1)).toISOString().slice(0, 7);
@@ -59,9 +73,6 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
       return { ym, revenue: round2(x?.revenue), profit: round2(x?.profit) };
     });
 
-    const since = iso(now - range * DAY);
-    const srcOnly = sourceFilter === 'connected' ? " AND source IN ('amazon','noon','jumia','trendyol','kenzz')" : '';
-    const mRows = await q(`SELECT market, COUNT(*) orders, COALESCE(SUM(${REV}), 0) amount FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY market`).all(user.id, since);
     const mTotal = mRows.reduce((s, x) => s + x.amount, 0);
     const marketShare = Object.fromEntries(Object.keys(MARKETS).map((k) => {
       const row = mRows.find((x) => x.market === k);
@@ -78,12 +89,11 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
     }));
 
     const payShare = { cod: 0, wallet: 0, card: 0 };
-    const pRows = await q(`SELECT pay, COUNT(*) n FROM orders WHERE user_id = ? AND created_at >= ?${srcOnly} GROUP BY pay`).all(user.id, since);
     const pTotal = pRows.reduce((s, x) => s + x.n, 0);
     for (const x of pRows) payShare[PAY_BUCKET[x.pay] || 'card'] += x.n;
     for (const k of Object.keys(payShare)) payShare[k] = pTotal ? Math.round((payShare[k] / pTotal) * 1000) / 10 : 0;
 
-    const recent = (await q(`SELECT * FROM orders WHERE user_id = ?${mk} ORDER BY created_at DESC, id DESC LIMIT 5`).all(...[user.id, ...(market ? [market] : [])])).map(model.orderOf);
+    const recent = recentRows.map(model.orderOf);
     if (logPiiAccess && recent.length > 0) {
       await logPiiAccess({
         actorId: user._impersonatedBy || user.id,
@@ -94,11 +104,9 @@ module.exports = (r, { q, tx, cfg, model, cipher, connectors, couriers, limiter,
         ip
       });
     }
-    const conns = connectors ? await connectors.listForUser(user.id) : [];
     const hasActiveConnection = conns.some((c) => c.configured && c.enabled);
-    const unpricedCostCount = Number((await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND cost <= 0').get(user.id))?.n || 0);
-    const missingCogsCount = Number((await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND (cost <= 0 OR COALESCE(cost_is_estimated, 0) = 1)').get(user.id))?.n || 0);
-    const cod = await codBalances(user.id);
+    const unpricedCostCount = Number(costAgg?.unpricedCostCount || 0);
+    const missingCogsCount = Number(costAgg?.missingCogsCount || 0);
 
     return {
       range, market: market || 'all', source: sourceFilter, hasActiveConnection, missingCogsCount,

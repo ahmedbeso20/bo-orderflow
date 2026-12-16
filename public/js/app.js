@@ -314,6 +314,17 @@ async function openAuthedHtml(url, title, downloadName) {
   }
 }
 
+const VIEW_CACHE_TTL_MS = 20_000;
+const viewCache = new Map();
+const clearViewCache = () => viewCache.clear();
+const viewCacheKeyOf = (viewKey, params) => {
+  if (viewKey === 'dash') return `dash:${state.range}:${state.marketFilter}:${state.sourceFilter || 'all'}`;
+  if (viewKey === 'ord') return `ord:${state.orderStatusFilter}:${state.orderQuery}:${state.orderPage}`;
+  if (viewKey === 'customers') return `customers:${state.customerQuery}`;
+  if (viewKey === 'pnl' || viewKey === 'rep') return `pnl:${state.pnlMonth || ''}:${state.pnlMarket || 'all'}`;
+  return params && Object.keys(params).length ? `${viewKey}:${JSON.stringify(params)}` : viewKey;
+};
+
 async function api(method, url, body) {
   const impToken = getImpersonateToken();
   const headers = { 'X-Requested-With': 'omniarab' };
@@ -342,6 +353,7 @@ async function api(method, url, body) {
     }
     throw new ApiError(res.status, data.error || 'حدث خطأ غير متوقع', data);
   }
+  if (method !== 'GET') clearViewCache();
   return data;
 }
 
@@ -447,6 +459,7 @@ function clearSession() {
   aiListing = null;
   pgState.lastReceipt = null;
   ordersById.clear();
+  clearViewCache();
   try { localStorage.removeItem('omni_token'); } catch (_) {}
   setImpersonationToken('');
   Object.assign(state, { prodQuery: '', prodStockFilter: 'all', orderQuery: '', orderStatusFilter: -1, orderPage: 1, marketplaceConnections: [], marketplaceSchemas: {} });
@@ -4130,8 +4143,39 @@ async function renderApp(keepScroll = false) {
   const { viewKey, params } = parsed;
   let data = null;
   if (loaders[viewKey]) {
+    const cacheKey = viewCacheKeyOf(viewKey, params);
+    const cached = viewCache.get(cacheKey);
+    const isFresh = cached && (Date.now() - cached.ts) < VIEW_CACHE_TTL_MS;
+    if (isFresh) {
+      data = cached.data;
+      root.removeAttribute('aria-busy');
+      root.innerHTML = renderShell(viewKey, data);
+      enhanceA11y(root);
+      if (viewKey === 'ai' && growthState.aiTab === 'photo') {
+        setTimeout(redrawPhotoStudioCanvas, 20);
+      }
+      if (!keepScroll) window.scrollTo(0, 0);
+      // تحديث صامت في الخلفية لضمان حداثة البيانات دون تعطيل المستخدم
+      loaders[viewKey](params).then((fresh) => {
+        if (!fresh || fresh.__error) return;
+        viewCache.set(cacheKey, { data: fresh, ts: Date.now() });
+        if (seq !== renderSeq) return;
+        let changed = true;
+        try { changed = JSON.stringify(fresh) !== JSON.stringify(data); } catch (_) {}
+        if (changed) {
+          root.innerHTML = renderShell(viewKey, fresh);
+          enhanceA11y(root);
+        }
+      }).catch(() => {});
+      return;
+    }
     root.setAttribute('aria-busy', 'true');
-    try { data = await loaders[viewKey](params); } catch (e) { data = { __error: e.message }; }
+    try {
+      data = await loaders[viewKey](params);
+      if (data && !data.__error) viewCache.set(cacheKey, { data, ts: Date.now() });
+    } catch (e) {
+      data = { __error: e.message };
+    }
     if (seq !== renderSeq) return;
   }
   root.removeAttribute('aria-busy');
@@ -4144,15 +4188,24 @@ async function renderApp(keepScroll = false) {
 }
 
 const boot = async () => {
-  const [sess, authCfg] = await Promise.all([
-    api('GET', '/api/auth/session').catch(() => ({ authenticated: false })),
-    api('GET', '/api/auth/config').catch(() => ({ smsEnabled: false, requireEmailVerification: false, piiRetentionDays: 30 }))
+  const initialHash = location.hash || '';
+  const prefetchDash = initialHash === '#/dash' || initialHash.startsWith('#/dash?');
+  const [bootRes, authCfg, prefetchedDash] = await Promise.all([
+    api('GET', '/api/bootstrap').then((d) => ({ ok: true, data: d })).catch((err) => ({ ok: false, err })),
+    api('GET', '/api/auth/config').catch(() => ({ smsEnabled: false, requireEmailVerification: false, piiRetentionDays: 30 })),
+    prefetchDash ? loaders.dash().catch(() => null) : Promise.resolve(null)
   ]);
   if (authCfg) state.authConfig = authCfg;
-  if (sess && sess.setup2faRequired) {
+  if (bootRes.ok && bootRes.data) {
+    applySession(bootRes.data);
+    if (prefetchedDash && !prefetchedDash.__error) {
+      viewCache.set(viewCacheKeyOf('dash'), { data: prefetchedDash, ts: Date.now() });
+    }
+  } else if (bootRes.err && bootRes.err.status === 403 && bootRes.err.data && bootRes.err.data.code === '2FA_SETUP_REQUIRED') {
     me = { setup2faRequired: true };
     history.replaceState(null, '', '/#/setup-2fa');
-  } else if ((sess && sess.authenticated) || getImpersonateToken()) {
+  } else if (getImpersonateToken()) {
+    setImpersonationToken('');
     await loadSession();
   }
   // توجيه المسارات المباشرة (/login, /register, /owner, /moderator)

@@ -127,55 +127,52 @@ module.exports = (r, app) => {
 
   // 1. لوحة المالك الرئيسية والإحصاءات الشاملة
   r.get('/api/owner/dashboard', async () => {
-    const stats = await q(`SELECT
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 THEN 1 ELSE 0 END), 0) AS "totalClients",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'suspended' THEN 1 ELSE 0 END), 0) AS "suspendedClients",
-        COALESCE(SUM(CASE WHEN role = 'moderator' THEN 1 ELSE 0 END), 0) AS "totalModerators",
-        COALESCE(SUM(CASE WHEN role = 'moderator' AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeModerators",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'free' THEN 1 ELSE 0 END), 0) AS "freeCount",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'pro' THEN 1 ELSE 0 END), 0) AS "proCount",
-        COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'business' THEN 1 ELSE 0 END), 0) AS "businessCount"
-      FROM users`).get();
+    const [stats, prodStats, ordStats, payStats, ticketStats, serviceStats, pendingRows, recentAuditRows] = await Promise.all([
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 THEN 1 ELSE 0 END), 0) AS "totalClients",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND status = 'suspended' THEN 1 ELSE 0 END), 0) AS "suspendedClients",
+          COALESCE(SUM(CASE WHEN role = 'moderator' THEN 1 ELSE 0 END), 0) AS "totalModerators",
+          COALESCE(SUM(CASE WHEN role = 'moderator' AND status = 'active' THEN 1 ELSE 0 END), 0) AS "activeModerators",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'free' THEN 1 ELSE 0 END), 0) AS "freeCount",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'pro' THEN 1 ELSE 0 END), 0) AS "proCount",
+          COALESCE(SUM(CASE WHEN role = 'client' AND is_demo = 0 AND plan = 'business' THEN 1 ELSE 0 END), 0) AS "businessCount"
+        FROM users`).get(),
+      q(`SELECT
+          COUNT(*) AS "totalProducts",
+          COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingProducts",
+          COALESCE(SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END), 0) AS "approvedProducts"
+        FROM products WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get(),
+      q(`SELECT
+          COUNT(*) AS "totalOrders",
+          COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingOrders",
+          COALESCE(SUM(CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total ELSE 0 END), 0) AS "totalGmv"
+        FROM orders WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get(),
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS "paidCount",
+          COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0) AS "totalRevenue"
+        FROM plan_payments WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get(),
+      q(`SELECT
+          COUNT(*) AS "totalTickets",
+          COALESCE(SUM(CASE WHEN status IN ('open', 'in_progress') THEN 1 ELSE 0 END), 0) AS "openTickets"
+        FROM support_tickets`).get(),
+      q(`SELECT
+          COUNT(*) AS "totalServices",
+          COALESCE(SUM(CASE WHEN status IN ('pending', 'scheduled', 'in_progress') THEN 1 ELSE 0 END), 0) AS "pendingServices"
+        FROM service_requests`).get(),
+      q(`SELECT u.*, r.full_name AS reviewer_name
+        FROM users u LEFT JOIN users r ON r.id = u.reviewed_by
+        WHERE u.role = 'client' AND u.is_demo = 0 AND u.status = 'pending'
+        ORDER BY u.id DESC LIMIT 10`).all(),
+      q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
+        FROM audit_log a LEFT JOIN users u ON u.id = a.admin_id
+        ORDER BY a.id DESC LIMIT 12`).all()
+    ]);
 
-    const prodStats = await q(`SELECT
-        COUNT(*) AS "totalProducts",
-        COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingProducts",
-        COALESCE(SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END), 0) AS "approvedProducts"
-      FROM products WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
-
-    const ordStats = await q(`SELECT
-        COUNT(*) AS "totalOrders",
-        COALESCE(SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingOrders",
-        COALESCE(SUM(CASE WHEN status NOT IN (3, 4) AND approval_status != 'rejected' THEN total ELSE 0 END), 0) AS "totalGmv"
-      FROM orders WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
-
-    const payStats = await q(`SELECT
-        COALESCE(SUM(CASE WHEN status = 'paid' THEN 1 ELSE 0 END), 0) AS "paidCount",
-        COALESCE(SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END), 0) AS "totalRevenue"
-      FROM plan_payments WHERE user_id IN (SELECT id FROM users WHERE is_demo = 0)`).get();
-
-    const ticketStats = await q(`SELECT
-        COUNT(*) AS "totalTickets",
-        COALESCE(SUM(CASE WHEN status IN ('open', 'in_progress') THEN 1 ELSE 0 END), 0) AS "openTickets"
-      FROM support_tickets`).get();
-
-    const serviceStats = await q(`SELECT
-        COUNT(*) AS "totalServices",
-        COALESCE(SUM(CASE WHEN status IN ('pending', 'scheduled', 'in_progress') THEN 1 ELSE 0 END), 0) AS "pendingServices"
-      FROM service_requests`).get();
-
-    const pendingRows = await q(`SELECT u.*, r.full_name AS reviewer_name
-      FROM users u LEFT JOIN users r ON r.id = u.reviewed_by
-      WHERE u.role = 'client' AND u.is_demo = 0 AND u.status = 'pending'
-      ORDER BY u.id DESC LIMIT 10`).all();
     const pendingQueue = await Promise.all(pendingRows.map(clientRowOf));
-
-    const recentAudit = (await q(`SELECT a.*, u.store_name AS admin_name, u.phone AS admin_phone, u.email AS admin_email, u.role AS user_role
-      FROM audit_log a LEFT JOIN users u ON u.id = a.admin_id
-      ORDER BY a.id DESC LIMIT 12`).all()).map(model.auditOf);
+    const recentAudit = recentAuditRows.map(model.auditOf);
 
     return {
       kpis: {

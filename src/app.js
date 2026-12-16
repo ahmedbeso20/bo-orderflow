@@ -257,7 +257,13 @@ function createApp(overrides = {}) {
     } catch (_) {}
   };
 
+  let platformSettingsCache = null;
+  let platformSettingsExpiresAt = 0;
+
   const getPlatformSettings = async () => {
+    if (platformSettingsCache && Date.now() < platformSettingsExpiresAt) {
+      return { ...platformSettingsCache };
+    }
     const rows = await store.q('SELECT key, value FROM platform_settings').all();
     const out = {
       platform_name: 'OrderFlow',
@@ -284,13 +290,17 @@ function createApp(overrides = {}) {
       }
       out[row.key] = row.value;
     }
-    return out;
+    platformSettingsCache = out;
+    platformSettingsExpiresAt = Date.now() + 30_000;
+    return { ...out };
   };
 
   const setPlatformSetting = async (key, value) => {
     await store.q(`INSERT INTO platform_settings (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
       .run(String(key), String(value ?? ''), nowIso());
+    platformSettingsCache = null;
+    platformSettingsExpiresAt = 0;
   };
 
   const runStartupMigrations = async () => {
@@ -1000,7 +1010,7 @@ function createApp(overrides = {}) {
     }
 
     const out = await route.handler({ req, res, url, query: Object.fromEntries(url.searchParams), params, body, rawBody: raw, user, ip, sess, reqId });
-    if (!res.writableEnded && !res.headersSent) sendJson(res, 200, out ?? { ok: true });
+    if (!res.writableEnded && !res.headersSent) sendJson(res, 200, out ?? { ok: true }, req);
   }
 
   const server = http.createServer(async (req, res) => {

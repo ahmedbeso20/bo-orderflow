@@ -187,14 +187,21 @@ function clientIp(req, trustProxy, hops = 1) {
   return req.socket.remoteAddress || '0.0.0.0';
 }
 
-function sendJson(res, status, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(status, {
+function sendJson(res, status, obj, req = null) {
+  const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Content-Length': Buffer.byteLength(body)
-  });
+    'X-Content-Type-Options': 'nosniff'
+  };
+  let body = raw;
+  if (req && raw.length >= 1024 && /\bgzip\b/i.test(req.headers['accept-encoding'] || '')) {
+    body = zlib.gzipSync(raw, { level: 4 });
+    headers['Content-Encoding'] = 'gzip';
+    headers.Vary = 'Accept-Encoding';
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -224,9 +231,18 @@ function createStatic(dir) {
     if (!c || c.mtime !== st.mtimeMs) {
       const buf = fs.readFileSync(realAbs);
       const ext = path.extname(realAbs).toLowerCase();
+      const base = path.basename(realAbs).toLowerCase();
       const type = MIME[ext] || 'application/octet-stream';
       const compressible = /^(text\/|application\/(json|javascript)|image\/svg)/.test(type) && buf.length > 1024;
-      c = { mtime: st.mtimeMs, buf, ext, type, gz: compressible ? zlib.gzipSync(buf) : null, etag: `W/"${st.size}-${Math.round(st.mtimeMs)}"` };
+      let cacheControl = 'no-cache';
+      if (base === 'index.html' || base === 'sw.js' || base === 'manifest.webmanifest') {
+        cacheControl = 'no-cache';
+      } else if (['.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico'].includes(ext)) {
+        cacheControl = 'public, max-age=86400, stale-while-revalidate=604800';
+      } else if (ext === '.js' || ext === '.css') {
+        cacheControl = 'public, max-age=300, stale-while-revalidate=86400';
+      }
+      c = { mtime: st.mtimeMs, buf, ext, type, cacheControl, gz: compressible ? zlib.gzipSync(buf) : null, etag: `W/"${st.size}-${Math.round(st.mtimeMs)}"` };
       cache.set(realAbs, c);
     }
     return c;
@@ -247,7 +263,7 @@ function createStatic(dir) {
       'Content-Type': c.type,
       'X-Content-Type-Options': 'nosniff',
       ETag: c.etag,
-      'Cache-Control': 'no-cache',
+      'Cache-Control': c.cacheControl,
       Vary: 'Accept-Encoding'
     };
     if (c.ext === '.svg') {

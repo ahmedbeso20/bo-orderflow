@@ -136,19 +136,25 @@ module.exports = (r, app) => {
 
   /** كل ما تحتاجه الواجهة عند الفتح في طلب واحد */
   r.get('/api/bootstrap', async ({ user }) => {
-    const plat = await getPlatformSettings();
-    const conns = await connectors.listForUser(user.id);
-    const hasSeedData = Boolean(
-      (await q("SELECT 1 FROM orders WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id))
-      || (await q("SELECT 1 FROM products WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id))
-    );
+    await model.enforcePlanExpiry(user);
+    const [plat, conns, seedOrder, seedProd, me, metaData, products, payments] = await Promise.all([
+      getPlatformSettings(),
+      connectors.listForUser(user.id),
+      q("SELECT 1 FROM orders WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id),
+      q("SELECT 1 FROM products WHERE user_id = ? AND source = 'seed' LIMIT 1").get(user.id),
+      model.meOf(user),
+      model.meta(user),
+      model.productsOf(user.id),
+      model.paymentsOf(user.id)
+    ]);
+    const hasSeedData = Boolean(seedOrder || seedProd);
     return {
-      me: await model.meOf(user),
+      me,
       settings: model.settingsOf(user),
-      ...(await model.meta(user)),
-      products: await model.productsOf(user.id),
+      ...metaData,
+      products,
       ai: parseJson(user.ai_cache, {}),
-      payments: await model.paymentsOf(user.id),
+      payments,
       marketplaceSchemas: connectors.PLATFORM_SCHEMAS,
       marketplaceConnections: conns,
       hasActiveConnection: conns.some((c) => c.configured && c.enabled),
