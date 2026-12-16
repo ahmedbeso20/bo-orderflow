@@ -401,8 +401,13 @@ function stopSessionHeartbeat() {
   }
 }
 
-async function runSessionCheck() {
+let lastSessionCheckAt = 0;
+async function runSessionCheck(force = false) {
   if (!me || me.isDemo) return;
+  if (!force && document.hidden) return;
+  const now = Date.now();
+  if (!force && now - lastSessionCheckAt < 10_000) return;
+  lastSessionCheckAt = now;
   try {
     const r = await api('GET', '/api/auth/session-check');
     if (r && r.me && me) {
@@ -422,7 +427,7 @@ async function runSessionCheck() {
 function startSessionHeartbeat() {
   stopSessionHeartbeat();
   if (!me || me.isDemo) return;
-  sessionCheckTimer = setInterval(runSessionCheck, 5000);
+  sessionCheckTimer = setInterval(() => runSessionCheck(false), 30_000);
 }
 
 function applySession(d) {
@@ -4187,8 +4192,29 @@ async function renderApp(keepScroll = false) {
   if (!keepScroll) window.scrollTo(0, 0);
 }
 
+const INSTANT_PUBLIC_HASHES = new Set(['', '#/', '#/about', '#/terms', '#/privacy', '#/refund']);
+
 const boot = async () => {
+  // توجيه المسارات المباشرة (/login, /register) مبكرًا قبل الرسم
+  if (!location.hash) {
+    if (location.pathname === '/login' || location.pathname === '/login/') {
+      history.replaceState(null, '', '/#/login');
+    } else if (location.pathname === '/register' || location.pathname === '/register/') {
+      history.replaceState(null, '', '/#/register');
+    }
+  }
   const initialHash = location.hash || '';
+  const payRef = new URLSearchParams(location.search).get('pay_ref');
+  const isDirectPanelPath =
+    !location.hash &&
+    (location.pathname === '/owner' || location.pathname.startsWith('/owner/') ||
+     location.pathname === '/moderator' || location.pathname.startsWith('/moderator/'));
+  const paintedInstantPublic = !payRef && !isDirectPanelPath && INSTANT_PUBLIC_HASHES.has(initialHash);
+  if (paintedInstantPublic) {
+    // رسم فوري للصفحة الرئيسية وصفحات التعريف بدون انتظار أي طلب شبكة
+    renderApp();
+  }
+
   const prefetchDash = initialHash === '#/dash' || initialHash.startsWith('#/dash?');
   const [bootRes, authCfg, prefetchedDash] = await Promise.all([
     api('GET', '/api/bootstrap').then((d) => ({ ok: true, data: d })).catch((err) => ({ ok: false, err })),
@@ -4196,32 +4222,31 @@ const boot = async () => {
     prefetchDash ? loaders.dash().catch(() => null) : Promise.resolve(null)
   ]);
   if (authCfg) state.authConfig = authCfg;
+  let sessionChanged = false;
   if (bootRes.ok && bootRes.data) {
     applySession(bootRes.data);
+    sessionChanged = true;
     if (prefetchedDash && !prefetchedDash.__error) {
       viewCache.set(viewCacheKeyOf('dash'), { data: prefetchedDash, ts: Date.now() });
     }
   } else if (bootRes.err && bootRes.err.status === 403 && bootRes.err.data && bootRes.err.data.code === '2FA_SETUP_REQUIRED') {
     me = { setup2faRequired: true };
+    sessionChanged = true;
     history.replaceState(null, '', '/#/setup-2fa');
   } else if (getImpersonateToken()) {
     setImpersonationToken('');
     await loadSession();
+    sessionChanged = Boolean(me);
   }
-  // توجيه المسارات المباشرة (/login, /register, /owner, /moderator)
+  // توجيه المسارات المباشرة (/owner, /moderator) بعد التأكد من الجلسة
   if (!location.hash) {
-    if (location.pathname === '/login' || location.pathname === '/login/') {
-      history.replaceState(null, '', '/#/login');
-    } else if (location.pathname === '/register' || location.pathname === '/register/') {
-      history.replaceState(null, '', '/#/register');
-    } else if ((location.pathname === '/owner' || location.pathname.startsWith('/owner/')) && me && me.role === 'owner') {
+    if ((location.pathname === '/owner' || location.pathname.startsWith('/owner/')) && me && me.role === 'owner') {
       history.replaceState(null, '', '/#/owner');
     } else if ((location.pathname === '/moderator' || location.pathname.startsWith('/moderator/')) && me && me.role === 'moderator') {
       history.replaceState(null, '', '/#/moderator');
     }
   }
   // العودة من صفحة بوابة الدفع: /?pay_ref=...#/pay
-  const payRef = new URLSearchParams(location.search).get('pay_ref');
   if (payRef) {
     history.replaceState(null, '', `${location.pathname}#/pay`);
     if (me) {
@@ -4232,7 +4257,9 @@ const boot = async () => {
       else showToast('العملية قيد التأكيد — ستظهر حالتها في سجل المدفوعات.', 5000);
     }
   }
-  await renderApp();
+  if (!paintedInstantPublic || sessionChanged || (location.hash || '') !== initialHash) {
+    await renderApp(paintedInstantPublic);
+  }
 };
 
 const renderShell = (viewKey, data) => {
@@ -7573,6 +7600,7 @@ try {
 
 // تحديث هادئ لعداد المبيعات في الهيرو (أرقام محاكاة توضيحية للعرض)
 setInterval(() => {
+  if (document.hidden) return;
   const profitEl = $('#hero-profit');
   if (!profitEl) return;
   const keys = ['a', 'n', 'j'];
@@ -7592,9 +7620,34 @@ setInterval(() => {
   });
 }, 3500);
 
-window.addEventListener('focus', runSessionCheck);
+// التحميل المسبق الذكي لأقسام القائمة الجانبية عند تمرير المؤشر لجعل التنقل فوريًا
+const prefetchInFlight = new Set();
+const prefetchNavHash = (hash) => {
+  if (!me || me.role !== 'client' || !hash || !hash.startsWith('#/')) return;
+  const parsed = parseRoute(hash);
+  if (!parsed || parsed.type !== 'client') return;
+  const { viewKey, params } = parsed;
+  if (!loaders[viewKey]) return;
+  const cacheKey = viewCacheKeyOf(viewKey, params);
+  const cached = viewCache.get(cacheKey);
+  if (cached && (Date.now() - cached.ts) < VIEW_CACHE_TTL_MS) return;
+  if (prefetchInFlight.has(cacheKey)) return;
+  prefetchInFlight.add(cacheKey);
+  Promise.resolve(loaders[viewKey](params))
+    .then((data) => {
+      if (data && !data.__error) viewCache.set(cacheKey, { data, ts: Date.now() });
+    })
+    .catch(() => {})
+    .finally(() => prefetchInFlight.delete(cacheKey));
+};
+document.addEventListener('pointerover', (ev) => {
+  const link = ev.target && ev.target.closest ? ev.target.closest('.sidebar a[href^="#/"], .mnav a[href^="#/"]') : null;
+  if (link) prefetchNavHash(link.getAttribute('href'));
+}, { passive: true });
+
+window.addEventListener('focus', () => runSessionCheck(false));
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') runSessionCheck();
+  if (document.visibilityState === 'visible') runSessionCheck(false);
 });
 
 if (window.OrderFlowRBAC && typeof window.OrderFlowRBAC.registerRbacViews === 'function') {

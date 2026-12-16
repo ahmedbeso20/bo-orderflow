@@ -242,7 +242,16 @@ function createStatic(dir) {
       } else if (ext === '.js' || ext === '.css') {
         cacheControl = 'public, max-age=300, stale-while-revalidate=86400';
       }
-      c = { mtime: st.mtimeMs, buf, ext, type, cacheControl, gz: compressible ? zlib.gzipSync(buf) : null, etag: `W/"${st.size}-${Math.round(st.mtimeMs)}"` };
+      c = {
+        mtime: st.mtimeMs,
+        buf,
+        ext,
+        type,
+        cacheControl,
+        br: compressible ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null,
+        gz: compressible ? zlib.gzipSync(buf) : null,
+        etag: `W/"${st.size}-${Math.round(st.mtimeMs)}"`
+      };
       cache.set(realAbs, c);
     }
     return c;
@@ -270,9 +279,12 @@ function createStatic(dir) {
       headers['Content-Security-Policy'] = "default-src 'none'; sandbox";
     }
     if (req.headers['if-none-match'] === c.etag) { res.writeHead(304, headers); return res.end(); }
-    const gzip = c.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
-    const body = gzip ? c.gz : c.buf;
-    if (gzip) headers['Content-Encoding'] = 'gzip';
+    const ae = req.headers['accept-encoding'] || '';
+    const useBr = c.br && /\bbr\b/i.test(ae);
+    const useGz = !useBr && c.gz && /\bgzip\b/i.test(ae);
+    const body = useBr ? c.br : (useGz ? c.gz : c.buf);
+    if (useBr) headers['Content-Encoding'] = 'br';
+    else if (useGz) headers['Content-Encoding'] = 'gzip';
     headers['Content-Length'] = body.length;
     res.writeHead(200, headers);
     res.end(req.method === 'HEAD' ? undefined : body);

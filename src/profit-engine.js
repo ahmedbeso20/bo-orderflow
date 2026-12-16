@@ -565,10 +565,6 @@ function cairoMidnightUtcMs(year, month1, day) {
  */
 async function buildFullPnlReport(q, { userId, from = null, to = null, market = 'all', nowMs = Date.now() }) {
   const mkt = market && MARKETS[market] ? market : 'all';
-  const rulesRows = await q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(userId);
-  const feeRulesMap = new Map(rulesRows.map((r) => [`${r.market}:${r.cat || 'all'}`, r]));
-
-  const expenses = await q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC').all(userId);
 
   // تقسيم الفترات اليومية والشهرية بتوقيت القاهرة (Africa/Cairo) مع مراعاة التوقيت الصيفي
   const cp = getCairoDateParts(nowMs);
@@ -593,28 +589,31 @@ async function buildFullPnlReport(q, { userId, from = null, to = null, market = 
 
   const earliestMs = Math.min(startOfLastMonth, startOfLast7d, customFromMs ?? startOfLastMonth);
   const earliestIso = new Date(earliestMs - DAY_MS).toISOString();
-  const rawOrders = await q(`SELECT * FROM orders
-    WHERE user_id = ? AND created_at >= ?
-    ORDER BY created_at DESC, id DESC`)
-    .all(userId, earliestIso);
 
-  const feeLinesRows = await q(`SELECT fl.* FROM order_fee_lines fl
-    INNER JOIN orders o ON o.id = fl.order_id
-    WHERE fl.user_id = ? AND o.user_id = ? AND o.created_at >= ?`).all(userId, userId, earliestIso);
+  const [rulesRows, expenses, rawOrders, feeLinesRows, prodRows, allOrderItems] = await Promise.all([
+    q('SELECT * FROM market_fee_rules WHERE user_id = ?').all(userId),
+    q('SELECT * FROM merchant_expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC').all(userId),
+    q(`SELECT * FROM orders
+      WHERE user_id = ? AND created_at >= ?
+      ORDER BY created_at DESC, id DESC`).all(userId, earliestIso),
+    q(`SELECT fl.* FROM order_fee_lines fl
+      INNER JOIN orders o ON o.id = fl.order_id
+      WHERE fl.user_id = ? AND o.user_id = ? AND o.created_at >= ?`).all(userId, userId, earliestIso),
+    q('SELECT id, sku, name, cat, price, cost, packaging_cost, cost_is_estimated, stock FROM products WHERE user_id = ?').all(userId),
+    q(`SELECT oi.order_id, oi.product_id, oi.name, oi.qty, oi.price, oi.cost
+      FROM order_items oi
+      INNER JOIN orders o ON o.id = oi.order_id
+      WHERE o.user_id = ? AND o.created_at >= ?`).all(userId, earliestIso)
+  ]);
+
+  const feeRulesMap = new Map(rulesRows.map((r) => [`${r.market}:${r.cat || 'all'}`, r]));
   const feeLinesByOrder = new Map();
   for (const fl of feeLinesRows) {
     if (!fl.order_id) continue;
     if (!feeLinesByOrder.has(fl.order_id)) feeLinesByOrder.set(fl.order_id, []);
     feeLinesByOrder.get(fl.order_id).push(fl);
   }
-
-  const prodRows = await q('SELECT id, sku, name, cat, price, cost, packaging_cost, cost_is_estimated, stock FROM products WHERE user_id = ?').all(userId);
   const prodMap = new Map(prodRows.map((p) => [p.id, p]));
-
-  const allOrderItems = await q(`SELECT oi.order_id, oi.product_id, oi.name, oi.qty, oi.price, oi.cost
-    FROM order_items oi
-    INNER JOIN orders o ON o.id = oi.order_id
-    WHERE o.user_id = ? AND o.created_at >= ?`).all(userId, earliestIso);
   const itemsByOrder = new Map();
   for (const it of allOrderItems) {
     if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
@@ -747,8 +746,9 @@ async function buildFullPnlReport(q, { userId, from = null, to = null, market = 
     return b.netProfit - a.netProfit;
   });
 
-  const missingCogsCount = Number(
-    (await q('SELECT COUNT(*) n FROM products WHERE user_id = ? AND (cost <= 0 OR cost_is_estimated = 1)').get(userId))?.n || 0
+  const missingCogsCount = prodRows.reduce(
+    (acc, p) => acc + ((Number(p.cost || 0) <= 0 || Number(p.cost_is_estimated || 0) === 1) ? 1 : 0),
+    0
   );
 
   return {

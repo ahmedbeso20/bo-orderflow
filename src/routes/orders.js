@@ -120,11 +120,21 @@ module.exports = (r, app) => {
       page = Math.min(pages, Math.max(1, Number(query.page) || 1));
       items = matched.slice((page - 1) * perPage, page * perPage);
     } else {
-      total = (await q(`SELECT COUNT(*) n FROM orders WHERE ${where.join(' AND ')}`).get(...args)).n;
+      const reqPage = Math.max(1, Number(query.page) || 1);
+      const [countRow, pageRows] = await Promise.all([
+        q(`SELECT COUNT(*) n FROM orders WHERE ${where.join(' AND ')}`).get(...args),
+        q(`SELECT * FROM orders WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+          .all(...args, perPage, (reqPage - 1) * perPage)
+      ]);
+      total = Number(countRow?.n || 0);
       pages = Math.max(1, Math.ceil(total / perPage));
-      page = Math.min(pages, Math.max(1, Number(query.page) || 1));
-      items = (await q(`SELECT * FROM orders WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
-        .all(...args, perPage, (page - 1) * perPage)).map(model.orderOf);
+      page = Math.min(pages, reqPage);
+      if (page !== reqPage) {
+        items = (await q(`SELECT * FROM orders WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+          .all(...args, perPage, (page - 1) * perPage)).map(model.orderOf);
+      } else {
+        items = pageRows.map(model.orderOf);
+      }
     }
 
     if (logPiiAccess && items.length > 0) {
@@ -245,8 +255,17 @@ module.exports = (r, app) => {
   // صفحة المرتجعات وتحليلات RTO
   r.get('/api/returns', async ({ user, query, ip }) => {
     const search = String(query.q ?? '').trim().slice(0, 60).toLowerCase();
-    let returns = (await q('SELECT * FROM orders WHERE user_id = ? AND status = 3 ORDER BY created_at DESC, id DESC LIMIT 500')
-      .all(user.id)).map(model.orderOf);
+    const [rawReturns, stats, byCourier] = await Promise.all([
+      q('SELECT * FROM orders WHERE user_id = ? AND status = 3 ORDER BY created_at DESC, id DESC LIMIT 500').all(user.id),
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), 0) AS "totalReturns",
+          COALESCE(SUM(CASE WHEN status = 2 THEN 1 ELSE 0 END), 0) AS "totalDelivered",
+          COALESCE(SUM(CASE WHEN status = 3 THEN total ELSE 0 END), 0) AS "returnsValue",
+          COALESCE(SUM(CASE WHEN status = 3 THEN ship_fee * 1.8 ELSE 0 END), 0) AS "shipLoss"
+        FROM orders WHERE user_id = ?`).get(user.id),
+      q('SELECT courier, COUNT(*) n, COALESCE(SUM(ship_fee * 1.8), 0) loss FROM orders WHERE user_id = ? AND status = 3 GROUP BY courier').all(user.id)
+    ]);
+    let returns = rawReturns.map(model.orderOf);
     if (search) {
       // Decrypt-then-filter in memory because buyer names/phones are encrypted at rest
       returns = returns.filter((o) => `${o.customer} ${o.phone} ${o.gov} ${o.courier} ${o.items}`.toLowerCase().includes(search));
@@ -262,15 +281,8 @@ module.exports = (r, app) => {
         ip
       });
     }
-    const stats = await q(`SELECT
-        COALESCE(SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END), 0) AS "totalReturns",
-        COALESCE(SUM(CASE WHEN status = 2 THEN 1 ELSE 0 END), 0) AS "totalDelivered",
-        COALESCE(SUM(CASE WHEN status = 3 THEN total ELSE 0 END), 0) AS "returnsValue",
-        COALESCE(SUM(CASE WHEN status = 3 THEN ship_fee * 1.8 ELSE 0 END), 0) AS "shipLoss"
-      FROM orders WHERE user_id = ?`).get(user.id);
     const finished = stats.totalReturns + stats.totalDelivered;
     const returnRate = finished ? Math.round((stats.totalReturns / finished) * 1000) / 10 : 0;
-    const byCourier = await q('SELECT courier, COUNT(*) n, COALESCE(SUM(ship_fee * 1.8), 0) loss FROM orders WHERE user_id = ? AND status = 3 GROUP BY courier').all(user.id);
     return {
       returns,
       summary: {

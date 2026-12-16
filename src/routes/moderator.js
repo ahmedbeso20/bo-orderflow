@@ -33,29 +33,31 @@ module.exports = (r, app) => {
   // 1. لوحة المشرف: إحصاءات طلبات العملاء + صلاحياته المفعّلة + سجل قراراته الشخصية فقط
   r.get('/api/moderator/dashboard', async ({ user }) => {
     const perms = normalizePermissions(user.permissions);
-    const counts = await q(`SELECT
-        COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
-        COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
-        COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
-        COUNT(*) AS "totalClients"
-      FROM users WHERE role = 'client' AND is_demo = 0`).get();
-
-    const myStats = await q(`SELECT
-        COALESCE(SUM(CASE WHEN action = 'client.approve' THEN 1 ELSE 0 END), 0) AS "myApproved",
-        COALESCE(SUM(CASE WHEN action = 'client.reject' THEN 1 ELSE 0 END), 0) AS "myRejected"
-      FROM audit_log WHERE admin_id = ?`).get(user.id);
-
-    const myRecentActions = (await q(`SELECT a.*
-      FROM audit_log a
-      WHERE a.admin_id = ?
-      ORDER BY a.id DESC LIMIT 10`).all(user.id)).map(model.auditOf);
-
-    const pendingProducts = perms.review_products_orders
-      ? (await q("SELECT COUNT(*) n FROM products p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0 AND p.approval_status = 'pending'").get()).n
-      : 0;
-    const pendingOrders = perms.review_products_orders
-      ? (await q("SELECT COUNT(*) n FROM orders o JOIN users u ON u.id = o.user_id WHERE u.is_demo = 0 AND o.approval_status = 'pending'").get()).n
-      : 0;
+    const [counts, myStats, recentActionRows, pendingProdRow, pendingOrdRow] = await Promise.all([
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS "pendingClients",
+          COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS "activeClients",
+          COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS "rejectedClients",
+          COUNT(*) AS "totalClients"
+        FROM users WHERE role = 'client' AND is_demo = 0`).get(),
+      q(`SELECT
+          COALESCE(SUM(CASE WHEN action = 'client.approve' THEN 1 ELSE 0 END), 0) AS "myApproved",
+          COALESCE(SUM(CASE WHEN action = 'client.reject' THEN 1 ELSE 0 END), 0) AS "myRejected"
+        FROM audit_log WHERE admin_id = ?`).get(user.id),
+      q(`SELECT a.*
+        FROM audit_log a
+        WHERE a.admin_id = ?
+        ORDER BY a.id DESC LIMIT 10`).all(user.id),
+      perms.review_products_orders
+        ? q("SELECT COUNT(*) n FROM products p JOIN users u ON u.id = p.user_id WHERE u.is_demo = 0 AND p.approval_status = 'pending'").get()
+        : Promise.resolve({ n: 0 }),
+      perms.review_products_orders
+        ? q("SELECT COUNT(*) n FROM orders o JOIN users u ON u.id = o.user_id WHERE u.is_demo = 0 AND o.approval_status = 'pending'").get()
+        : Promise.resolve({ n: 0 })
+    ]);
+    const myRecentActions = recentActionRows.map(model.auditOf);
+    const pendingProducts = Number(pendingProdRow?.n || 0);
+    const pendingOrders = Number(pendingOrdRow?.n || 0);
 
     return {
       moderator: {

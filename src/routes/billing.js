@@ -52,14 +52,20 @@ module.exports = (r, app) => {
 
   r.get('/api/billing', async ({ user }) => {
     const gateway = payments.publicConfig();
-    const activeCoupons = (await q('SELECT * FROM coupons WHERE active = 1 ORDER BY id ASC').all()).map(model.couponOf);
+    const [plan, userPayments, couponRows] = await Promise.all([
+      model.planOf(user),
+      model.paymentsOf(user.id),
+      gateway.sandbox
+        ? q('SELECT * FROM coupons WHERE active = 1 ORDER BY id ASC').all()
+        : Promise.resolve([])
+    ]);
     return {
-      plan: await model.planOf(user),
+      plan,
       plans: Object.values(PLANS),
-      payments: await model.paymentsOf(user.id),
+      payments: userPayments,
       gateway,
       methods: gateway.methods,
-      coupons: gateway.sandbox ? activeCoupons : [] // أكواد التجربة تظهر في البيئة التجريبية فقط
+      coupons: couponRows.map(model.couponOf) // أكواد التجربة تظهر في البيئة التجريبية فقط
     };
   });
 

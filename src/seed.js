@@ -68,18 +68,42 @@ async function seedDemo({ q, tx, cipher }, uid) {
   const enc = (v) => (cipher && v ? cipher.encrypt(String(v)) : String(v || ''));
   const phHash = (v) => (cipher && v ? cipher.blindIndex(String(v).replace(/[^\d+]/g, '')) : '');
 
+  const batchInsertReturningIds = async (prefix, rowPlaceholder, rowsData, chunkSize = 100) => {
+    const outIds = [];
+    for (let i = 0; i < rowsData.length; i += chunkSize) {
+      const slice = rowsData.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => rowPlaceholder).join(',');
+      const params = [];
+      for (const r of slice) params.push(...r);
+      const res = await q(`${prefix} VALUES ${placeholders} RETURNING id`).all(...params);
+      for (const row of res) outIds.push(Number(row.id));
+    }
+    return outIds;
+  };
+
+  const batchInsert = async (prefix, rowPlaceholder, rowsData, chunkSize = 250) => {
+    for (let i = 0; i < rowsData.length; i += chunkSize) {
+      const slice = rowsData.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => rowPlaceholder).join(',');
+      const params = [];
+      for (const r of slice) params.push(...r);
+      await q(`${prefix} VALUES ${placeholders}`).run(...params);
+    }
+  };
+
   await tx(async () => {
     for (const t of ['orders', 'customers', 'products', 'payouts', 'plan_payments', 'notifications']) {
       await q(`DELETE FROM ${t} WHERE user_id = ?`).run(uid);
     }
 
     const stamp = nowIso();
-    const ids = [];
-    for (const p of PRODUCTS) {
-      const info = await q("INSERT INTO products (user_id,name,sku,cat,markets,price,cost,stock,image,approval_status,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'seed',?,?)")
-        .run(uid, p[0], p[1], p[6], p[2], p[3], p[5], p[4], p[7], 'approved', stamp, stamp);
-      ids.push(Number(info.lastInsertRowid));
-    }
+    const productRows = PRODUCTS.map((p) => [uid, p[0], p[1], p[6], p[2], p[3], p[5], p[4], p[7], 'approved', 'seed', stamp, stamp]);
+    const ids = await batchInsertReturningIds(
+      'INSERT INTO products (user_id,name,sku,cat,markets,price,cost,stock,image,approval_status,source,created_at,updated_at)',
+      '(?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      productRows,
+      50
+    );
 
     const rows = []; // {t, market, customer, gov, pay, courier, status, lines}
     const person = () => `${FIRST[Math.floor(rand() * FIRST.length)]} ${LAST[Math.floor(rand() * LAST.length)]}`;
@@ -109,13 +133,36 @@ async function seedDemo({ q, tx, cipher }, uid) {
     }
 
     rows.sort((a, b) => a.t - b.t);
-    const insCustomer = q('INSERT INTO customers (user_id,name,phone,phone_hash,email,gov,address,notes,tags,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
-    const insOrder = q("INSERT INTO orders (user_id,no,market,customer,customer_id,phone,phone_hash,gov,address,pay,courier,total,cost_total,ship_fee,status,items,approval_status,return_reason,source,delivered_at,created_at,settled_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'seed',?,?,?)");
-    const insItem = q('INSERT INTO order_items (order_id,product_id,name,qty,price,cost) VALUES (?,?,?,?,?,?)');
 
+    // 1. Collect and batch-insert unique customers in order of first appearance
     const custByName = new Map();
+    const custList = [];
+    const custInsertRows = [];
     let custSeq = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const o = rows[i];
+      if (!custByName.has(o.customer)) {
+        const createdAt = new Date(o.t).toISOString();
+        const ph = `010${String(10000000 + ((custSeq++ * 7919 + 1234) % 89999999)).slice(0, 8)}`;
+        const phH = phHash(ph);
+        const encName = enc(o.customer);
+        const encPh = enc(ph);
+        const entry = { id: 0, encName, encPh, phH };
+        custByName.set(o.customer, entry);
+        custList.push(entry);
+        custInsertRows.push([uid, encName, encPh, phH, '', o.gov, '', '', '', createdAt, createdAt]);
+      }
+    }
+    const custIds = await batchInsertReturningIds(
+      'INSERT INTO customers (user_id,name,phone,phone_hash,email,gov,address,notes,tags,created_at,updated_at)',
+      '(?,?,?,?,?,?,?,?,?,?,?)',
+      custInsertRows,
+      100
+    );
+    for (let i = 0; i < custList.length; i++) custList[i].id = custIds[i];
 
+    // 2. Build and batch-insert orders
+    const orderInsertRows = [];
     for (let i = 0; i < rows.length; i++) {
       const o = rows[i];
       let total = 0, cost = 0;
@@ -128,24 +175,35 @@ async function seedDemo({ q, tx, cipher }, uid) {
       const settled = o.status === 2 && o.pay === COD && age > 14 ? new Date(o.t + 6 * DAY).toISOString() : null;
       const deliveredAt = o.status === 2 ? new Date(Math.min(now, o.t + 3 * DAY)).toISOString() : null;
       const createdAt = new Date(o.t).toISOString();
-
-      let cust = custByName.get(o.customer);
-      if (!cust) {
-        const ph = `010${String(10000000 + ((custSeq++ * 7919 + 1234) % 89999999)).slice(0, 8)}`;
-        const phH = phHash(ph);
-        const encName = enc(o.customer);
-        const encPh = enc(ph);
-        const cid = Number((await insCustomer.run(uid, encName, encPh, phH, '', o.gov, '', '', '', createdAt, createdAt)).lastInsertRowid);
-        cust = { id: cid, encName, encPh, phH };
-        custByName.set(o.customer, cust);
-      }
-
+      const cust = custByName.get(o.customer);
       const retReason = o.status === 3 ? RETURN_REASONS[i % RETURN_REASONS.length] : '';
-      const info = await insOrder.run(uid, 1001 + i, o.market, cust.encName, cust.id, cust.encPh, cust.phH, o.gov, '', o.pay, o.courier, total, cost, COURIERS[o.courier].fee, o.status, parts.join(' + '), 'approved', retReason, deliveredAt, createdAt, settled);
-      for (const [pi, qty] of o.lines) {
-        await insItem.run(Number(info.lastInsertRowid), ids[pi], PRODUCTS[pi][0], qty, PRODUCTS[pi][3], PRODUCTS[pi][5]);
+      orderInsertRows.push([
+        uid, 1001 + i, o.market, cust.encName, cust.id, cust.encPh, cust.phH, o.gov, '',
+        o.pay, o.courier, total, cost, COURIERS[o.courier].fee, o.status, parts.join(' + '),
+        'approved', retReason, 'seed', deliveredAt, createdAt, settled
+      ]);
+    }
+    const orderIds = await batchInsertReturningIds(
+      'INSERT INTO orders (user_id,no,market,customer,customer_id,phone,phone_hash,gov,address,pay,courier,total,cost_total,ship_fee,status,items,approval_status,return_reason,source,delivered_at,created_at,settled_at)',
+      '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      orderInsertRows,
+      100
+    );
+
+    // 3. Batch-insert all order_items
+    const itemInsertRows = [];
+    for (let i = 0; i < rows.length; i++) {
+      const oid = orderIds[i];
+      for (const [pi, qty] of rows[i].lines) {
+        itemInsertRows.push([oid, ids[pi], PRODUCTS[pi][0], qty, PRODUCTS[pi][3], PRODUCTS[pi][5]]);
       }
     }
+    await batchInsert(
+      'INSERT INTO order_items (order_id,product_id,name,qty,price,cost)',
+      '(?,?,?,?,?,?)',
+      itemInsertRows,
+      250
+    );
 
     const pStart = new Date(now - 12 * DAY).toISOString();
     const pEnd = new Date(now + 18 * DAY).toISOString();
@@ -154,10 +212,16 @@ async function seedDemo({ q, tx, cipher }, uid) {
       uid, `OF-PAY-${uid}-101`, 'pro', 'monthly', 'instapay', 1000, 122.81, 0, '', 'elnoor.store@instapay', 'paid', pStart, pEnd, pStart
     );
 
-    const insNotif = q('INSERT INTO notifications (user_id,type,title,body,link,read_at,created_at) VALUES (?,?,?,?,?,?,?)');
-    await insNotif.run(uid, 'warning', 'تنبيه نفاد المخزون: سماعة بلوتوث لاسلكية', 'المتبقي ٤ قطع فقط على أمازون ونون وجوميا. نوصي بتزويد المخزون لتجنب غرامات الإلغاء.', '#/prod', null, new Date(now - 1800_000).toISOString());
-    await insNotif.run(uid, 'ok', 'رصيد تحصيلات COD جاهز للتحويل', 'لديك تحصيلات مستحقة لدى بوسطة وأرامكس جاهزة للسحب الفوري على إنستاباي.', '#/cod', null, new Date(now - 7200_000).toISOString());
-    await insNotif.run(uid, 'info', 'تمت مزامنة الكتالوج مع الأسواق الثلاثة', 'تم تحديث الأسعار والكميات لـ ٧ منتجات معتمدة بنجاح.', '#/int', new Date(now - 3600_000).toISOString(), new Date(now - 14400_000).toISOString());
+    await batchInsert(
+      'INSERT INTO notifications (user_id,type,title,body,link,read_at,created_at)',
+      '(?,?,?,?,?,?,?)',
+      [
+        [uid, 'warning', 'تنبيه نفاد المخزون: سماعة بلوتوث لاسلكية', 'المتبقي ٤ قطع فقط على أمازون ونون وجوميا. نوصي بتزويد المخزون لتجنب غرامات الإلغاء.', '#/prod', null, new Date(now - 1800_000).toISOString()],
+        [uid, 'ok', 'رصيد تحصيلات COD جاهز للتحويل', 'لديك تحصيلات مستحقة لدى بوسطة وأرامكس جاهزة للسحب الفوري على إنستاباي.', '#/cod', null, new Date(now - 7200_000).toISOString()],
+        [uid, 'info', 'تمت مزامنة الكتالوج مع الأسواق الثلاثة', 'تم تحديث الأسعار والكميات لـ ٧ منتجات معتمدة بنجاح.', '#/int', new Date(now - 3600_000).toISOString(), new Date(now - 14400_000).toISOString()]
+      ],
+      10
+    );
 
     await q('UPDATE users SET order_seq = ?, last_sync_at = ?, ai_cache = ?, plan_cycle = ?, plan_expires_at = ?, default_pay_method = ? WHERE id = ?')
       .run(1000 + rows.length, new Date(now - 2 * 60_000).toISOString(), '{}', 'monthly', pEnd, 'instapay', uid);
